@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
@@ -14,13 +15,16 @@ import (
 	"github.com/yetone/magpie/internal/redact"
 )
 
-func person(s, e int) redact.Found { return redact.Found{Start: s, End: e, Label: "private_person"} }
+// person is a name at [s, e), as sure as the fake pf-serve says (main_test.go).
+func person(s, e int) redact.Found {
+	return redact.Found{Start: s, End: e, Label: "private_person", Score: float64(float32(0.98))}
+}
 
 // Short texts go to pf-serve joined, in one request, and what it finds
 // comes back to each text at that text's own offsets; a text seen before
 // isn't asked about again.
 func TestFindJoinsTextsAndMapsBack(t *testing.T) {
-	log := fakeInstall(t, "ok", false)
+	log, _ := gpuInstall(t, "ok")
 	texts := []string{"hi Alice", "nothing here", "Bob, Alice and Alice"}
 	got, err := Find(texts)
 	if err != nil {
@@ -55,11 +59,12 @@ func TestFindJoinsTextsAndMapsBack(t *testing.T) {
 func TestJoinSplitsAtChunkSize(t *testing.T) {
 	long := strings.Repeat("x", chunkSize)
 	texts := []string{"a", "b", long, "c"}
-	chunks, parts := join(texts, []int{0, 1, 2, 3})
-	if len(chunks) != 3 || chunks[0] != "a"+sep+"b" || chunks[1] != long || chunks[2] != "c" {
+	chunks, parts := join(pf.missing(texts, []int{0, 1, 2, 3}, nil))
+	// the last text first: TestNewestTextReadFirst
+	if len(chunks) != 3 || chunks[0] != "c" || chunks[1] != long || chunks[2] != "b"+sep+"a" {
 		t.Fatalf("chunks = %d: %.20q", len(chunks), chunks)
 	}
-	if !reflect.DeepEqual(parts, [][]part{{{0, 0}, {1, 1 + len(sep)}}, {{2, 0}}, {{3, 0}}}) {
+	if !reflect.DeepEqual(parts, [][]part{{{"c", 0}}, {{long, 0}}, {{"b", 0}, {"a", 1 + len(sep)}}}) {
 		t.Fatalf("parts = %v", parts)
 	}
 }
@@ -79,10 +84,11 @@ func TestWithinCutsSpansAtTheTextsEnds(t *testing.T) {
 	}
 }
 
-// pf-serve that dies on the GPU is started again on the CPU, which the
-// request then gets its answer from, and stays there; the status says why.
+// pf-serve that dies on the GPU twice in a row is started on the CPU,
+// which the request then gets its answer from, and stays there; the
+// status says why, and when the GPU is tried again.
 func TestGPUDeathMovesToCPU(t *testing.T) {
-	log := fakeInstall(t, "gpudies", false)
+	log, gpu := gpuInstall(t, "gpudies")
 	got, err := Find([]string{"hi Alice"})
 	if err != nil {
 		t.Fatal(err)
@@ -90,19 +96,72 @@ func TestGPUDeathMovesToCPU(t *testing.T) {
 	if !reflect.DeepEqual(got, [][]redact.Found{{person(3, 8)}}) {
 		t.Fatalf("Find = %v", got)
 	}
-	if starts := fakeLines(t, log, "start"); !reflect.DeepEqual(starts, []string{"start pf-serve MTL0", "start pf-serve CPU"}) {
+	if starts := fakeLines(t, log, "start"); !reflect.DeepEqual(starts, []string{gpu, gpu, "start pf-serve CPU"}) {
 		t.Fatalf("starts = %q", starts)
 	}
 	st := Now()
-	if st.GPU || st.Device != "CPU" || !strings.Contains(st.GPUError, "device lost") {
-		t.Fatalf("Now = %+v, want on the CPU saying the GPU was lost", st)
+	if st.GPU || st.Device != "CPU" || !strings.Contains(st.GPUError, "device lost") || !st.GPUReset {
+		t.Fatalf("Now = %+v, want on the CPU saying the GPU was reset", st)
+	}
+	if again := time.Until(time.UnixMilli(st.GPUAgain)); again < 9*time.Minute || again > 11*time.Minute {
+		t.Fatalf("GPUAgain in %s, want the GPU tried again in 10 minutes", again)
 	}
 	Stop()
 	if _, err := Find([]string{"Alice again"}); err != nil {
 		t.Fatal(err)
 	}
-	if starts := fakeLines(t, log, "start"); len(starts) != 3 || starts[2] != "start pf-serve CPU" {
+	if starts := fakeLines(t, log, "start"); len(starts) != 4 || starts[3] != "start pf-serve CPU" {
 		t.Fatalf("starts = %q, want the CPU after a stop too", starts)
+	}
+}
+
+// A GPU pf-serve that answered, and dies at a later request because the
+// driver reset the GPU while it sat idle (vk::DeviceLostError, exit 3:
+// kongbai01203 in plugins#853, ~12 minutes after it loaded), is loaded
+// again on the GPU, which the request gets its answer from; the model
+// stays on the GPU, and the status says nothing was lost. Before, it moved
+// to the CPU for 10 minutes and said "the GPU failed".
+func TestGPUDeviceLostReloadsOnGPU(t *testing.T) {
+	log, gpu := gpuInstall(t, "gpulostidle")
+	if _, err := Find([]string{"hi Alice"}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Find([]string{"Alice after a while"})
+	if err != nil || !reflect.DeepEqual(got, [][]redact.Found{{person(0, 5)}}) {
+		t.Fatalf("Find = %v, %v", got, err)
+	}
+	if starts := fakeLines(t, log, "start"); !reflect.DeepEqual(starts, []string{gpu, gpu}) {
+		t.Fatalf("starts = %q, want the GPU loaded again", starts)
+	}
+	if st := Now(); !st.GPU || st.GPUError != "" || st.GPUReset || st.GPUAgain != 0 {
+		t.Fatalf("Now = %+v, want on the GPU with nothing lost", st)
+	}
+	srv.mu.Lock()
+	cpu, fails := srv.cpu, srv.gpuFails
+	srv.mu.Unlock()
+	if cpu || fails != 0 {
+		t.Fatalf("cpu=%v fails=%d after the GPU was loaded again", cpu, fails)
+	}
+}
+
+// The answer of a GPU pf-serve that died is read only after it has
+// exited and been waited for, and the status still says the GPU was lost,
+// not "read |0: file already closed" (#3741: cmd.Wait closed the pipe
+// under the read).
+func TestGPUDeathReadAfterExit(t *testing.T) {
+	old := beforeRead
+	beforeRead = func(h *helper) {
+		if h.hello.GPU {
+			<-h.exited
+		}
+	}
+	t.Cleanup(func() { beforeRead = old })
+	gpuInstall(t, "gpudies")
+	if _, err := Find([]string{"hi Alice"}); err != nil {
+		t.Fatal(err)
+	}
+	if st := Now(); st.Device != "CPU" || !strings.Contains(st.GPUError, "device lost") {
+		t.Fatalf("Now = %+v, want on the CPU saying the GPU was lost", st)
 	}
 }
 
@@ -120,8 +179,8 @@ func TestVulkanThatWontStartFallsBack(t *testing.T) {
 
 // A GPU whose load hangs (lazyeo's M2: pf-serve kept loading for over a
 // minute while every request was answered 504 after 2) is given
-// gpuLoadTimeout, then the CPU is tried, and kept for the rest of the
-// run. On macOS, whose pf-serve is Metal's, too: there it was the only
+// gpuLoadTimeout, then the CPU is tried, and kept until the GPU is tried
+// again (TestLostGPUTriedAgain). On macOS, whose pf-serve is Metal's, too: there it was the only
 // one tried.
 func TestHungGPULoadMovesToCPU(t *testing.T) {
 	for _, vulkan := range []bool{false, true} {
@@ -255,6 +314,7 @@ func TestFailedModelHoldsRequestsBackAtOnce(t *testing.T) {
 	classifyTimeout = func(int) time.Duration { return 300 * time.Millisecond }
 	t.Cleanup(func() { classifyTimeout = was })
 	first := findAsync(context.Background(), "hi Alice")
+	waitForStart(t, log)
 	waitFor(t, "the first request reaching pf-serve", func() bool { return len(fakeLines(t, log, "request")) == 1 })
 	queued := findAsync(context.Background(), "another Alice")
 	if r := within10s(t, "the first request", func() found { return <-first }); r.err == nil {
@@ -295,13 +355,13 @@ func TestFailedModelHoldsRequestsBackAtOnce(t *testing.T) {
 // woke an idle one ~146 times a second (#3185). The CPU one after a GPU
 // death too.
 func TestServeStartsWithoutResidencyHeartbeat(t *testing.T) {
-	log := fakeInstall(t, "gpudies", false)
+	log, _ := gpuInstall(t, "gpudies")
 	if _, err := Find([]string{"hi Alice"}); err != nil {
 		t.Fatal(err)
 	}
 	got := fakeLines(t, log, "residency")
-	if len(got) != 2 {
-		t.Fatalf("residency lines = %q, want a GPU and a CPU start", got)
+	if len(got) != 3 {
+		t.Fatalf("residency lines = %q, want two GPU starts and a CPU one", got)
 	}
 	for _, l := range got {
 		if l != "residency 1" {
@@ -337,6 +397,38 @@ func TestServeThatCantLoadSaysWhy(t *testing.T) {
 	}
 }
 
+// A model in a folder whose name isn't ASCII loads: on Windows pf-serve's
+// argv is in the ANSI code page and its fopen reads UTF-8, so a Chinese
+// user name in C:\Users failed every load, on the GPU and the CPU alike,
+// with the path in mojibake (AIMetaPhD on X). pf-serve gets the model's
+// name, run in its folder; the stand-in refuses a byte outside ASCII as
+// pf-serve does.
+func TestModelInFolderNotASCIILoads(t *testing.T) {
+	d := filepath.Join(t.TempDir(), "用户 Ünïcode", ".cache", "privacy-filter")
+	log := fakeInstallAt(t, "ok", true, d)
+	got, err := Find([]string{"hi Alice"})
+	if err != nil {
+		t.Fatalf("err = %v", err)
+	}
+	if len(got[0]) != 1 {
+		t.Fatalf("found %v", got)
+	}
+	if m := fakeLines(t, log, "model "); len(m) == 0 || m[0] != "model "+modelName() {
+		t.Fatalf("pf-serve was given %q, want the model's name", m)
+	}
+}
+
+// pf-serve's error names the model by the name it was given; the user
+// reads the whole path, in UTF-8.
+func TestModelErrorNamesWholePath(t *testing.T) {
+	d := filepath.Join(t.TempDir(), "用户")
+	fakeInstallAt(t, "badmodel", false, d)
+	_, err := Find([]string{"hi Alice"})
+	if err == nil || !strings.Contains(err.Error(), "failed to read GGUF: "+modelPath()) {
+		t.Fatalf("err = %v, want %s in it", err, modelPath())
+	}
+}
+
 // Warm starts pf-serve before a request asks, and one that can't start
 // says why in Now; a request that is answered clears it.
 func TestWarm(t *testing.T) {
@@ -351,7 +443,7 @@ func TestWarm(t *testing.T) {
 	Warm()
 	wait("no failure", func(s Status) bool { return strings.Contains(s.Failed, "can't load noload") })
 
-	log := fakeInstall(t, "ok", false)
+	log, _ := gpuInstall(t, "ok")
 	srv.failed = "before"
 	Warm()
 	wait("not running", func(s Status) bool { return s.Running && s.Device == "MTL0" && s.Failed == "" })
@@ -401,5 +493,147 @@ func TestCacheKeepsTheLatest(t *testing.T) {
 	}
 	if fs, ok := c.get(k(1)); !ok || len(fs) != 1 {
 		t.Fatal("an entry read lately was dropped")
+	}
+}
+
+// Every pf-serve keeps the engine's own MoE chunk, the window (4096):
+// on an RX 470 through Vulkan 4096 was 6-9% faster than 2048 (#3682), on
+// Metal 2048 was ~6% slower. A PF_MOE_CHUNK the user set is theirs, on
+// every one.
+func TestServeKeepsMoEChunkUnlessUserSets(t *testing.T) {
+	cases := []struct {
+		name   string
+		vulkan bool
+		user   string // "" unset
+		want   []string
+	}{
+		{"vulkan", true, "", []string{"moechunk pf-serve-vulkan ", "moechunk pf-serve-vulkan ", "moechunk pf-serve "}},
+		{"vulkan, user's own", true, "3072", []string{"moechunk pf-serve-vulkan 3072", "moechunk pf-serve-vulkan 3072", "moechunk pf-serve 3072"}},
+	}
+	if runtime.GOOS == "darwin" {
+		cases = append(cases, struct {
+			name   string
+			vulkan bool
+			user   string
+			want   []string
+		}{"metal", false, "", []string{"moechunk pf-serve ", "moechunk pf-serve ", "moechunk pf-serve "}})
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Setenv("PF_MOE_CHUNK", c.user)
+			if c.user == "" {
+				os.Unsetenv("PF_MOE_CHUNK")
+			}
+			log := fakeInstall(t, "gpudies", c.vulkan)
+			if _, err := Find([]string{"hi Alice"}); err != nil {
+				t.Fatal(err)
+			}
+			if got := fakeLines(t, log, "moechunk"); !reflect.DeepEqual(got, c.want) {
+				t.Fatalf("moechunk lines = %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// A request pf-serve takes too long over on the GPU (#3682: 480 KB on an
+// RX 470/580, killed at classifyTimeout) is tried again on the GPU, not
+// moved to a CPU 3x slower for the rest of the run.
+func TestGPUTimeoutStaysOnGPU(t *testing.T) {
+	log, gpu := gpuInstall(t, "gpuhangonce")
+	was := classifyTimeout
+	classifyTimeout = func(int) time.Duration { return 300 * time.Millisecond }
+	t.Cleanup(func() { classifyTimeout = was })
+	got, err := Find([]string{"hi Alice"})
+	if err != nil || !reflect.DeepEqual(got, [][]redact.Found{{person(3, 8)}}) {
+		t.Fatalf("Find = %v, %v", got, err)
+	}
+	if starts := fakeLines(t, log, "start"); !reflect.DeepEqual(starts, []string{gpu, gpu}) {
+		t.Fatalf("starts = %q, want the GPU tried again after its timeout", starts)
+	}
+	if st := Now(); !st.GPU || st.GPUError != "" {
+		t.Fatalf("Now = %+v, want on the GPU with nothing lost", st)
+	}
+	if _, err := Find([]string{"Alice again"}); err != nil {
+		t.Fatal(err)
+	}
+	if starts := fakeLines(t, log, "start"); len(starts) != 2 {
+		t.Fatalf("starts = %q, want the GPU's pf-serve kept", starts)
+	}
+}
+
+// A GPU that hangs twice in a row is a GPU lost: the next request goes
+// to the CPU, as for one that dies. Until the GPU is tried again.
+func TestGPUHungTwiceMovesToCPU(t *testing.T) {
+	log, gpu := gpuInstall(t, "gpuhang")
+	was := classifyTimeout
+	classifyTimeout = func(int) time.Duration { return 300 * time.Millisecond }
+	t.Cleanup(func() { classifyTimeout = was })
+	if _, err := Find([]string{"hi Alice"}); err == nil {
+		t.Fatal("a GPU that hangs twice answered")
+	}
+	if starts := fakeLines(t, log, "start"); !reflect.DeepEqual(starts, []string{gpu, gpu}) {
+		t.Fatalf("starts = %q, want the GPU twice", starts)
+	}
+	srv.mu.Lock()
+	srv.retryAt = time.Time{} // not held back: tried at once
+	srv.mu.Unlock()
+	got, err := Find([]string{"hi Alice"})
+	if err != nil || !reflect.DeepEqual(got, [][]redact.Found{{person(3, 8)}}) {
+		t.Fatalf("Find = %v, %v", got, err)
+	}
+	if starts := fakeLines(t, log, "start"); len(starts) != 3 || starts[2] != "start pf-serve CPU" {
+		t.Fatalf("starts = %q, want the CPU next", starts)
+	}
+	if st := Now(); st.GPU || !strings.Contains(st.GPUError, "didn't answer in") {
+		t.Fatalf("Now = %+v, want on the CPU saying the GPU didn't answer", st)
+	}
+}
+
+// A GPU lost is tried again when its time comes (gpuRetryAfter), with
+// no restart of magpie: the CPU's pf-serve makes way for the GPU's, and a
+// GPU that answers is the model's again.
+func TestLostGPUTriedAgain(t *testing.T) {
+	log, gpu := gpuInstall(t, "gpudiestwice")
+	if _, err := Find([]string{"hi Alice"}); err != nil {
+		t.Fatal(err)
+	}
+	if starts := fakeLines(t, log, "start"); !reflect.DeepEqual(starts, []string{gpu, gpu, "start pf-serve CPU"}) {
+		t.Fatalf("starts = %q, want the GPU twice, then the CPU", starts)
+	}
+	if _, err := Find([]string{"Alice two"}); err != nil {
+		t.Fatal(err)
+	}
+	if starts := fakeLines(t, log, "start"); len(starts) != 3 {
+		t.Fatalf("starts = %q, want the CPU kept until the GPU's time", starts)
+	}
+	srv.mu.Lock()
+	if !srv.cpu || srv.gpuFails != 1 || time.Until(srv.gpuAgain) < 9*time.Minute {
+		t.Fatalf("cpu=%v fails=%d again in %s, want the CPU for 10 minutes", srv.cpu, srv.gpuFails, time.Until(srv.gpuAgain))
+	}
+	srv.gpuAgain = time.Now() // its time has come
+	srv.mu.Unlock()
+	got, err := Find([]string{"Alice three"})
+	if err != nil || !reflect.DeepEqual(got, [][]redact.Found{{person(0, 5)}}) {
+		t.Fatalf("Find = %v, %v", got, err)
+	}
+	if starts := fakeLines(t, log, "start"); len(starts) != 4 || starts[3] != gpu {
+		t.Fatalf("starts = %q, want the GPU tried again", starts)
+	}
+	if st := Now(); !st.GPU || st.GPUError != "" {
+		t.Fatalf("Now = %+v, want the GPU's again", st)
+	}
+	srv.mu.Lock()
+	cpu, fails := srv.cpu, srv.gpuFails
+	srv.mu.Unlock()
+	if cpu || fails != 0 {
+		t.Fatalf("cpu=%v fails=%d after the GPU answered", cpu, fails)
+	}
+}
+
+func TestGPURetryAfter(t *testing.T) {
+	for n, want := range map[int]time.Duration{1: 10 * time.Minute, 2: 20 * time.Minute, 3: 40 * time.Minute, 4: 80 * time.Minute, 5: 2 * time.Hour, 50: 2 * time.Hour} {
+		if got := gpuRetryAfter(n); got != want {
+			t.Errorf("gpuRetryAfter(%d) = %s, want %s", n, got, want)
+		}
 	}
 }

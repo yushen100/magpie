@@ -19,8 +19,17 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 )
+
+// blocked is whether the copy at p is one takeEdits couldn't scan. With
+// none, which is nearly always, p isn't followed: a sync asked for each
+// skill in each agent, and following every one was seconds of a click on
+// Windows (zysicyj on X).
+func (l *Library) blocked(p string) bool {
+	return len(l.blockedSkills) > 0 && l.blockedSkills[realDir(p)]
+}
 
 // takeEdits takes into the library the newest edit made in an agent's copy
 // of each of its skills, before the sync gives the library's to the agents.
@@ -44,10 +53,19 @@ func (l *Library) takeEdits(targets []*Target, res *Result) {
 		var edits []edit
 		seen := map[string]bool{}
 		for _, t := range targets {
-			if t.Skills == "" || t.Desktop != nil || !slices.Contains(s.Agents, t.Agent.ID) {
+			if t.Skills == "" || t.indexed() || t.Unreached != nil || !s.gives(t.Agent.ID) {
 				continue
 			}
-			p := filepath.Join(t.Skills, s.Name)
+			p := skillPath(t, s.Name)
+			// A copy from before Crush's matching folders may hold an edit.
+			if _, err := os.Lstat(p); os.IsNotExist(err) {
+				p = filepath.Join(t.Skills, s.Name)
+			}
+			// an agent in WSL linked to magpie's copy there: an edit made
+			// through the link is in that copy (wsl_skills.go)
+			if t.Store != "" && ours(p, s.Name) && linked(p) {
+				p = filepath.Join(t.Store, s.Name)
+			}
 			if !ours(p, s.Name) || linked(p) || seen[realDir(p)] {
 				continue
 			}
@@ -68,10 +86,66 @@ func (l *Library) takeEdits(targets []*Target, res *Result) {
 				l.untouched[p] = true
 				continue
 			}
-			if sameTree(p, lib) {
+			if sameAsLibrary(p, lib) {
 				continue
 			}
 			edits = append(edits, edit{t.Agent.ID, p, at})
+		}
+		// a copy outside an agent's own folder: an edit made there is the
+		// library's to take as one in an agent's copy is
+		// (a project's that can't be read is said by its sync, as one)
+		other := func(agent, p string) {
+			if seen[realDir(p)] || !ours(p, s.Name) || linked(p) {
+				return
+			}
+			seen[realDir(p)] = true
+			made, ok := copiedAt(p)
+			if !ok {
+				return
+			}
+			at, err := changedAt(p)
+			switch {
+			case err != nil:
+				if agent != "project" {
+					failed(agent, s.Name, p, err)
+				}
+			case !at.After(made):
+				if l.untouched == nil {
+					l.untouched = map[string]bool{}
+				}
+				l.untouched[p] = true
+			case !sameAsLibrary(p, lib):
+				edits = append(edits, edit{agent, p, at})
+			}
+		}
+		// An interrupted Crush migration may leave both entries. Read the
+		// older folder too before syncSkills removes it.
+		for _, t := range targets {
+			if baseID(t) != "crush" || t.Skills == "" || t.Unreached != nil || !s.gives(t.Agent.ID) {
+				continue
+			}
+			if old := filepath.Join(t.Skills, s.Name); old != skillPath(t, s.Name) {
+				other(t.Agent.ID, old)
+			}
+		}
+		// the shared copy (#4958), in ~/.agents/skills where no link could
+		// be made (Windows without the right to), before syncShared sets
+		// the stale copy aside. An agent whose own folder that is has had
+		// its copy read above.
+		if !seen[realDir(sharedSkillsDir())] {
+			other("agents", filepath.Join(sharedSkillsDir(), s.Name))
+		}
+		// a project's copies: of a project that takes copies, and those
+		// of an agent that skips a junction (#6610), where a link was
+		// edited in place in the library's own folder
+		for _, p := range l.Projects {
+			for _, f := range append([]*Project{p}, p.Trees...) {
+				for _, e := range f.Placed {
+					if filepath.Base(filepath.FromSlash(e)) == s.Name {
+						other("project", filepath.Join(f.Dir, filepath.FromSlash(e)))
+					}
+				}
+			}
 		}
 		if len(edits) == 0 {
 			continue
@@ -96,8 +170,19 @@ func (l *Library) takeEdits(targets []*Target, res *Result) {
 				res.fail(e.agent, "skill:"+s.Name, err)
 				continue
 			}
+			// a copy given under another name than the library's
+			// (skill_specname.go) gives the edit back with the library's
+			// own name line
+			named, _, was := renamed(e.path)
+			if named != "" {
+				if err := unname(e.path, was); err != nil {
+					res.fail(e.agent, "skill:"+s.Name, err)
+					continue
+				}
+			}
 			err := mirrorDir(e.path, lib)
 			delete(l.hashes, s.Name)
+			l.specNames = nil
 			if err != nil {
 				res.fail(e.agent, "skill:"+s.Name, err)
 				continue
@@ -105,7 +190,7 @@ func (l *Library) takeEdits(targets []*Target, res *Result) {
 			log.Printf("library: %s changed %s in its copy; the library takes it, and the other agents get it", e.agent, s.Name)
 			// made again, with a mark newer than the edit, so the copy isn't
 			// taken for edited once the library's changes after it
-			if err := copyIn(e.path, s.Name); err != nil {
+			if err := copyInAs(e.path, s.Name, named); err != nil {
 				res.fail(e.agent, "skill:"+s.Name, err)
 			}
 			res.changed(e.agent)
@@ -145,7 +230,7 @@ func changedAt(dir string) (time.Time, error) {
 		if err != nil {
 			return err
 		}
-		if p != dir && skipInSkill(d.Name()) {
+		if p != dir && skipSkillEntry(d.Name(), d.IsDir()) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -163,8 +248,47 @@ func changedAt(dir string) (time.Time, error) {
 	return at, err
 }
 
-func skipInSkill(name string) bool {
-	return name == marker || name == ".git" || name == ".DS_Store"
+// SkipInSkill is whether a name in a skill folder is not part of the
+// skill: magpie's mark on a copy it made, version control's folder, and
+// what a file manager writes into a folder the user opened — Finder's
+// .DS_Store, Windows Explorer's desktop.ini and Thumbs.db, whose case
+// isn't fixed. Every walker of a skill's files leaves the same ones out,
+// so its hash, its tree, a copy of it and a bundle of it agree, and none
+// of them counts as a change the user made to the skill.
+func SkipInSkill(name string) bool {
+	return name == marker || name == ".git" ||
+		strings.EqualFold(name, ".DS_Store") ||
+		strings.EqualFold(name, "desktop.ini") ||
+		strings.EqualFold(name, "Thumbs.db")
+}
+
+// runtimeCacheDirs are folders created by running or checking a skill's
+// scripts (Python bytecode and tool caches), never part of the skill itself.
+var runtimeCacheDirs = map[string]bool{
+	"__pycache__":   true,
+	".pytest_cache": true,
+	".mypy_cache":   true,
+	".ruff_cache":   true,
+}
+
+// isPythonBytecode is whether a file name is compiled Python bytecode (.pyc or .pyo).
+func isPythonBytecode(name string) bool {
+	return len(name) > 4 && (strings.EqualFold(name[len(name)-4:], ".pyc") || strings.EqualFold(name[len(name)-4:], ".pyo"))
+}
+
+// skipSkillEntry is whether an entry in a skill folder is not part of the
+// skill: everything SkipInSkill leaves out, plus Python runtime caches
+// (__pycache__, .pytest_cache, .mypy_cache, .ruff_cache directories and
+// .pyc/.pyo files). Matching directories and files separately keeps a
+// real directory such as fixtures.pyc/ intact.
+func skipSkillEntry(name string, dir bool) bool {
+	if SkipInSkill(name) {
+		return true
+	}
+	if dir {
+		return runtimeCacheDirs[name]
+	}
+	return isPythonBytecode(name)
 }
 
 // keepLibrarySkill copies the library's skill to the backups before an
@@ -187,7 +311,7 @@ func mirrorDir(from, to string) error {
 			return err
 		}
 		rel, _ := filepath.Rel(from, p)
-		if p != from && skipInSkill(d.Name()) {
+		if p != from && skipSkillEntry(d.Name(), d.IsDir()) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}
@@ -237,7 +361,7 @@ func mirrorDir(from, to string) error {
 		if err != nil || p == to {
 			return err
 		}
-		if skipInSkill(d.Name()) {
+		if skipSkillEntry(d.Name(), d.IsDir()) {
 			if d.IsDir() {
 				return filepath.SkipDir
 			}

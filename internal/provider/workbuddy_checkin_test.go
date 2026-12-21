@@ -336,6 +336,11 @@ func TestWorkBuddyCheckinPluginResetRetriesSoon(t *testing.T) {
 		t.Fatalf("a minute on: %+v", rs)
 	}
 
+	// Bun 1.4.4's words for a TLS stream mangled under the fetch, which
+	// 1.4.3 said as the ECONNRESET above
+	if r := wbCheckinFailed(errors.New("EPROTO: The TLS handshake failed. Does the server speak TLS on this port?")); !r.Offline {
+		t.Errorf("Bun's EPROTO read as answered")
+	}
 	for _, msg := range []string{"plugin fetch: HTTP 500", "WorkBuddy refused: code 11140", "Unable to parse the reply"} {
 		if r := wbCheckinFailed(errors.New(msg)); r.Offline {
 			t.Errorf("%q read as never answered", msg)
@@ -406,7 +411,8 @@ func TestWorkBuddyCheckinOnTheCard(t *testing.T) {
 }
 
 // The WorkBuddy plugin's accounts are checked in, and their cards say so;
-// WorkBuddy AI's are not, and a sign-in magpie kept from the retired
+// WorkBuddy AI's are not here (its plugin checks them in itself since
+// 0.2.71, plugins#2538), and a sign-in magpie kept from the retired
 // built-in, not moved yet, is checked in by nothing (#694, Dazzle-sys on
 // 0.1.774: two accounts on the card, credits by day, no check-in).
 func TestWorkBuddyCheckinPluginAccounts(t *testing.T) {

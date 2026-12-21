@@ -205,7 +205,7 @@ func copilotAutoResolve(ctx context.Context, app copilotApp, fresh bool) (copilo
 		req.Header.Set(k, v)
 	}
 	req.Header.Set("X-GitHub-Api-Version", copilotAutoVersion)
-	res, err := http.DefaultClient.Do(req)
+	res, err := Keyed(http.DefaultClient).Do(req)
 	if err != nil {
 		return copilotAutoSession{}, errors.New("Copilot Auto: " + err.Error())
 	}
@@ -287,7 +287,7 @@ func copilotAutoRoute(ctx context.Context, app copilotApp, s copilotSession, bas
 		req.Header.Set(k, v)
 	}
 	req.Header.Set("X-GitHub-Api-Version", copilotAutoV2Version)
-	res, err := http.DefaultClient.Do(req)
+	res, err := Keyed(http.DefaultClient).Do(req)
 	if err != nil {
 		return copilotAutoSession{}, err.Error(), false
 	}
@@ -305,14 +305,14 @@ func copilotAutoRoute(ctx context.Context, app copilotApp, s copilotSession, bas
 	case res.StatusCode/100 != 2:
 		return copilotAutoSession{}, APIError(b, res.Status), false
 	case json.Unmarshal(b, &v) != nil || v.Token == "" || v.Selected.ID == "":
-		return copilotAutoSession{}, "picked no model: " + clipLine(string(b)), false
+		return copilotAutoSession{}, "picked no model: " + clipLine(QuotedReply(b)), false
 	case copilotRefuses(app.Token, v.Selected.ID):
 		return copilotAutoSession{}, "picked " + v.Selected.ID + ", which the account was refused", true
 	}
 	// the pick's endpoints, which the account's list may not give
 	copilotSeenMu.Lock()
 	if _, ok := copilotSeen[v.Selected.ID]; !ok || len(v.Selected.Endpoints) > 0 {
-		copilotSeen[v.Selected.ID] = copilotAPIs(v.Selected.Endpoints)
+		copilotSee(v.Selected.ID, v.Selected.Endpoints)
 	}
 	copilotSeenMu.Unlock()
 	exp := time.Now().Add(copilotAutoReuse).Unix()
@@ -438,7 +438,58 @@ func copilotAutoHeld(token string, a *copilotAutoSession) bool {
 var (
 	copilotSeenMu sync.Mutex
 	copilotSeen   = map[string][]string{}
+	// copilotSeenWS: the models served over the Responses WebSocket
+	copilotSeenWS = map[string]bool{}
+	// copilotSeenIx: the models served on Copilot's /interactions
+	copilotSeenIx = map[string]bool{}
 )
+
+// copilotSee keeps what Copilot said model is served on; under
+// copilotSeenMu.
+func copilotSee(model string, endpoints []string) {
+	copilotSeen[model] = copilotAPIs(endpoints)
+	copilotSeenWS[model] = slices.Contains(endpoints, "ws:/responses")
+	copilotSeenIx[model] = slices.Contains(endpoints, "/interactions")
+}
+
+// CopilotInteractionsModel says Copilot's list named model served on
+// Google's Interactions API, "/interactions" in its supported_endpoints.
+// The Copilot CLI asks such a model there (1.0.129's runtime,
+// interactions_dispatcher.rs, behind its GEMINI_INTERACTIONS_API
+// experiment), with the headers it sends /chat/completions; VS Code's
+// Copilot Chat has no such endpoint (ModelSupportedEndpoint).
+func CopilotInteractionsModel(model string) bool {
+	copilotSeenMu.Lock()
+	defer copilotSeenMu.Unlock()
+	return copilotSeenIx[model]
+}
+
+// CopilotInteractions says a's Copilot list names model on Copilot's
+// Interactions API (CopilotInteractionsModel), the list asked first when
+// it hasn't been read since magpie started; false for any other account,
+// and when the list can't be read.
+func (a *Account) CopilotInteractions(ctx context.Context, model string) bool {
+	return a != nil && a.interactions != nil && a.interactions(ctx, model)
+}
+
+// ServesInteractions says the gateway asks model at p on Copilot's own
+// Interactions API when an Interactions request comes for it (gateway's
+// copilotIxServes), as far as the list magpie keeps says: a Copilot
+// account's model whose list named "/interactions"
+// (catalog.Model.Interactions), with no API or extra fields of the
+// user's own for it. What the gateway has been refused there since isn't
+// known here; such a request then goes on chat completions, as any
+// Interactions request magpie translates does. A list kept before
+// Interactions was read from it says nothing until it is read again.
+func (p Provider) ServesInteractions(model string) bool {
+	if p.Account == nil || p.Account.Agent != "copilot" || p.IsPlugin() || len(p.ExtraBody) > 0 {
+		return false
+	}
+	if _, set := p.ModelAPI(model); set {
+		return false
+	}
+	return slices.ContainsFunc(p.liveByID(model), func(m catalog.Model) bool { return m.Interactions })
+}
 
 func copilotSeenAPIs(model string) []Protocol {
 	copilotSeenMu.Lock()
@@ -452,8 +503,10 @@ func copilotSeenAPIs(model string) []Protocol {
 
 // ForgetCopilotForTest drops what magpie keeps of each Copilot account for
 // the process's life — its session (and the API endpoint it named), Auto's
-// session, the models it was refused, may pick or saw — so a test run
-// again (-count) asks the fake GitHub it serves rather than the last run's.
+// session, the models it was refused, may pick or saw, and the GitHub
+// tokens whose trade was refused — so a test run again (-count), or after
+// another that refused the same token, asks the fake GitHub it serves
+// rather than the last run's.
 func ForgetCopilotForTest() {
 	copilotMu.Lock()
 	copilotSessions = map[string]copilotSession{}
@@ -465,9 +518,12 @@ func ForgetCopilotForTest() {
 	copilotTerms, copilotPicks = map[string]map[string]bool{}, map[string][]string{}
 	copilotTermsMu.Unlock()
 	copilotSeenMu.Lock()
-	copilotSeen = map[string][]string{}
+	copilotSeen, copilotSeenWS, copilotSeenIx = map[string][]string{}, map[string]bool{}, map[string]bool{}
 	copilotSeenMu.Unlock()
 	copilotRefusedMu.Lock()
 	copilotRefusedAt = map[string]map[string]time.Time{}
 	copilotRefusedMu.Unlock()
+	copilotRefusals.Lock()
+	copilotRefusals.at, copilotRefusals.status, copilotRefusals.said = map[string]time.Time{}, map[string]int{}, map[string]error{}
+	copilotRefusals.Unlock()
 }

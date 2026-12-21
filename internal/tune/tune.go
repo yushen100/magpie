@@ -85,6 +85,18 @@ func WeightsFor(model string) Weights {
 	return Weights{Read: 0.1, Write: 1, Write1h: 1, Out: 8}
 }
 
+// Weigh gives the weights a model's calls are replayed at: what magpie
+// bills the provider that served them, where the caller knows it (#3435:
+// Copilot bills an hour's cache write as a 5-minute one), else WeightsFor.
+type Weigh func(model string) Weights
+
+func (w Weigh) of(model string) Weights {
+	if w == nil {
+		return WeightsFor(model)
+	}
+	return w(model)
+}
+
 // Point is one setting tried and what the period would have cost with it,
 // and how many compactions it would have made there: what a window over
 // the leanest buys, said beside what it costs (#1860). Wait is the seconds
@@ -119,7 +131,7 @@ type Facts struct {
 	Timed int `json:"timed,omitempty"`
 }
 
-// Compaction is the window advised for one model of an agent.
+// Compaction is the window advised for an agent's calls.
 type Compaction struct {
 	Model   string  `json:"model"`
 	Current int     `json:"current"` // the window it runs with
@@ -151,11 +163,18 @@ type CompactOpts struct {
 	// Current is the window it runs with now; 0 when nothing sets one,
 	// and tune takes it from where its compactions were made
 	Current int
+	// Default is the window the agent defaults to under auto-compaction
+	// when Current is 0 and fewer than 3 compactions have been observed
+	// (e.g. Claude Code's 400K auto-compact default on native 1M models).
+	// When 0, Compact falls back to Window (or Max).
+	Default int
 	// Window is the model's whole window, the most a setting can give; 0
 	// when it isn't known, and then nothing short of Max caps a setting
 	// (zhemu on Discord: a 1M model magpie had no window for was offered
 	// no more than the largest prompt it had been sent, 412K)
 	Window int
+	// Weigh prices the calls; nil weighs them at WeightsFor
+	Weigh Weigh
 }
 
 const (
@@ -203,7 +222,7 @@ func streams(cs []Call) [][]Call {
 	out := make([][]Call, 0, len(keys))
 	for _, k := range keys {
 		s := by[k]
-		sort.SliceStable(s, func(i, j int) bool { return s[i].Time.Before(s[j].Time) })
+		slices.SortStableFunc(s, func(a, b Call) int { return a.Time.Compare(b.Time) })
 		out = append(out, s)
 	}
 	return out
@@ -287,33 +306,35 @@ func base(ss [][]Call) int {
 // from where it was. A compaction reads the whole prompt, writes a summary
 // (after less base, as output), the next call writes the summary to the
 // cache, and the calls after it read back rework.
-func replayCompact(ss [][]Call, threshold, after, b, rework int, w Weights, write float64) (float64, int, int) {
+func replayCompact(ss [][]Call, threshold, after, b, rework int, prices map[string]Weights) (float64, int, int) {
 	cost, n, over := 0.0, 0, 0
 	summary := max(0, after-b)
 	for _, s := range ss {
+		w := prices[s[0].Model]
 		ctx := s[0].Prompt
-		cost += float64(ctx)*write + float64(s[0].Out)*w.Out
+		cost += float64(ctx)*w.Write + float64(s[0].Out)*w.Out
 		for i := 1; i < len(s); i++ {
+			w = prices[s[i].Model]
 			d := s[i].Prompt - s[i-1].Prompt
 			if d < 0 || compacted(s[i-1].Prompt, s[i].Prompt) {
 				d = 0
 			}
 			if ctx+d > threshold && ctx > after {
-				cost += float64(ctx)*w.Read + float64(summary)*w.Out + float64(summary+rework)*write
+				cost += float64(ctx)*w.Read + float64(summary)*w.Out + float64(summary+rework)*w.Write
 				ctx = after + rework
 				n++
 			}
 			if ctx+d > threshold {
 				over++
 			}
-			cost += float64(ctx)*w.Read + float64(d)*write + float64(s[i].Out)*w.Out
+			cost += float64(ctx)*w.Read + float64(d)*w.Write + float64(s[i].Out)*w.Out
 			ctx += d
 		}
 	}
 	return cost, n, over
 }
 
-// Compact advises the window to compact at for one model's calls of an
+// Compact advises the window to compact at for the calls of an
 // agent, or nil when there is too little to go on: a few calls, or none
 // that ever came near a window.
 func Compact(cs []Call, o CompactOpts) *Compaction {
@@ -323,17 +344,22 @@ func Compact(cs []Call, o CompactOpts) *Compaction {
 		return nil
 	}
 	model := cs[0].Model
-	w := WeightsFor(model)
-	write := w.Write
+	prices := make(map[string]Weights)
 	var wrote, wrote1 int
 	for _, c := range cs {
+		if _, ok := prices[c.Model]; !ok {
+			prices[c.Model] = o.Weigh.of(c.Model)
+		}
 		wrote += c.Wrote
 		wrote1 += c.Wrote1
 	}
 	if wrote > 0 {
 		f.Hour = float64(wrote1) / float64(wrote)
 		if f.Hour > 0.5 {
-			write = w.Write1h
+			for m, w := range prices {
+				w.Write = w.Write1h
+				prices[m] = w
+			}
 		}
 	}
 	b := base(ss)
@@ -352,6 +378,8 @@ func Compact(cs []Call, o CompactOpts) *Compaction {
 		switch {
 		case f.Compacts >= 3:
 			cur = roundTo(f.Peak+o.Reserve, o.Step)
+		case o.Default > 0:
+			cur = o.Default
 		case o.Window > 0:
 			cur = o.Window
 		default:
@@ -376,7 +404,7 @@ func Compact(cs []Call, o CompactOpts) *Compaction {
 	}
 	r := &Compaction{Model: model, Current: cur, Window: o.Window, Facts: f}
 	run := func(v int) Point {
-		c, n, _ := replayCompact(ss, max(after+1, v-o.Reserve), after, b, rework, w, write)
+		c, n, _ := replayCompact(ss, max(after+1, v-o.Reserve), after, b, rework, prices)
 		return Point{Value: v, Cost: c, Compacts: n, Wait: n * f.Took}
 	}
 	now := run(cur)
@@ -429,7 +457,7 @@ func Compact(cs []Call, o CompactOpts) *Compaction {
 	if r.Cost <= 0 || (r.Cost-r.Low)/r.Cost < sameCost {
 		r.Best, r.Low, r.WaitBest = cur, r.Cost, r.Wait
 	}
-	_, _, over := replayCompact(ss, max(after+1, r.Best-o.Reserve), after, b, rework, w, write)
+	_, _, over := replayCompact(ss, max(after+1, r.Best-o.Reserve), after, b, rework, prices)
 	f.Long = float64(over) / float64(max(1, f.Calls))
 	r.Facts = f
 	return r
@@ -472,18 +500,27 @@ type TTL struct {
 }
 
 // replayTTL is what the streams would have cost with the cache kept for
-// ttl at write per token: a call within it of the one before reads what
-// that one sent and writes what it adds; one after it, or after a
-// compaction, writes its whole prompt again.
-func replayTTL(ss [][]Call, ttl time.Duration, write float64) float64 {
+// ttl, each call at its own model's weights (an hour's writes at Write1h):
+// a call within it of the one before reads what that one sent and writes
+// what it adds; one after it, a model switch or a compaction writes its whole
+// prompt again.
+func replayTTL(ss [][]Call, ttl time.Duration, hour bool, weigh Weigh) float64 {
 	cost := 0.0
 	for _, s := range ss {
-		w := WeightsFor(s[0].Model)
-		cost += float64(s[0].Prompt) * write
-		for i := 1; i < len(s); i++ {
-			p, c := s[i-1].Prompt, s[i].Prompt
+		for i, call := range s {
+			w := weigh.of(call.Model)
+			write := w.Write
+			if hour {
+				write = w.Write1h
+			}
+			c := call.Prompt
+			if i == 0 || call.Model != s[i-1].Model {
+				cost += float64(c) * write
+				continue
+			}
+			p := s[i-1].Prompt
 			switch {
-			case s[i].Time.Sub(s[i-1].Time) > ttl, compacted(p, c):
+			case call.Time.Sub(s[i-1].Time) > ttl, compacted(p, c):
 				cost += float64(c) * write
 			case c >= p:
 				cost += float64(p)*w.Read + float64(c-p)*write
@@ -498,8 +535,9 @@ func replayTTL(ss [][]Call, ttl time.Duration, write float64) float64 {
 // CacheTTL advises Claude Code's cache lifetime for calls, all of the
 // main conversation or all beside it; nil when there is too little to go
 // on. current is the one set, "" when nothing sets one, and tune takes
-// it from what the calls' cache writes were kept for.
-func CacheTTL(cs []Call, current string) *TTL {
+// it from what the calls' cache writes were kept for. weigh prices the
+// calls; nil weighs them at WeightsFor.
+func CacheTTL(cs []Call, current string, weigh Weigh) *TTL {
 	ss := streams(cs)
 	f := observe(ss)
 	if f.Calls < 50 {
@@ -536,10 +574,9 @@ func CacheTTL(cs []Call, current string) *TTL {
 			current = "1h"
 		}
 	}
-	w := WeightsFor(cs[0].Model)
 	r := &TTL{Current: current, Facts: f}
-	r.Short = replayTTL(ss, 5*time.Minute, w.Write)
-	r.Hour = replayTTL(ss, time.Hour, w.Write1h)
+	r.Short = replayTTL(ss, 5*time.Minute, false, weigh)
+	r.Hour = replayTTL(ss, time.Hour, true, weigh)
 	r.Cost, r.Best, r.Low = r.Short, "5m", r.Short
 	if current == "1h" {
 		r.Cost = r.Hour

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/filememo"
+	"github.com/yetone/magpie/internal/lastgood"
 	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/steady"
 )
@@ -52,28 +53,114 @@ func Tools(ctx context.Context) ([]PluginTools, error) {
 }
 
 // ToolTimeout is how long a tool may run before its call is answered that
-// it took too long. Agents give a tool call as little as 60 s (the MCP
-// SDK's request timeout), so it ends a little before that.
-var ToolTimeout = 55 * time.Second
+// it took too long: ten minutes, for a tool that drives a desktop or a
+// browser. A call the agent gives up on first ends the tool then (its
+// ctx.abort). The Library gives the agents a plugin's tools server goes
+// to a tool timeout past this one where their config takes one
+// (library.pluginCallWait), as most stop at a minute unless told.
+var ToolTimeout = 10 * time.Minute
+
+// ToolAnswer is what a tool answered: its text, and the MCP content parts
+// it gave (an image, say) when it gave any, its text among them.
+type ToolAnswer struct {
+	Text    string            `json:"text"`
+	Content []json.RawMessage `json:"content,omitempty"`
+}
+
+// Parts are the answer as an MCP tools/call result's content: the parts
+// the tool gave, else its text.
+func (a ToolAnswer) Parts() []any {
+	if len(a.Content) == 0 {
+		return []any{map[string]any{"type": "text", "text": a.Text}}
+	}
+	out := make([]any, len(a.Content))
+	for i, p := range a.Content {
+		out[i] = p
+	}
+	return out
+}
+
+// took is d as the host says it: 300ms, 600s.
+func took(d time.Duration) string {
+	if d >= time.Second && d%time.Second == 0 {
+		return fmt.Sprintf("%ds", d/time.Second)
+	}
+	return d.String()
+}
+
+// SkillsRead is the permission a plugin asks for in its package.json's
+// magpie.permissions to have its tools read the Library skills the
+// calling agent is given: ctx.skills and ctx.readSkill(name) in the host.
+const SkillsRead = "skills:read"
+
+// ToolSkill is a Library skill the agent a tool runs for is given, as a
+// tool of a plugin that asks for SkillsRead is told of it.
+type ToolSkill struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	// Source is where it came from: a GitHub URL, a git address or a
+	// folder; "" for one made in the Library
+	Source string `json:"source"`
+	// Manual is its disable-model-invocation
+	Manual bool `json:"manual,omitempty"`
+	// File is its SKILL.md, which the host reads for ctx.readSkill and
+	// never hands the plugin
+	File string `json:"file"`
+}
+
+// ToolSkills are the Library skills agent ("" for an app magpie can't
+// tell) is given, set by the library (library/tool_skills.go), which
+// can't be imported here. An error is the skills unknown, never none.
+var ToolSkills func(agent string) ([]ToolSkill, error)
+
+// readsSkills says the loaded plugin spec asked for SkillsRead: only its
+// tools' calls read the Library, so no other tool's call pays for it.
+func readsSkills(ctx context.Context, spec string) bool {
+	loaded, err := Plugins(ctx)
+	if err != nil {
+		return false
+	}
+	for _, l := range loaded {
+		if l.Spec == spec {
+			return l.ReadsSkills
+		}
+	}
+	return false
+}
 
 // RunTool runs the plugin spec's tool name with args (a JSON object) in
-// the host: its answer as text. agent is the agent that called it, as the
-// tool's context names it.
-func RunTool(ctx context.Context, spec, name string, args json.RawMessage, agent string) (string, error) {
+// the host: what it answered. agent is the agent that called it, as the
+// tool's context names it. ctx ending ends the tool. A plugin that asks
+// for SkillsRead is given the skills agent is given (ToolSkills) with it,
+// or why they couldn't be read.
+func RunTool(ctx context.Context, spec, name string, args json.RawMessage, agent string) (ToolAnswer, error) {
 	if len(args) == 0 || string(args) == "null" {
 		args = json.RawMessage("{}")
 	}
-	var out struct {
-		Text string `json:"text"`
-	}
-	err := callWithTimeout(ctx, "tool", map[string]any{
+	payload := map[string]any{
 		"spec": spec, "name": name, "args": args, "agent": agent,
 		"ms": ToolTimeout.Milliseconds(),
-	}, &out, ToolTimeout+5*time.Second)
-	if errors.Is(err, context.DeadlineExceeded) {
-		return "", fmt.Errorf("%s took longer than %s", name, ToolTimeout)
 	}
-	return out.Text, err
+	if f := ToolSkills; f != nil && readsSkills(ctx, spec) {
+		skills, err := f(agent)
+		if err != nil {
+			payload["skillsError"] = err.Error()
+		} else {
+			if skills == nil {
+				skills = []ToolSkill{}
+			}
+			payload["skills"] = skills
+		}
+	}
+	var out ToolAnswer
+	err := callWithTimeout(ctx, "tool", payload, &out, ToolTimeout+5*time.Second)
+	if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		return ToolAnswer{}, fmt.Errorf("%s took longer than %s", name, took(ToolTimeout))
+	}
+	if err != nil {
+		return ToolAnswer{}, err
+	}
+	return out, nil
 }
 
 // toolsPath is where the tools the host last loaded are noted, by plugin:
@@ -111,7 +198,43 @@ func noteTools(loaded []Loaded) {
 	defer filememo.Forget() // the gateway follows this note (Written)
 	if err := writeWhole(toolsPath(), append(b, '\n')); err != nil {
 		log.Printf("plugin tools: noting them: %v", err)
+		return
 	}
+	if f := ToolsNoted; f != nil {
+		toolsNoting.Add(1)
+		go func() {
+			defer toolsNoting.Done()
+			f()
+		}()
+	}
+}
+
+// toolsNoting counts the ToolsNoted calls under way: the library's syncs
+// write agents' settings, so Settle waits for them before a test's folder
+// goes (#7611).
+var toolsNoting sync.WaitGroup
+
+// ToolsNoted is called once the note of which plugins give tools has
+// changed: the library gives a plugin that gives tools a server of its
+// own then (library/plugin_tools.go), which can't be imported here.
+var ToolsNoted func()
+
+// ReadList is plugins.json, or an error when it couldn't be read or
+// parsed: the plugins installed are then unknown, never none. No file is
+// no plugin.
+func ReadList() (List, error) {
+	b, err := lastgood.Read(listPath(), lastgood.JSON)
+	if errors.Is(err, fs.ErrNotExist) {
+		return List{}, nil
+	}
+	if err != nil {
+		return List{}, err
+	}
+	var l List
+	if err := json.Unmarshal(b, &l); err != nil {
+		return List{}, fmt.Errorf("%s: %w", listPath(), err)
+	}
+	return l, nil
 }
 
 // ToolsOn counts the plugins on in plugins.json that gave tools when the

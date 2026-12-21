@@ -49,6 +49,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     await ctx.addInitScript(() => { try { if (!sessionStorage.getItem("seeded")) { localStorage.setItem("magpie.libTab", "skills"); sessionStorage.setItem("seeded", "1"); } } catch {} });
     const page = await ctx.newPage();
     page.setDefaultTimeout(5000);
+    page.setDefaultNavigationTimeout(60000);
     const errors = [];
     page.on("pageerror", (e) => errors.push(e.message));
     let open;
@@ -72,7 +73,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     assert.equal(await skel.getAttribute("aria-busy"), "true");
 
     const tabs = v.locator(".lib-head .lib-tabs .opt");
-    assert.deepEqual(await tabs.allTextContents(), ["Instructions", "MCP servers", "Skills", "Hooks", "Subagents", "RTK"]);
+    assert.deepEqual(await tabs.allTextContents(), ["Instructions", "Memory", "MCP servers", "Skills", "Hooks", "Environment variables", "Subagents", "Slash commands", "Rules", "Claude plugins", "RTK", "billion-context", "context-mode"]);
     assert.equal(await v.locator(".lib-tabs .opt.on").textContent(), "Skills");
     assert.ok(await v.locator(".lib-head .lib-more").isDisabled(), "the folder waits for the library");
     // Skills in outline: rows with a switch, no section heading
@@ -89,7 +90,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     open();
     await v.locator(".lib-head .lib-more:not([disabled])").waitFor();
     assert.equal(await v.locator(".lib-skel").count(), 0, "the outline goes");
-    assert.deepEqual(await v.locator(".lib-tabs .opt").allTextContents(), ["Instructions", "MCP servers · 1", "Skills · 1", "Hooks", "Subagents", "RTK"]);
+    assert.deepEqual(await v.locator(".lib-tabs .opt").allTextContents(), ["Instructions", "Memory", "MCP servers · 1", "Skills · 1", "Hooks", "Environment variables", "Subagents", "Slash commands", "Rules", "Claude plugins", "RTK", "billion-context", "context-mode", "Pi packages"]);
     assert.equal(await v.locator(".lib-tabs .opt.on").textContent(), "Instructions");
     assert.equal(await v.locator(".lib-head .lib-more").getAttribute("title"), "~/.magpie/library");
     const after = await v.locator(".lib-tabs").boundingBox();
@@ -109,9 +110,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
       t.after(() => browser.close());
       const ctx = await browser.newContext({ viewport: { width, height: 800 } });
-      await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); } catch {} });
+      // the tab's In your agents part, which waits on the whole read
+      await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); localStorage.setItem("magpie.skillPart", "found"); } catch {} });
       const page = await ctx.newPage();
       page.setDefaultTimeout(5000);
+      page.setDefaultNavigationTimeout(60000);
       const errors = [];
       page.on("pageerror", (e) => errors.push(e.message));
       let open;
@@ -138,11 +141,18 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const wait = v.locator(".lib-found-wait");
       await wait.waitFor();
       assert.equal(await wait.getAttribute("aria-busy"), "true");
-      assert.match(await wait.textContent(), /In your agents.*Looking through the agents' skill folders…/);
-      await v.getByText("grilling", { exact: true }).first().waitFor();
+      const seg = (k) => v.locator(`.lib-skillparts .opt[data-seg="${k}"]`);
+      assert.match(await seg("found").textContent(), /In your agents/);
+      assert.equal(await seg("found").getAttribute("aria-pressed"), "true");
+      assert.match(await wait.textContent(), /Looking through the agents' skill folders…/);
       const box = await wait.boundingBox();
       assert.ok(box.x >= 0 && box.x + box.width <= width, "the row fits");
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "no sideways scroll");
+      // the library's own skills are there from the glance, in their part
+      await seg("library").click();
+      await v.getByText("grilling", { exact: true }).first().waitFor();
+      await seg("found").click();
+      await wait.waitFor();
 
       open();
       await v.getByText("deck", { exact: true }).first().waitFor();

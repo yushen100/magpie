@@ -48,6 +48,44 @@ func TestUserPath(t *testing.T) {
 	}
 }
 
+// A CLI whose installer makes ~/.local/bin after magpie started is found
+// there, ahead of an older one in Homebrew's folder, as a terminal finds
+// it, without a restart (AnderLu29 on X: agy updated, magpie still ran
+// and showed the old one until it was restarted).
+func TestUserPathFolderMadeLater(t *testing.T) {
+	home, root := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv(sandboxVar, root)
+	brew := SystemDirs("/usr/local/bin")[0]
+	testenv.Program(t, filepath.Join(brew, "agy"), "#!/bin/sh\necho 1.5.21\n")
+	sh := filepath.Join(root, "sh")
+	testenv.Program(t, sh, "#!/bin/sh\neval \"$2\"\n")
+	t.Setenv("SHELL", sh)
+	t.Setenv("PATH", "/usr/bin:/bin")
+
+	UserPath()
+	if p, err := LookPath("agy"); err != nil || p != filepath.Join(brew, "agy") {
+		t.Fatalf("agy before the install = %q, %v", p, err)
+	}
+	local := filepath.Join(home, ".local", "bin")
+	testenv.Program(t, filepath.Join(local, "agy"), "#!/bin/sh\necho 1.5.24\n")
+	// LookPath's answer is kept while PATH's folders are unchanged, and
+	// asked again once a new one has settled (lookSettle)
+	end := time.Now().Add(5 * time.Second)
+	p, _ := LookPath("agy")
+	for p != filepath.Join(local, "agy") && time.Now().Before(end) {
+		time.Sleep(50 * time.Millisecond)
+		p, _ = LookPath("agy")
+	}
+	if p != filepath.Join(local, "agy") {
+		t.Fatalf("agy installed in a new ~/.local/bin = %q; want %q (PATH %q)", p, filepath.Join(local, "agy"), os.Getenv("PATH"))
+	}
+	if v := Version(p); v != "1.5.24" {
+		t.Errorf("Version(%q) = %q, want 1.5.24", p, v)
+	}
+}
+
 // A desktop app started from the Finder doesn't have the variables a shell
 // profile exports either; the agents' folders among them come from the login
 // shell by the time UserPath returns (atie on Discord: PI_CODING_AGENT_DIR in
@@ -110,11 +148,14 @@ func TestLoginEnvProxyVarsNotSet(t *testing.T) {
 	exec.Command(sh, "-c", ":").Run()
 	login.Lock()
 	dirs, vars, at := login.dirs, login.vars, login.at
+	said := loginSaid.Load()
 	login.dirs, login.vars, login.at = nil, nil, time.Time{}
+	loginSaid.Store(nil)
 	login.Unlock()
 	t.Cleanup(func() {
 		login.Lock()
 		login.dirs, login.vars, login.at = dirs, vars, at
+		loginSaid.Store(said)
 		login.Unlock()
 	})
 
@@ -132,6 +173,13 @@ func TestLoginEnvProxyVarsNotSet(t *testing.T) {
 	}
 	if got := LoginEnv("ALL_PROXY"); got != "" {
 		t.Fatalf("ALL_PROXY = %q, want none", got)
+	}
+	// netproxy reads them on every request, without waiting on the shell
+	if got := LoginEnvSaid("HTTP_PROXY"); got != "http://127.0.0.1:7890" {
+		t.Fatalf("LoginEnvSaid(HTTP_PROXY) = %q, want the profile's", got)
+	}
+	if got := LoginEnvSaid("no_proxy"); got != "localhost,127.0.0.1" {
+		t.Fatalf("LoginEnvSaid(no_proxy) = %q, want the profile's", got)
 	}
 }
 
@@ -503,6 +551,50 @@ func TestAskShellRealFishAutostart(t *testing.T) {
 			[]byte("set -g fish_greeting 'Welcome to fish'\nfish_add_path -g "+bin+"\n"+block), 0o644)
 		if p, _ := askShell(fish); !slices.Contains(filepath.SplitList(p), bin) {
 			t.Fatalf("%s: PATH = %q, want %q in it", name, p, bin)
+		}
+	}
+}
+
+// ErEbus on Discord: a CLI installed under ~/.local/share/pnpm/bin or a
+// custom PNPM_HOME is found by FindTool / UserBinDirs without duplicating
+// directories when PNPM_HOME points at a default pnpm location.
+func TestUserBinDirsPnpm(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("PATH", t.TempDir())
+
+	pnpmBinDir := filepath.Join(home, ".local", "share", "pnpm", "bin")
+	os.MkdirAll(pnpmBinDir, 0o755)
+	pi := filepath.Join(pnpmBinDir, "pi")
+	testenv.Program(t, pi, "#!/bin/sh\n")
+
+	custom := filepath.Join(home, "my-pnpm")
+	os.MkdirAll(filepath.Join(custom, "bin"), 0o755)
+	piCustom := filepath.Join(custom, "pi-custom")
+	piCustomBin := filepath.Join(custom, "bin", "pi-custom-bin")
+	testenv.Program(t, piCustom, "#!/bin/sh\n")
+	testenv.Program(t, piCustomBin, "#!/bin/sh\n")
+
+	t.Setenv("PNPM_HOME", custom)
+	if got := FindTool("pi"); got != pi {
+		t.Errorf("FindTool(pi) = %q, want %q", got, pi)
+	}
+	if got := FindTool("pi-custom"); got != piCustom {
+		t.Errorf("FindTool(pi-custom) = %q, want %q", got, piCustom)
+	}
+	if got := FindTool("pi-custom-bin"); got != piCustomBin {
+		t.Errorf("FindTool(pi-custom-bin) = %q, want %q", got, piCustomBin)
+	}
+
+	// PNPM_HOME matching ~/.local/share/pnpm must not produce duplicate entries.
+	t.Setenv("PNPM_HOME", filepath.Join(home, ".local", "share", "pnpm"))
+	dirs := UserBinDirs()
+	seen := map[string]int{}
+	for _, d := range dirs {
+		seen[d]++
+		if seen[d] > 1 {
+			t.Errorf("UserBinDirs() duplicated %q: %v", d, dirs)
 		}
 	}
 }

@@ -8,15 +8,18 @@ package provider
 // else that talks to the vendor reads it as before.
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 )
 
 // KeyAccount is a saved key after the first. Off keeps it without using it.
@@ -24,6 +27,10 @@ type KeyAccount struct {
 	Name string `json:"name,omitempty"`
 	Key  string `json:"key"`
 	Off  bool   `json:"off,omitempty"`
+	// OffUntil is when a key turned off for a while is used again by
+	// itself, RFC 3339 (key_off_until.go); "" for one off until turned on
+	// again. A string, as an account's is: one that doesn't read is due.
+	OffUntil string `json:"offUntil,omitempty"`
 	// Protocol, when set, is the only one the key works with: some relays
 	// give out one key for Anthropic and another for OpenAI. Empty is any.
 	Protocol Protocol `json:"protocol,omitempty"`
@@ -31,6 +38,11 @@ type KeyAccount struct {
 	// routing is Weighted (#841): one with 3 takes three for every one a
 	// key with 1 takes. None, or 0, counts as 1.
 	Weight int `json:"weight,omitempty"`
+	// Plan, on a preset whose plans are sold on keys of their own
+	// (PresetDef.KeyPlans), is the id of the Region the key is for: its
+	// requests go to that plan's endpoints, and it is asked only for that
+	// plan's models. Empty is the provider's own plan, as before.
+	Plan string `json:"plan,omitempty"`
 }
 
 // KeyInfo describes one of a provider's keys without giving it away.
@@ -40,13 +52,70 @@ type KeyInfo struct {
 	Masked string `json:"masked"`
 	Active bool   `json:"active"` // the first, where requests go
 	On     bool   `json:"on"`     // in use: the first, or next in line
+	// OffUntil is when a key stopped for a while is used again by itself;
+	// nil while it is on, or off until turned on again
+	OffUntil *time.Time `json:"offUntil,omitempty"`
 
 	Protocol Protocol `json:"protocol,omitempty"` // the only one it works with
 	Weight   int      `json:"weight,omitempty"`   // its share when routing is Weighted
+	Plan     string   `json:"plan,omitempty"`     // its plan's region id, "" for the provider's
 
 	// Rest is why the gateway passes it over now, after a failure, and
 	// until when; nil while it takes requests.
 	Rest *KeyRest `json:"rest,omitempty"`
+	// Rests are its models' own rests and notices (key/model), soonest
+	// back first: where a refusal rests the model alone (OpenCode Go's
+	// paid models with its windows used up), the key still serves the
+	// others, so the row says which are out without dimming the key
+	// (xzhih on X, #7773).
+	Rests []KeyRest `json:"rests,omitempty"`
+	// Spend is the spend cap set on it and what it has spent in its
+	// period; nil with none.
+	Spend *KeySpend `json:"spend,omitempty"`
+	// UsageCap: its own usage windows are read, so it can be capped at a
+	// share of them; CapHeld is how the cap holds it now (key_allowance.go,
+	// account_caps.go), nil while it takes requests
+	UsageCap bool         `json:"usageCap,omitempty"`
+	CapHeld  *KeyCapState `json:"capHeld,omitempty"`
+	// Balance is the balance the user typed for it and what is left of
+	// it by magpie's count (key_balance_own.go); nil with none.
+	Balance *BalanceEstimate `json:"balance,omitempty"`
+	// BalanceAuth is the balance query of its own account, where it isn't
+	// the provider's (key_balance_auth.go); nil with none.
+	BalanceAuth *KeyBalanceAuthInfo `json:"balanceAuth,omitempty"`
+	// AccessKey is the access key of its own account its plan is read
+	// with, where it isn't the provider's (key_access_key.go); nil with
+	// none.
+	AccessKey *KeyAccessKeyInfo `json:"accessKey,omitempty"`
+	// Qianfan is the Baidu Cloud console sign-in of its own account its
+	// Token Plan is read with, where it isn't the provider's
+	// (qianfan_plan.go); nil with none.
+	Qianfan *KeySignInInfo `json:"qianfan,omitempty"`
+	// Qianwen is the Qwen AI platform sign-in of its own account its
+	// plan is read with (qianwen_plan.go); nil with none.
+	Qianwen *KeySignInInfo `json:"qianwen,omitempty"`
+}
+
+// KeySpend is a key's spend cap as its row tells it: the cap, what magpie
+// counted spent in its period, when that renews (none for a cap in all),
+// and whether routing holds the key at it now.
+type KeySpend struct {
+	SpendCap
+	Spent float64    `json:"spent"`
+	Reset *time.Time `json:"reset,omitempty"`
+	Held  bool       `json:"held,omitempty"`
+}
+
+// KeyCapState is a key held at its usage cap: the share used of the fullest
+// window at its cap, that cap and when the last such window renews (zero
+// when one doesn't say). Free are the models on its list the cap holds
+// none of (KeyCapLeaves): OpenCode Go's free models, which no window
+// counts, still go to the key (xzhih on X, #7773).
+type KeyCapState struct {
+	Used float64   `json:"used"`
+	Cap  float64   `json:"cap"`
+	Back time.Time `json:"back,omitzero"`
+	Free []string  `json:"free,omitempty"`
 }
 
 // KeyRest is a key's rest as the gateway keeps it: failQuota, failRate…,
@@ -56,6 +125,28 @@ type KeyRest struct {
 	Status int       `json:"status"`
 	Until  time.Time `json:"until"`
 	Key    string    `json:"key"`
+	// Probed: the gateway asks it again in the background, and lifts the
+	// rest as soon as it answers (gateway/rest_probe.go)
+	Probed bool `json:"probed,omitempty"`
+	// By: what set how long (gateway.Rest.By): "resets" or "retry-after"
+	// when the vendor named the time, "disabled" for an account its
+	// vendor disabled, out until the user acts
+	By string `json:"by,omitempty"`
+	// Vendor: who disabled it, for a "disabled" rest (gateway.Rest.Vendor)
+	Vendor string `json:"vendor,omitempty"`
+	// Model: the one model resting, the account still answering its
+	// others; "" for the whole account or key
+	Model string `json:"model,omitempty"`
+	// Error: what the vendor said
+	Error string `json:"error,omitempty"`
+	// Rate: the vendor called it a rate limit and named when it lifts
+	// (gateway.Rest.Rate): the page says rate limited, not quota used up
+	Rate bool `json:"rate,omitempty"`
+	// Notice: it rests no more, but the vendor's limit is still shown
+	// (gateway.LimitNotice): Until is when the vendor said it lifts, zero
+	// when it named no time, and At when it was refused
+	Notice bool      `json:"notice,omitempty"`
+	At     time.Time `json:"at,omitzero"`
 }
 
 // RestKey is what the gateway rests the key k of a provider by: the
@@ -90,10 +181,125 @@ func (p Provider) severalOn() bool {
 	return false
 }
 
-func keyID(key string) string {
-	sum := sha256.Sum256([]byte(key))
-	return hex.EncodeToString(sum[:5])
+// KeyShown is how a key is shown: by the name the user gave it, else
+// masked. Every list, card, log and message names a key through it (or
+// KeyInfo.Shown, KeyShownOf), so a key reads the same everywhere
+// (quentin_hsu on X: a named key still read as its mask in places).
+func KeyShown(name, key string) string {
+	if name != "" {
+		return name
+	}
+	return Mask(key)
 }
+
+// Shown is KeyShown of a listed key: its name, else masked, else its
+// fingerprint.
+func (k KeyInfo) Shown() string {
+	if k.Name != "" {
+		return k.Name
+	}
+	if k.Masked != "" {
+		return k.Masked
+	}
+	return k.ID
+}
+
+// KeyShownOf is how the key of fingerprint kid, one of the provider pid's,
+// is shown now: by its name as it is now, so a rename reaches what was
+// recorded before it; else kept, what the record kept of it (its name or
+// mask then); else kid.
+func KeyShownOf(pid, kid, kept string) string {
+	if p := lookIn(sharedAll(), pid); p != nil && kid != "" {
+		if p.Key != "" && keyID(p.Key) == kid {
+			return KeyShown(p.KeyName, p.Key)
+		}
+		for _, k := range p.Keys {
+			if k.Key != "" && keyID(k.Key) == kid {
+				return KeyShown(k.Name, k.Key)
+			}
+		}
+	}
+	return cmp.Or(kept, kid)
+}
+
+// RestParts are the parts of a rest or checkpoint id as the gateway makes
+// them (RestKey, ServedID): "pid@user" an account's, "pid#kid" a key's,
+// "pid" a provider's with one key, each with "/model" after it for a
+// rest of one model. A provider's id holds none of the marks, nor an
+// account or a fingerprint a "/", so the first mark ends the id and the
+// first "/" the account, whatever the model's id holds.
+func RestParts(id string) (pid, user, kid, model string) {
+	i := strings.IndexAny(id, "@#/")
+	if i < 0 {
+		return id, "", "", ""
+	}
+	pid, mark, rest := id[:i], id[i], id[i+1:]
+	if mark == '/' {
+		return pid, "", "", rest
+	}
+	who, model, _ := strings.Cut(rest, "/")
+	if mark == '#' {
+		return pid, "", who, model
+	}
+	return pid, who, "", model
+}
+
+// RestShown is a rest or checkpoint id (RestParts) as a message shows
+// it: the provider's name, and the account or key by how it is shown
+// now ("Claude Code (work)", "DeepSeek (team key) · deepseek-v4").
+func RestShown(id string) string {
+	pid, user, kid, model := RestParts(id)
+	name := pid
+	if p := lookIn(sharedAll(), pid); p != nil && p.Name != "" {
+		name = p.Name
+	} else if n, _ := KnownFace(pid); n != "" {
+		name = n
+	}
+	switch {
+	case user != "":
+		name += " (" + AccountShownOf(pid, user) + ")"
+	case kid != "":
+		name += " (" + KeyShownOf(pid, kid, "") + ")"
+	}
+	if model != "" {
+		name += " · " + model
+	}
+	return name
+}
+
+func keyID(key string) string {
+	// hashed where it is: []byte(key) copied a key longer than 32 bytes
+	// to the heap first (as pii's hash of a value does)
+	sum := sha256.Sum256(unsafe.Slice(unsafe.StringData(key), len(key)))
+	var h [5]byte
+	copy(h[:], sum[:5])
+	// the fingerprint written before, kept by its own bytes and never by
+	// the key: every list of keys (KeyList, TestPicks, AccountIDs, the
+	// key groups' rates) named each key again on every Providers refresh
+	keyIDs.RLock()
+	id, ok := keyIDs.of[h]
+	keyIDs.RUnlock()
+	if ok {
+		return id
+	}
+	id = hex.EncodeToString(h[:])
+	keyIDs.Lock()
+	if keyIDs.of == nil || len(keyIDs.of) >= keyIDsCap {
+		keyIDs.of = make(map[[5]byte]string)
+	}
+	keyIDs.of[h] = id
+	keyIDs.Unlock()
+	return id
+}
+
+// keyIDs holds the fingerprints keyID has written, by their bytes; at
+// most keyIDsCap, emptied when full, as keys are added and removed.
+var keyIDs struct {
+	sync.RWMutex
+	of map[[5]byte]string
+}
+
+const keyIDsCap = 4096
 
 // KeyID is the fingerprint a key is named by, in lists and in the gateway.
 func KeyID(key string) string { return keyID(key) }
@@ -102,10 +308,10 @@ func KeyID(key string) string { return keyID(key) }
 func (p Provider) KeyList() []KeyInfo {
 	var out []KeyInfo
 	if p.Key != "" {
-		out = append(out, KeyInfo{ID: keyID(p.Key), Name: p.KeyName, Masked: Mask(p.Key), Active: true, On: true, Protocol: p.KeyProtocol, Weight: p.KeyWeight})
+		out = append(out, KeyInfo{ID: keyID(p.Key), Name: p.KeyName, Masked: Mask(p.Key), Active: true, On: true, Protocol: p.KeyProtocol, Weight: p.KeyWeight, Plan: p.KeyPlan, BalanceAuth: p.keyBalanceAuthInfo(p.Key), AccessKey: p.keyAccessKeyInfo(p.Key), Qianfan: p.qianfanKeyInfo(p.Key), Qianwen: p.qianwenKeyInfo(p.Key)})
 	}
 	for _, k := range p.Keys {
-		out = append(out, KeyInfo{ID: keyID(k.Key), Name: k.Name, Masked: Mask(k.Key), On: !k.Off, Protocol: k.Protocol, Weight: k.Weight})
+		out = append(out, KeyInfo{ID: keyID(k.Key), Name: k.Name, Masked: Mask(k.Key), On: !k.Off, OffUntil: keyOffUntil(k), Protocol: k.Protocol, Weight: k.Weight, Plan: k.Plan, BalanceAuth: p.keyBalanceAuthInfo(k.Key), AccessKey: p.keyAccessKeyInfo(k.Key), Qianfan: p.qianfanKeyInfo(k.Key), Qianwen: p.qianwenKeyInfo(k.Key)})
 	}
 	return out
 }
@@ -217,6 +423,36 @@ func SplitKeys(text string) []string {
 	return out
 }
 
+// AllKeys is every key a provider holds, on or off, in the order its
+// list shows them, each once: what Copy all keys and `magpie provider
+// keys <id>` give, one a line, for another magpie's Paste several or
+// `magpie provider keys <id> add` to take (@emilochen on X: one
+// provider's keys from this computer to a magpie in the cloud). Only
+// the keys go: their names, protocols and plans are this magpie's.
+// A signed-in account has none to give.
+func AllKeys(id string) ([]string, error) {
+	p, err := Find(id)
+	if err != nil {
+		return nil, err
+	}
+	if p.Account != nil {
+		return nil, errors.New("a signed-in account has no keys")
+	}
+	var out []string
+	seen := map[string]bool{}
+	add := func(k string) {
+		if k = strings.TrimSpace(k); k != "" && !seen[k] {
+			seen[k] = true
+			out = append(out, k)
+		}
+	}
+	add(p.Key)
+	for _, k := range p.Keys {
+		add(k.Key)
+	}
+	return out, nil
+}
+
 // AddKeys saves several keys at once, on, after the ones the provider has,
 // with the protocol given: those it has already are passed over. added is
 // how many were new, had how many it had.
@@ -296,16 +532,16 @@ func (s *keySlots) take(ctx context.Context, id string) (release func()) {
 
 // first is the first key as a KeyAccount, and setFirst makes k the first.
 func (p *Provider) first() KeyAccount {
-	return KeyAccount{Name: p.KeyName, Key: p.Key, Protocol: p.KeyProtocol, Weight: p.KeyWeight}
+	return KeyAccount{Name: p.KeyName, Key: p.Key, Protocol: p.KeyProtocol, Weight: p.KeyWeight, Plan: p.KeyPlan}
 }
 
 func (p *Provider) setFirst(k KeyAccount) {
-	p.Key, p.KeyName, p.KeyProtocol, p.KeyWeight = k.Key, k.Name, k.Protocol, k.Weight
+	p.Key, p.KeyName, p.KeyProtocol, p.KeyWeight, p.KeyPlan = k.Key, k.Name, k.Protocol, k.Weight, k.Plan
 }
 
 func keyProtocolOK(proto Protocol) error {
 	switch proto {
-	case "", Chat, Responses, Anthropic:
+	case "", Chat, Responses, Anthropic, Gemini:
 		return nil
 	}
 	return fmt.Errorf("unknown protocol %q", proto)
@@ -328,6 +564,41 @@ func SetKeyProtocol(id, keyRef string, proto Protocol) error {
 		p.KeyProtocol = proto
 	} else {
 		p.Keys[i].Protocol = proto
+	}
+	return Save(*p)
+}
+
+// SetKeyPlan says which of the preset's plans (a Region's id) a key is
+// for; empty is the provider's own. Its requests then go to that plan's
+// endpoints, with that plan's models (WithKey).
+func SetKeyPlan(id, keyRef, plan string) error {
+	p, err := Find(id)
+	if err != nil {
+		return err
+	}
+	plan = strings.TrimSpace(plan)
+	if plan != "" {
+		pr := Preset(p.Preset)
+		if pr == nil || !pr.KeyPlans {
+			return fmt.Errorf("%s's keys are all on one plan", p.Name)
+		}
+		if !slices.ContainsFunc(pr.Regions, func(r Region) bool { return r.ID == plan }) {
+			return fmt.Errorf("%s has no plan %q", pr.Name, plan)
+		}
+		// the provider's own plan is kept as none: the key follows the
+		// provider when its plan is changed in the editor
+		if r := p.regionOf(pr); r != nil && r.ID == plan {
+			plan = ""
+		}
+	}
+	i, ok := findKey(p, keyRef)
+	if !ok {
+		return fmt.Errorf("%s has no such key", p.Name)
+	}
+	if i < 0 {
+		p.KeyPlan = plan
+	} else {
+		p.Keys[i].Plan = plan
 	}
 	return Save(*p)
 }
@@ -363,10 +634,14 @@ func SetKeyWeight(id, keyRef string, weight int) error {
 // WeightOf is the key's weight as Weighted routing counts it: 1 when none.
 func (k KeyAccount) WeightOf() int { return max(k.Weight, 1) }
 
-// WithKey is p using key k: its endpoints narrowed to k's protocol when k
-// has one. It has none left when p doesn't serve that protocol.
+// WithKey is p using key k: at k's plan's endpoints when k is for a plan
+// of its own (KeyAccount.Plan), and its endpoints narrowed to k's
+// protocol when k has one. It has none left when p doesn't serve that
+// protocol.
 func (p Provider) WithKey(k KeyAccount) Provider {
-	p.Key, p.KeyName, p.KeyProtocol, p.KeyWeight = k.Key, k.Name, k.Protocol, k.Weight
+	p.Key, p.KeyName, p.KeyProtocol, p.KeyWeight, p.KeyPlan = k.Key, k.Name, k.Protocol, k.Weight, k.Plan
+	p = p.atKeyPlan(k.Plan)
+	p.keyView = true
 	if k.Protocol != "" {
 		for _, pr := range Protocols {
 			if pr != k.Protocol {
@@ -379,6 +654,11 @@ func (p Provider) WithKey(k KeyAccount) Provider {
 					p.Anthropic = ""
 				}
 			}
+		}
+		// a custom provider's Gemini API, kept for a key made for it only
+		// (a relay's key per protocol, corddis_114 on Discord)
+		if k.Protocol != Gemini {
+			p.Gemini = ""
 		}
 	}
 	return p
@@ -451,8 +731,14 @@ func promote(p *Provider) (old KeyAccount, ok bool) {
 	return KeyAccount{}, false
 }
 
-// SetKeyOn turns a key on or off. The last key that's on stays on.
-func SetKeyOn(id, keyRef string, on bool) error {
+// SetKeyOn turns a key on or off. The last key that's on stays on. Either
+// way a time it was off until is gone: on is on, off is off until turned
+// on again (SetKeyOffFor).
+func SetKeyOn(id, keyRef string, on bool) error { return setKeyOn(id, keyRef, on, "") }
+
+// setKeyOn is SetKeyOn, the key turned off until the time until (RFC 3339)
+// when there is one.
+func setKeyOn(id, keyRef string, on bool, until string) error {
 	p, err := Find(id)
 	if err != nil {
 		return err
@@ -464,12 +750,16 @@ func SetKeyOn(id, keyRef string, on bool) error {
 	switch {
 	case i >= 0:
 		p.Keys[i].Off = !on
+		p.Keys[i].OffUntil = ""
+		if !on {
+			p.Keys[i].OffUntil = until
+		}
 	case !on:
 		old, ok := promote(p)
 		if !ok {
 			return errors.New("that's the only key in use; turn another on first")
 		}
-		old.Off = true
+		old.Off, old.OffUntil = true, until
 		p.Keys = append([]KeyAccount{old}, p.Keys...)
 	default:
 		return nil
@@ -487,12 +777,19 @@ func RemoveKey(id, keyRef string) error {
 	if !ok {
 		return fmt.Errorf("%s has no such key", p.Name)
 	}
+	gone := p.Key
 	if i >= 0 {
+		gone = p.Keys[i].Key
 		p.Keys = append(p.Keys[:i], p.Keys[i+1:]...)
 	} else if _, ok := promote(p); !ok {
 		return errors.New("that's the only key in use; turn another on before removing it")
 	}
-	return Save(*p)
+	if err := Save(*p); err != nil {
+		return err
+	}
+	// its own account's sign-in goes with it (qianfan_plan.go,
+	// qianwen_plan.go)
+	return errors.Join(forgetQianfanKeys(id, keyID(gone)), forgetQianwenKeys(id, keyID(gone)))
 }
 
 // RemoveKeys forgets several keys at once (361 on Discord: hundreds of
@@ -509,9 +806,11 @@ func RemoveKeys(id string, refs []string) (removed int, err error) {
 		gone[r] = true
 	}
 	var kept []KeyAccount
+	var goneIDs []string
 	for _, k := range p.Keys {
 		if gone[keyID(k.Key)] {
 			removed++
+			goneIDs = append(goneIDs, keyID(k.Key))
 			continue
 		}
 		kept = append(kept, k)
@@ -519,6 +818,7 @@ func RemoveKeys(id string, refs []string) (removed int, err error) {
 	firstGone := p.Key != "" && gone[keyID(p.Key)]
 	if firstGone {
 		removed++
+		goneIDs = append(goneIDs, keyID(p.Key))
 	}
 	if removed == 0 {
 		return 0, fmt.Errorf("%s has none of these keys", p.Name)
@@ -530,7 +830,12 @@ func RemoveKeys(id string, refs []string) (removed int, err error) {
 			return 0, errors.New("those are all the keys in use; keep one on")
 		}
 	}
-	return removed, Save(*p)
+	if err := Save(*p); err != nil {
+		return 0, err
+	}
+	// their own accounts' sign-ins go with them (qianfan_plan.go,
+	// qianwen_plan.go)
+	return removed, errors.Join(forgetQianfanKeys(id, goneIDs...), forgetQianwenKeys(id, goneIDs...))
 }
 
 // RenameKey names one of a provider's keys, "Personal", "Team".
@@ -584,9 +889,33 @@ func ReplaceKey(id, keyRef, key string) (was, now string, err error) {
 		p.Keys[i].Key = key
 	}
 	moveKeyed(p.AccountModels, keyRef, now)
+	moveKeyed(p.AccountModelsAll, keyRef, now)
+	moveKeyed(p.AccountModelsSeen, keyRef, now)
+	moveKeyed(p.AccountAdded, keyRef, now)
 	moveKeyed(p.AccountProxies, keyRef, now)
 	moveKeyed(p.AccountConcurrency, keyRef, now)
-	return keyRef, now, Save(*p)
+	moveKeyed(p.KeySpendCaps, keyRef, now)
+	moveKeyed(p.AccountCaps, keyRef, now)
+	moveKeyed(p.AccountWindowCaps, keyRef, now)
+	moveKeyed(p.AccountCapsPermille, keyRef, now)
+	moveKeyed(p.AccountWindowCapsPermille, keyRef, now)
+	moveKeyed(p.AccountWindowAmounts, keyRef, now)
+	moveKeyed(p.KeyOwnBalances, keyRef, now)
+	moveKeyed(p.KeyPriceRates, keyRef, now)
+	moveKeyed(p.KeyRateFactors, keyRef, now)
+	moveKeyed(p.KeyBalanceAuth, keyRef, now)
+	moveKeyed(p.KeyAccessKeys, keyRef, now)
+	for agent, ref := range p.AgentAccounts {
+		if strings.EqualFold(ref, keyRef) {
+			p.AgentAccounts[agent] = now // the agent set to the key keeps it
+		}
+	}
+	if err := Save(*p); err != nil {
+		return "", "", err
+	}
+	// its own account's sign-in, kept apart, follows it (qianfan_plan.go,
+	// qianwen_plan.go)
+	return keyRef, now, errors.Join(moveQianfanKey(id, keyRef, now), moveQianwenKey(id, keyRef, now))
 }
 
 // moveKeyed moves m's entry for the key was, if it has one, to now.

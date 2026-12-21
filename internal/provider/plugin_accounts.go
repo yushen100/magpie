@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/yetone/magpie/internal/plugin"
@@ -22,25 +23,72 @@ import (
 // pluginAgent is what logins.json lists a plugin provider's accounts as.
 func pluginAgent(pp plugin.Provider) string { return "plugin:" + pp.ID }
 
+// publicPlugin is whether every way to sign in to the plugin's provider is
+// keyless, its credential one the plugin gives whatever is typed: OpenCode
+// Zen Free's shared "public". Such an account is nobody's, so with
+// subscription accounts off (#1535, discovery.go) it is still listed and
+// served. Before, Zen Free signed in all the same with them off, the
+// Plugins page said so, and magpie listed it nowhere (lileo0668 on
+// Discord: "signed in, but magpie can't list it").
+func publicPlugin(pp plugin.Provider) bool {
+	if len(pp.Methods) == 0 {
+		return false
+	}
+	for _, m := range pp.Methods {
+		if m.Type != "api" || !m.Keyless {
+			return false
+		}
+	}
+	return true
+}
+
+// publicLogins are a public plugin's accounts while subscription accounts
+// are off, read from the plugin alone: logins.json and plugin-auth.json
+// are left unread then (discovery.go), so the first is in use and every
+// one is on.
+func publicLogins(pp plugin.Provider) []pluginLogin {
+	agent, labels := pluginAgent(pp), pluginLabels(pp, nil)
+	var out []pluginLogin
+	for _, a := range pp.Accounts {
+		saved := savedLogin{Agent: agent, User: labels[a.Key], Plan: a.Plan, Home: a.Key, On: true}
+		out = append(out, pluginLogin{sideLogin{Login{Agent: agent, User: saved.User, Plan: saved.Plan, On: true}, saved}, a})
+	}
+	if len(out) > 0 {
+		out[0].Active = true
+	}
+	return out
+}
+
+// publicAccount is whether p is a public plugin's provider (publicPlugin),
+// served while subscription accounts are off.
+func (p Provider) publicAccount() bool {
+	return p.IsPlugin() && publicPlugin(*p.Account.plugin)
+}
+
 // pluginLabels names each account: by named (the agent's own, as the
-// agent is signed in now), else its id, else the end of its key, else what
-// it signed in with; a name two share gets the account's slot. The slot
-// goes on after the own name, so the own account never reads as another
-// signed in to the same one (dev on Discord: ZCode's, its id "ZCode",
-// named as one magpie signed in, and Remove on that one took the own).
+// agent is signed in now), else its id, else — when the plugin takes API
+// keys (or its methods are unknown) — the end of its key or "API key",
+// else "Signed in"; a name two share gets the account's slot. An
+// OAuth-only or keyless-only plugin whose callback saved an OpenCode
+// "api" record (such as an opaque CLI handle) is never named "API key
+// …xxxx" or "API key". The slot goes on after the own name, so the own
+// account never reads as another signed in to the same one (dev on
+// Discord: ZCode's, its id "ZCode", named as one magpie signed in, and
+// Remove on that one took the own).
 func pluginLabels(pp plugin.Provider, named map[string]string) map[string]string {
 	out := map[string]string{}
 	seen := map[string]int{}
+	apiKeys := len(pp.Methods) == 0 || pp.TakesAPIKey()
 	for _, a := range pp.Accounts {
 		l := named[a.Key]
 		if l == "" {
 			l = a.AccountID
 		}
-		if l == "" && a.Hint != "" {
+		if l == "" && apiKeys && a.Hint != "" {
 			l = "API key …" + a.Hint
 		}
-		if l == "" {
-			l = map[string]string{"api": "API key", "oauth": "Signed in"}[a.Type]
+		if l == "" && apiKeys && a.Type == "api" {
+			l = "API key"
 		}
 		if l == "" {
 			l = "Signed in"
@@ -160,12 +208,19 @@ var pluginOwnUser = func(id string) string {
 	return ""
 }
 
+// pluginLoginLocks counts the times pluginLogins took loginsMu (a test
+// reads it).
+var pluginLoginLocks atomic.Int64
+
 // pluginLogins are the provider's accounts, the first in use first. What
 // plugin-auth.json keeps is the truth: logins.json follows it. The agent's
 // own account is named as the agent is signed in now; removed in magpie,
 // it is only hidden, and shows again once the agent signs in anew.
 func pluginLogins(pp plugin.Provider) []pluginLogin {
 	if settings.AccountDiscoveryOff() {
+		if publicPlugin(pp) {
+			return publicLogins(pp)
+		}
 		return nil
 	}
 	agent := pluginAgent(pp)
@@ -179,41 +234,67 @@ func pluginLogins(pp plugin.Provider) []pluginLogin {
 		mark = ownMark(pp.ID)
 	}
 	labels := pluginLabels(pp, named)
-	loginsMu.Lock()
-	ls := readLogins()
-	changed := false
-	have := map[string]bool{}
-	keep := ls[:0]
-	for _, l := range ls {
-		if l.Agent == agent {
-			if _, ok := byKey[l.Home]; !ok || have[l.Home] {
-				changed = true // signed out, or listed twice
-				continue
+	// looked at as kept, and copied only at the first change: nearly
+	// every list changes nothing, and a page's state lists each plugin's
+	settle := func(ls []savedLogin) ([]savedLogin, bool) {
+		changed := false
+		have := map[string]bool{}
+		var keep []savedLogin
+		for i, l := range ls {
+			drop, edit := false, false
+			if l.Agent == agent {
+				if acct, ok := byKey[l.Home]; !ok || have[l.Home] {
+					drop = true // signed out, or listed twice
+				} else {
+					have[l.Home] = true
+					renamed := l.User != labels[l.Home]
+					if renamed {
+						l.User, edit = labels[l.Home], true
+					}
+					if acct.Plan != "" && acct.Plan != l.AuthPlan {
+						if l.Plan == "" || l.AuthPlan != "" {
+							l.Plan = acct.Plan
+						}
+						l.AuthPlan, edit = acct.Plan, true
+					}
+					// the agent's own, hidden, shows again once the agent signs
+					// in anew: told by its sign-in's mark, else by another account
+					if l.Hidden != "" && own[l.Home] && (mark != "" && mark != l.Hidden || mark == "" && l.Hidden == hiddenNoMark && renamed) {
+						l.Hidden, edit = "", true
+					}
+				}
 			}
-			have[l.Home] = true
-			renamed := l.User != labels[l.Home]
-			if renamed {
-				l.User, changed = labels[l.Home], true
+			if (drop || edit) && !changed {
+				keep, changed = slices.Clone(ls[:i:i]), true
 			}
-			// the agent's own, hidden, shows again once the agent signs
-			// in anew: told by its sign-in's mark, else by another account
-			if l.Hidden != "" && own[l.Home] && (mark != "" && mark != l.Hidden || mark == "" && l.Hidden == hiddenNoMark && renamed) {
-				l.Hidden, changed = "", true
+			if changed && !drop {
+				keep = append(keep, l)
 			}
 		}
-		keep = append(keep, l)
-	}
-	ls = keep
-	for _, a := range pp.Accounts {
-		if !have[a.Key] {
-			ls = append(ls, savedLogin{Agent: agent, User: labels[a.Key], Home: a.Key, On: true, Seen: time.Now().UTC().Truncate(time.Second)})
-			changed = true
+		if changed {
+			ls = keep
 		}
+		for _, a := range pp.Accounts {
+			if !have[a.Key] {
+				if !changed {
+					ls, changed = slices.Clone(ls), true
+				}
+				ls = append(ls, savedLogin{Agent: agent, User: labels[a.Key], Plan: a.Plan, AuthPlan: a.Plan, Home: a.Key, On: true, Seen: time.Now().UTC().Truncate(time.Second)})
+			}
+		}
+		return ls, changed
 	}
-	if changed {
-		_ = writeLogins(ls)
+	// what nothing changes takes no lock: taken, it opens logins.json's
+	// lock file, across magpies, and /api/providers lists every plugin
+	// (a fifth of its CPU). A change is made from a read under it.
+	if _, changed := settle(sharedLogins()); changed {
+		pluginLoginLocks.Add(1)
+		loginsMu.Lock()
+		if ls, changed := settle(sharedLogins()); changed {
+			_ = writeLogins(ls)
+		}
+		loginsMu.Unlock()
 	}
-	loginsMu.Unlock()
 	var out []pluginLogin
 	for _, l := range sideLogins(agent, "", func(l savedLogin) bool { _, ok := byKey[l.Home]; return ok && l.Hidden == "" }) {
 		l.Lapsed = l.saved.Lapsed // a refused sign-in shows on the account
@@ -249,6 +330,10 @@ func pluginOfAgent(agent string) (plugin.Provider, bool) {
 func pluginLoginList(pp plugin.Provider) []Login { return loginsOf(pluginSide(pp)) }
 
 func switchPluginLogin(pp plugin.Provider, user string) error {
+	if pp.ID == agyCLIID && agySwitchesKeyring() { // agy's own sign-in moves (#1908)
+		defer forgetAgyOn() // what the GUI shows reads it again
+		return switchAgyLogin(pp, user)
+	}
 	return switchSideLogin(pluginAgent(pp), user, pluginSide(pp))
 }
 
@@ -319,12 +404,13 @@ func signOutPlugin(pp plugin.Provider, key string) error {
 	return plugin.SignOut(ctx, pp.ID, key)
 }
 
-// pluginAlsoOn is the provider's accounts in use behind the first.
-func pluginAlsoOn(pp plugin.Provider) []Provider {
+// pluginAlsoOn is the provider's accounts in use behind the first;
+// withOff, those turned off too, marked off.
+func pluginAlsoOn(pp plugin.Provider, withOff bool) []Provider {
 	var out []Provider
 	for _, l := range pluginLogins(pp) {
-		if !l.Active && l.On {
-			out = append(out, pluginProvider(pp, l))
+		if !l.Active && (l.On || withOff) {
+			out = append(out, offIf(pluginProvider(pp, l), !l.On))
 		}
 	}
 	return out
@@ -348,6 +434,18 @@ func keepPluginPlan(pp plugin.Provider, key, plan string) {
 			return
 		}
 	}
+}
+
+// PluginAccountUser is who the plugin id's account at key is (an email, a
+// login), as the Routing trace and the request log name it: "" when no
+// account is kept there.
+func PluginAccountUser(id, key string) string {
+	for _, l := range readLogins() {
+		if l.Agent == "plugin:"+id && l.Home == key {
+			return l.User
+		}
+	}
+	return ""
 }
 
 // notePluginLapse marks the account at key lapsed when its vendor refused

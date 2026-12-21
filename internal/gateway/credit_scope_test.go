@@ -49,6 +49,61 @@ func TestCreditsExhaustedIsOutOfCredit(t *testing.T) {
 // rests deepseek-v4-pro alone, and the account that refused it is still
 // the one fake-1 goes to.
 func TestOutOfCreditLeavesFreeModels(t *testing.T) {
+	creditLeavesFreeModels(t, wbExhaustedExplained)
+}
+
+// astronSpent is AStudio's refusal of an account whose points are spent,
+// in the words 煮酒 reported on Discord ("Astron points exhausted", on
+// DeepSeek, GLM-5.2 and Auto). The words are theirs; the JSON around
+// them, the shapes an OpenAI-style gateway gives an error, is not a
+// captured reply.
+var astronSpent = []string{
+	`Astron points exhausted`,
+	`{"error":{"message":"Astron points exhausted"}}`,
+	`{"error":{"message":"Astron points exhausted","type":"rate_limit_exceeded","code":"429"}}`,
+	`{"type":"error","error":{"type":"rate_limit_error","message":"429 Astron points exhausted"}}`,
+}
+
+// AStudio's "Astron points exhausted" is the account out of its points,
+// not a rate limit: read as one, the account was asked again in place,
+// the request held for the provider's patience, and the agent told it was
+// rate limited, while 煮酒's second account waited.
+// A rate limiter's own "points exhausted" (rate-limiter-flexible counts
+// requests as points) is still a rate limit.
+func TestAstronPointsExhaustedIsOutOfCredit(t *testing.T) {
+	for _, body := range astronSpent {
+		b := []byte(body)
+		if got := failure(429, b); got != failCredit {
+			t.Errorf("%s: %s, want %s", body, got, failCredit)
+		}
+		if busy(429, b) {
+			t.Errorf("%s: waited for as a passing failure", body)
+		}
+		if _, again := passing(429, http.Header{}, b, 0); again {
+			t.Errorf("%s: asked again of the same account", body)
+		}
+		if !moneySaid(b) {
+			t.Errorf("%s: not read as the account's money", body)
+		}
+	}
+	for _, body := range []string{
+		`{"error":{"message":"Too many requests: rate limit points exhausted, retry in 10s"}}`,
+		`points exhausted`,
+	} {
+		if got := failure(429, []byte(body)); got != failRate {
+			t.Errorf("%s: %s, want %s", body, got, failRate)
+		}
+	}
+}
+
+// Through the plugin host, as AStudio's requests go: the refusal rests
+// the model that spends the points alone, on that account, for credit,
+// and the free model beside it (Spark-X2.6-Lite's place) still goes to it.
+func TestAstronPointsLeaveFreeModels(t *testing.T) {
+	creditLeavesFreeModels(t, astronSpent[1])
+}
+
+func creditLeavesFreeModels(t *testing.T, refusal string) {
 	bun := testenv.Bun(t)
 	fresh(t)
 	t.Setenv("MAGPIE_BUN", bun)
@@ -69,7 +124,7 @@ func TestOutOfCreditLeavesFreeModels(t *testing.T) {
 		if q.Model == "deepseek-v4-pro" {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(429)
-			io.WriteString(w, wbExhaustedExplained)
+			io.WriteString(w, refusal)
 			return
 		}
 		mu.Lock()
@@ -102,6 +157,10 @@ func TestOutOfCreditLeavesFreeModels(t *testing.T) {
 	}
 	if !p.PaidBesideFree("deepseek-v4-pro") || p.PaidBesideFree("fake-1") {
 		t.Fatalf("deepseek-v4-pro paid beside free %v, fake-1 %v", p.PaidBesideFree("deepseek-v4-pro"), p.PaidBesideFree("fake-1"))
+	}
+	// a free model WorkBuddy refuses still rests the account (no package)
+	if p.FreeBesidePaid("fake-1") {
+		t.Fatal("fake-1 free beside paid outside OpenCode")
 	}
 	restingUntil.Lock()
 	restingUntil.m, restingUntil.note = map[string]time.Time{}, map[string]Rest{}
@@ -141,5 +200,24 @@ func TestOutOfCreditLeavesFreeModels(t *testing.T) {
 	defer mu.Unlock()
 	if len(keys) != 1 || keys[0] != "Bearer k1" {
 		t.Fatalf("fake-1 went with %v, want the first account's (k1); rests %v", keys, got)
+	}
+}
+
+// OpenAI answers an organization whose prepaid API credits are spent with
+// 429 and the code credit_balance_exhausted (hey_boyce on X, 11-06). The
+// body here carries OpenAI's documented code alone, not a captured reply:
+// it is out of credit, so the next account takes the request, not a rate
+// limit that asks the same key again in a minute.
+func TestOpenAICreditBalanceExhaustedIsCredit(t *testing.T) {
+	for _, body := range []string{
+		`{"error":{"code":"credit_balance_exhausted"}}`,
+		`{"error":{"code":"credit_balance_exhausted","type":"rate_limit_exceeded"}}`,
+	} {
+		if got := failure(429, []byte(body)); got != failCredit {
+			t.Errorf("%s: %s, want %s", body, got, failCredit)
+		}
+		if minuteRate([]byte(body)) {
+			t.Errorf("%s: read as a minute's rate limit", body)
+		}
 	}
 }

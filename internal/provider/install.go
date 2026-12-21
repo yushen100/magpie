@@ -1,7 +1,7 @@
 package provider
 
-// Some subscriptions are used through the vendor's own CLI — Cursor's,
-// Grok's, Devin's — and signed in with it too. One that isn't installed is
+// Some subscriptions are used through the vendor's own CLI — Claude
+// Code, Cursor's, Grok's, Devin's — and signed in with it too. One that isn't installed is
 // installed with the vendor's own installer when its sign-in starts, as the
 // vendor's page tells a person to, rather than leaving the sign-in to fail
 // or, as Devin's did, to finish with nothing to show for it.
@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/yetone/magpie/internal/claudecode"
 	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/proc"
 )
@@ -24,18 +25,50 @@ import (
 // when there is one, does what the shell one does without a shell, for a
 // magpie with none (its Docker image had no bash, curl or wget until #2834). setup: the
 // installer ends by running the CLI's own setup, which asks how to sign in;
-// magpie signs in itself once the CLI is there.
+// magpie signs in itself once the CLI is there. manual, when set, is how
+// a person installs it, told when the install fails, where a CLI with no
+// one-liner (Claude Code's, which magpie downloads itself) has native only.
 type agentCLI struct {
 	Name   string
 	find   func() string
 	sh     string
 	ps     string
 	native func(ctx context.Context) error
+	manual string
 	setup  bool
+}
+
+type installProgressKey struct{}
+
+// WithInstallProgress is ctx carrying progress, told how many bytes of
+// how many (0 when unknown) a CLI's installer has downloaded, by the
+// installers that say (a plugin's, plugin.InstallCLIProgress).
+func WithInstallProgress(ctx context.Context, progress func(done, total int64)) context.Context {
+	return context.WithValue(ctx, installProgressKey{}, progress)
+}
+
+// InstallProgress is the progress WithInstallProgress put on ctx, nil for
+// none.
+func InstallProgress(ctx context.Context) func(done, total int64) {
+	f, _ := ctx.Value(installProgressKey{}).(func(done, total int64))
+	return f
 }
 
 func cliFor(agent string) (agentCLI, bool) {
 	switch agent {
+	case "claude":
+		// Kabubu01 (X): the GUI's Claude sign-in failed with "install
+		// Claude Code first … or run `magpie claude-code install`". The
+		// sign-in now downloads it as that command does: Anthropic's own
+		// build, checked against its manifest, kept in magpie's cache and
+		// not put on PATH
+		return agentCLI{Name: "Claude Code", find: func() string {
+			c, ok := findClaudeCLI()
+			if ok && c.wsl != nil {
+				return "wsl:" + c.wsl.Distro
+			}
+			return c.path
+		}, native: fetchClaudeCode, manual: "magpie claude-code install"}, true
 	case "devin":
 		return agentCLI{Name: "Devin CLI", find: func() string { return DevinExecutable() },
 			sh:    "curl -fsSL https://cli.devin.ai/install.sh | bash",
@@ -46,7 +79,7 @@ func cliFor(agent string) (agentCLI, bool) {
 			sh: "curl https://cursor.com/install -fsS | bash",
 			ps: "irm 'https://cursor.com/install?win32=true' | iex"}, true
 	case "grok":
-		return agentCLI{Name: "Grok Build", find: func() string { return GrokExecutable() },
+		return agentCLI{Name: "Grok Build CLI", find: func() string { return GrokExecutable() },
 			sh:     "curl -fsSL https://x.ai/cli/install.sh | bash",
 			ps:     "irm https://x.ai/cli/install.ps1 | iex",
 			native: installGrokBuild}, true
@@ -55,9 +88,12 @@ func cliFor(agent string) (agentCLI, bool) {
 }
 
 // missingCLI is the CLI an agent's sign-in needs and this machine lacks.
+// Claude Code isn't one while the user turned magpie's download of it off
+// (claudecode.DownloadOff): the sign-in then fails at once, saying to
+// install it (startClaudeSignIn), with nothing downloaded.
 func missingCLI(agent string) (agentCLI, bool) {
 	c, ok := cliFor(agent)
-	if !ok || c.find() != "" {
+	if !ok || c.find() != "" || agent == "claude" && claudecode.DownloadOff() {
 		return agentCLI{}, false
 	}
 	return c, true
@@ -68,7 +104,7 @@ var installTimeout = 10 * time.Minute
 
 // runInstaller runs a vendor's installer; a var so tests can fake it.
 var runInstaller = func(ctx context.Context, c agentCLI) ([]byte, error) {
-	if runtime.GOOS != "windows" && c.native != nil && !shellInstallerRuns() {
+	if c.native != nil && (c.sh == "" && c.ps == "" || runtime.GOOS != "windows" && !shellInstallerRuns()) {
 		return nil, c.native(ctx)
 	}
 	var cmd *exec.Cmd
@@ -144,6 +180,18 @@ func runUntilInstalled(ctx context.Context, cmd *exec.Cmd, c agentCLI) ([]byte, 
 	return out.Bytes(), err
 }
 
+// downloadClaudeCode downloads the newest Claude Code into magpie's cache
+// (claudecode.Install), where claudecode.Find, and so the sign-in, finds
+// it; a var so tests never reach the network.
+var downloadClaudeCode = func(ctx context.Context) error {
+	r, err := claudecode.Latest(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = claudecode.Install(ctx, r, nil)
+	return err
+}
+
 // shellInstallerRuns is whether a vendor's `curl … | bash` can run here:
 // bash, and curl, which every one-liner (and the scripts behind them)
 // downloads with. magpie's Docker image had none of them, and the install
@@ -174,6 +222,9 @@ func installCLI(ctx context.Context, c agentCLI) error {
 	if runtime.GOOS == "windows" {
 		manual = c.ps
 	}
+	if c.manual != "" {
+		manual = c.manual
+	}
 	if ctx.Err() == context.Canceled {
 		return ctx.Err()
 	}
@@ -188,7 +239,13 @@ func installCLI(ctx context.Context, c agentCLI) error {
 		if msg == "" {
 			msg = err.Error()
 		}
+		if manual == "" {
+			return errorf("installing %s failed (%s); install it yourself, then sign in again", c.Name, msg)
+		}
 		return errorf("installing %s failed (%s); install it yourself with `%s`, then sign in again", c.Name, msg, manual)
+	}
+	if manual == "" {
+		return errorf("the %s installer finished, but magpie can't find it; install it yourself, then sign in again", c.Name)
 	}
 	return errorf("the %s installer finished, but magpie can't find it; install it yourself with `%s`, then sign in again", c.Name, manual)
 }

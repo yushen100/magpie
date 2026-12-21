@@ -65,7 +65,7 @@ func TestClaudeTierEffort(t *testing.T) {
 	if a.Field("haiku").Get() != "v/flash" || a.Field("haiku_effort").Get() != "low" || a.Field("sonnet_effort").Get() != "" {
 		t.Fatalf("read back: %v", a.Values())
 	}
-	if v, _ := edit.GetJSON(path, "model"); v != "v/glm" || env("ANTHROPIC_MODEL") != "" || a.Field("effort").Get() != "high" || env("ANTHROPIC_DEFAULT_OPUS_MODEL") != "v/glm" {
+	if v := writtenModel(path); v != "v/glm" || env("ANTHROPIC_MODEL") != "" || a.Field("effort").Get() != "high" || env("ANTHROPIC_DEFAULT_OPUS_MODEL") != "v/glm" {
 		t.Fatalf("the main model's effort changed: %v", a.Values())
 	}
 	// a tier following the main model, at another effort
@@ -79,8 +79,10 @@ func TestClaudeTierEffort(t *testing.T) {
 	if env("ANTHROPIC_DEFAULT_OPUS_MODEL") != "v/big:high[1m]" || a.Field("opus").Get() != "v/big[1m]" || a.Field("opus_effort").Get() != "high" {
 		t.Fatalf("opus at high: %v", a.Values())
 	}
-	if env(claudeContextEnv) != "200000" {
-		t.Fatalf("window: %s", env(claudeContextEnv))
+	// flash, 128K, below glm's 200K: the largest told and flash held to
+	// its own (#4509)
+	if env(claudeContextEnv) != "1000000" || claudeRunsAt(path, "v/flash") != "128000" {
+		t.Fatalf("window: %s, flash %s", env(claudeContextEnv), claudeRunsAt(path, "v/flash"))
 	}
 	// the effort stays with the tier through a new model, and back to
 	// following the main model ("Same as main model"; the main model

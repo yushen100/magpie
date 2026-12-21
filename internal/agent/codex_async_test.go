@@ -363,3 +363,116 @@ func TestCodexAsyncConfigLoadsInRealCodex(t *testing.T) {
 		})
 	}
 }
+
+// The editor extension carries its own codex, with its version in the
+// codex-package.json beside it (#X: HermanHongbb on X, Fedora, the
+// extension in VS Code and Cursor, both newer than the gate). The reader was
+// made with no version, so it was always "unknown" and held the table (and
+// the threshold) out. A version that is newer passes; one that can't be
+// read stays unknown, not old.
+func TestExtensionCodexVersionRead(t *testing.T) {
+	home := t.TempDir()
+	put := func(rel, body string) {
+		p := filepath.Join(home, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pkg := func(v string) string {
+		return `{"layoutVersion": 1, "version": "` + v + `", "entrypoint": "bin/codex"}`
+	}
+	put(".vscode/extensions/openai.chatgpt-26.51111.21308-linux-x64/bin/linux-x86_64/codex-package.json", pkg("0.164.0-alpha.11.1"))
+	put(".vscode-server/extensions/openai.chatgpt-26.5908.1-linux-x64/bin/linux-x86_64/codex-package.json", pkg("0.167.0-alpha.4.1"))
+	put(".cursor/extensions/openai.chatgpt-26.1-win32-x64/bin/windows-x86_64/codex-package.json", pkg("0.169.0"))
+	put(".windsurf/extensions/openai.chatgpt-26.2-linux-x64/bin/linux-x86_64/codex", "binary only")
+	put(".vscode-oss/extensions/openai.chatgpt-25.1-linux-x64/bin/linux-x86_64/codex-package.json", pkg("0.100.0"))
+	put(".vscode-oss/extensions/.obsolete", `{"openai.chatgpt-25.1-linux-x64": true}`)
+	put(".vscode/extensions/other.ext-1/bin/x/codex-package.json", pkg("0.1.0"))
+
+	got := map[string]int{}
+	for _, r := range extensionCodexReaders(home) {
+		if r.Kind != "ide" {
+			t.Errorf("kind %q", r.Kind)
+		}
+		got[r.Version]++
+	}
+	want := map[string]int{"0.164.0-alpha.11.1": 1, "0.167.0-alpha.4.1": 1, "0.169.0": 1, "": 1}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for v, n := range want {
+		if got[v] != n {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+
+	// what the gate makes of them: only the unreadable one holds the table
+	blocked := codexAsyncBlocked(extensionCodexReaders(home))
+	if len(blocked) != 1 || blocked[0].Version != "" {
+		t.Errorf("blocked %v, want only the one of unknown version", blocked)
+	}
+}
+
+// The backend's model list is asked for as the Codex app's own codex too
+// (Fawsxie on X): the app carries a codex ahead of npm's latest, 0.177.0
+// in ChatGPT 26.1209 while npm's latest was 0.176.1, and is listed GPT-6.3
+// Astra, which needs 0.177.0; a list magpie asked as an older Codex had
+// no Astra in the app's picker. A CLI's version is read by provider itself.
+func TestCodexListAskedAsTheAppsCodex(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	was := codexReaders
+	t.Cleanup(func() { codexReaders = was })
+	codexReaders = func(place) []CodexReader {
+		return []CodexReader{{Kind: "cli", Version: "0.170.0"}, {Kind: "app", Version: "0.177.0-alpha.2.1"}, {Kind: "ide"}}
+	}
+	provider.ForgetCodexClientsForTest()
+	t.Cleanup(provider.ForgetCodexClientsForTest)
+	if v := provider.CodexClientVersion(); v != "0.177.0" {
+		t.Errorf("the list is asked as Codex %s, not the app's 0.177.0", v)
+	}
+}
+
+// The Codex app's own Statsig experiment sends features.async_compaction
+// in thread/start's config, which Codex takes over config.toml
+// (LemonFish233 on X: on in config.toml, false in the app's log), so
+// Settings' row and Tuned for you say so where the app reads the config,
+// and only there: a sync with the CLI alone names no app, one with the app
+// among the readers does, of a known version or not.
+func TestCodexAsyncAppNamed(t *testing.T) {
+	quietCodex(t, false, provider.CodexDaemonCheck{})
+	t.Cleanup(func() {
+		codexAsyncHeld.Lock()
+		codexAsyncHeld.rs, codexAsyncHeld.app = nil, false
+		codexAsyncHeld.Unlock()
+	})
+	home, read := codexHome(t, "", "model = \"gpt-5.5\"\n")
+	setAsyncCompact(t, true, 70)
+	cx := codex(home)
+	route(t, cx, read)
+	was := codexReaders
+	t.Cleanup(func() { codexReaders = was })
+	for _, c := range []struct {
+		name string
+		rs   []CodexReader
+		want bool
+	}{
+		{"the CLI alone", []CodexReader{{Kind: "cli", Version: "0.179.0"}}, false},
+		{"the CLI and the app", []CodexReader{{Kind: "cli", Version: "0.179.0"}, {Kind: "app", Version: "0.179.0-alpha.5.1"}}, true},
+		{"the app of no known version", []CodexReader{{Kind: "app"}}, true},
+		{"an editor's", []CodexReader{{Kind: "ide", Version: "0.179.0"}}, false},
+	} {
+		codexReaders = func(place) []CodexReader { return c.rs }
+		if err := cx.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		if got := CodexAsyncApp(); got != c.want {
+			t.Errorf("%s: CodexAsyncApp() = %v after a sync, want %v", c.name, got, c.want)
+		}
+		if got := CodexAsyncAppHere(home); got != c.want {
+			t.Errorf("%s: CodexAsyncAppHere = %v, want %v", c.name, got, c.want)
+		}
+	}
+}

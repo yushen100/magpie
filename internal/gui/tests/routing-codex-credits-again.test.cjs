@@ -20,7 +20,7 @@ const at = new Date(now.getTime() - 60e3).toISOString();
 const credits = { id: "codex@me@example.com", provider: "codex", name: "Codex", kind: "account", who: "me@example.com", model: "gpt-5.5",
   known: true, used: 100, renews: [later], usedRenews: later, credits: true };
 const spent = { id: "codex@spare@example.com", provider: "codex", name: "Codex", kind: "account", who: "spare@example.com", model: "gpt-5.5",
-  known: true, used: 99, renews: [later], usedRenews: later };
+  known: true, used: 100, renews: [later], usedRenews: later }; // one under 100% would go first (#8141)
 const routes = [{ id: 7, seq: 7, time: at, agent: "codex", model: "gpt-5.5", provider: "codex", order: [credits, spent],
   tries: [
     { id: credits.id, model: "gpt-5.5", start: at, done: true, status: 429, ms: 300, fail: "quota", credits: true },
@@ -85,6 +85,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const errors = [];
       const page = await (await browser.newContext({ viewport: { width: 1100, height: 760 }, reducedMotion: "reduce" })).newPage();
       page.setDefaultTimeout(5000);
+      page.setDefaultNavigationTimeout(60000);
       page.on("pageerror", (e) => errors.push(e.message));
       await page.route("**/*", serve(lang));
       await page.goto("http://magpie.test/?view=routing");

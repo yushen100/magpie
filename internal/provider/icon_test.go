@@ -12,7 +12,12 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/yetone/magpie/internal/clientapp"
+	"github.com/yetone/magpie/internal/settings"
 )
 
 func TestStoreIcon(t *testing.T) {
@@ -145,6 +150,13 @@ func TestIconIPsLoon(t *testing.T) {
 		{"loopback pair", []string{"fd27:712::7f00:1", "127.0.0.1"}, nil},
 		{"other ula", []string{"fd27:712:1::c600:1061", "198.0.16.97"}, nil},
 		{"mixed private", []string{"fd27:712::c600:1061", "198.0.16.97", "192.168.1.1"}, nil},
+		// mihomo's fake-ip-range6 beside its fake A: Clash Verge Rev's
+		// default (jiezhengj); the fake A is dialled in its place
+		{"clash verge fake aaaa", []string{"fdfe:dcba:9876::5", "198.18.0.5"}, []string{"198.18.0.5"}},
+		{"clash verge filled-in range6", []string{"198.18.0.5", "2001:2::5"}, []string{"198.18.0.5"}},
+		{"fake aaaa, no fake a", []string{"fdfe:dcba:9876::5", "8.8.8.8"}, nil},
+		{"fake aaaa alone", []string{"fdfe:dcba:9876::5"}, nil},
+		{"fake pair beside private", []string{"fdfe:dcba:9876::5", "198.18.0.5", "10.0.0.1"}, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var ips []net.IPAddr
@@ -287,5 +299,146 @@ func TestGuardClientThroughLocalProxy(t *testing.T) {
 	}
 	if len(asked) != 1 {
 		t.Fatalf("the proxy was asked for a private site: %v", asked)
+	}
+}
+
+// A fetch's client is that fetch's alone: the connection it made, left in
+// the transport's pool, is dropped by nobody else (#4824). The fetch
+// ends, the connection goes.
+func TestFetchIconLeavesNoIdleConnection(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	png := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+	var closed atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		w.Write(png)
+	}))
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateClosed {
+			closed.Add(1)
+		}
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+	t.Setenv("MAGPIE_ICON_PROXY", srv.URL+"/api/icon")
+	old := iconClient
+	iconClient = srv.Client
+	t.Cleanup(func() { iconClient = old })
+	if _, err := FetchIcon(context.Background(), "https://author.invalid/logo.png"); err != nil {
+		t.Fatal(err)
+	}
+	for now := time.Now(); closed.Load() == 0 && time.Since(now) < 20*time.Second; time.Sleep(5 * time.Millisecond) {
+	}
+	if closed.Load() == 0 {
+		t.Fatal("the fetch's connection is still idle: its pool was not closed")
+	}
+}
+
+// A picture a client the user named on the Requests page shows
+// (settings.ClientLooks) is kept when the icons no provider has are
+// removed, beside one nothing shows, which goes; and settings that can't
+// be read are unknown, so nothing is removed then.
+func TestPruneIconsKeepsClientIcons(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+
+	shown, err := StoreIcon([]byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR-shown"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stray, err := StoreIcon([]byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR-stray"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	at := func(ref string) string { return IconFile(strings.TrimPrefix(ref, "file:")) }
+	age := func() {
+		for _, ref := range []string{shown, stray} {
+			os.Chtimes(at(ref), old, old)
+		}
+	}
+	s := settings.Load()
+	s.ClientLooks = map[string]settings.ClientLook{"extension-bpoadfkc": {Name: "Translator", Icon: shown}}
+	if err := settings.Save(s); err != nil {
+		t.Fatal(err)
+	}
+
+	// unreadable settings: nothing is known to be unused
+	raw, err := os.ReadFile(settings.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(settings.Path()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(settings.Path(), 0o755); err != nil { // there, but can't be read as a file
+		t.Fatal(err)
+	}
+	age()
+	pruneIcons(file{})
+	for _, ref := range []string{shown, stray} {
+		if _, err := os.Stat(at(ref)); err != nil {
+			t.Errorf("%s removed while the settings couldn't be read", ref)
+		}
+	}
+	if err := os.Remove(settings.Path()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(settings.Path(), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	age()
+	pruneIcons(file{})
+	if _, err := os.Stat(at(shown)); err != nil {
+		t.Errorf("the client's icon was removed: %v", err)
+	}
+	if _, err := os.Stat(at(stray)); err == nil {
+		t.Error("an icon nothing shows was kept")
+	}
+
+	// an app's icon found holding a caller's connection is the client's
+	// until the user gives one (clientapp.Found)
+	var found string
+	clientapp.Remember("Cherry-Studio", clientapp.App{Name: "Cherry Studio", Icon: []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR-found")}, func(b []byte) (string, error) {
+		ref, err := StoreIcon(b)
+		found = ref
+		return ref, err
+	})
+	if found == "" || clientapp.Found()["Cherry-Studio"].Icon != found {
+		t.Fatalf("found app's icon not kept: %q, %v", found, clientapp.Found())
+	}
+	os.Chtimes(at(found), old, old)
+	pruneIcons(file{})
+	if _, err := os.Stat(at(found)); err != nil {
+		t.Errorf("a found app's icon was removed: %v", err)
+	}
+
+	// found apps that can't be read: nothing is known to be unused
+	apps := filepath.Join(filepath.Dir(settings.Path()), "client-apps.json")
+	kept, err := os.ReadFile(apps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(apps, kept[:len(kept)/2], 0o600); err != nil { // half-written
+		t.Fatal(err)
+	}
+	stray, err = StoreIcon([]byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR-stray"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Chtimes(at(found), old, old)
+	os.Chtimes(at(stray), old, old)
+	pruneIcons(file{})
+	for _, ref := range []string{found, stray} {
+		if _, err := os.Stat(at(ref)); err != nil {
+			t.Errorf("%s removed while the found apps couldn't be read", ref)
+		}
 	}
 }

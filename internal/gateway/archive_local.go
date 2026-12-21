@@ -1,7 +1,7 @@
 package gateway
 
 // The request archive on this computer (CyberCaius on Discord): while sync
-// has no S3 bucket for it, a call is kept in magpie's own folder, at
+// has no S3 bucket or Azure Blob container for it, a call is kept in magpie's own folder, at
 // request-archive/<date>/<id>.json, the same file the bucket would get. It
 // has a switch of its own, settings' RequestArchiveLocal, which sync never
 // carries to another computer, so request bodies are written to a disk only
@@ -30,7 +30,7 @@ var ErrNotArchived = errors.New("not in the archive on this computer")
 // LocalArchiveCap is how large the archive on this computer grows, in
 // bytes: settings' RequestArchiveLocalMB, a GiB unless set.
 func LocalArchiveCap() int64 {
-	mb := settings.Load().RequestArchiveLocalMB
+	mb := settings.Shared().RequestArchiveLocalMB
 	if mb <= 0 {
 		mb = 1024
 	}

@@ -17,7 +17,8 @@ package agent
 //	"<name>-api-key": "<key, in plain text>"
 //	"<name>-models-config": {"<model id>": {"deploymentUrl": …, "isRegistered": true,
 //	  "isCustomModel": true, "modelCapabilities": {"name": …, "maxInputTokens": …,
-//	  "maxOutputTokens": …, "toolCalling": true, "vision": …}}}
+//	  "maxOutputTokens": …, "toolCalling": true, "vision": …, "thinking": …,
+//	  "supportsReasoningEffort": […]}}}
 //
 // So magpie adds the provider "magpie" there: its catalog, each model at the
 // gateway's /v1/chat/completions, sent with the key as a Bearer token (the
@@ -102,8 +103,15 @@ func copilotJBInstalled(home string) bool {
 			base = filepath.Join(home, ".local", "share")
 		}
 	}
-	for _, vendor := range []string{"JetBrains", "Google"} {
-		ms, _ := filepath.Glob(filepath.Join(base, vendor, "*", sub, copilotJBPlugin))
+	// JetBrains' folder holds JetBrains' own products alone. Google's holds
+	// other apps too (Chrome's profiles, on a Mac), and a glob of every
+	// folder there opens each: an open of Google/Chrome that macOS never
+	// answered held this, and the Library tab with it (tburman, #8245). So
+	// Android Studio's folders alone are opened there:
+	// AndroidStudio<version>, and AndroidStudioPreview<version> for an RC or
+	// a Canary (developer.android.com/studio/troubleshoot, Directories).
+	for _, ide := range []string{filepath.Join("JetBrains", "*"), filepath.Join("Google", "AndroidStudio*")} {
+		ms, _ := filepath.Glob(filepath.Join(base, ide, sub, copilotJBPlugin))
 		for _, m := range ms {
 			if isDir(m) {
 				return true
@@ -114,7 +122,7 @@ func copilotJBInstalled(home string) bool {
 }
 
 func copilotJetBrainsAt(path string, installed func() bool) *Agent {
-	wired := func() bool { _, ok := edit.GetJSON(path, copilotJBConfig); return ok }
+	wired := func() bool { return edit.HasJSON(path, copilotJBConfig) }
 	return atomic(&Agent{
 		ID: copilotJBID, Name: "Copilot (JetBrains)", Icon: "githubcopilot",
 		Aliases: []string{"jetbrains", "jetbrains-copilot", "copilot-idea", "copilot-intellij", "intellij", "idea"},
@@ -222,10 +230,10 @@ func copilotJBWrite(path string) error {
 // (JetBrains) is shown it, keyed by model id.
 func copilotJBModelsJSON(hidden map[string]bool) map[string]any {
 	out := map[string]any{}
-	for _, m := range magpieModels(copilotJBID) {
+	for _, m := range sharedModels(copilotJBID) {
 		context := m.Context
 		if context == 0 {
-			context = 128000 // the server's own default for a custom endpoint
+			context = unknownWindow(128000) // the server's own default for a custom endpoint
 		}
 		// the output is reserved out of the window the prompt fills
 		output := maxTokens(m)
@@ -233,14 +241,19 @@ func copilotJBModelsJSON(hidden map[string]bool) map[string]any {
 			output = 16000
 		}
 		output = outputOr(m, min(output, context/4))
+		caps := map[string]any{
+			"name": m.Name, "maxInputTokens": context, "maxOutputTokens": output,
+			"toolCalling": true, "vision": m.Images,
+			"thinking": m.Reasoning || len(m.Efforts) > 0,
+		}
+		if len(m.Efforts) > 0 {
+			caps["supportsReasoningEffort"] = m.Efforts
+		}
 		out[m.ID] = map[string]any{
-			"deploymentUrl": vscodeURL(),
-			"isRegistered":  !hidden[m.ID],
-			"isCustomModel": true,
-			"modelCapabilities": map[string]any{
-				"name": m.Name, "maxInputTokens": context, "maxOutputTokens": output,
-				"toolCalling": true, "vision": m.Images,
-			},
+			"deploymentUrl":     vscodeURL(),
+			"isRegistered":      !hidden[m.ID],
+			"isCustomModel":     true,
+			"modelCapabilities": caps,
 		}
 	}
 	return out

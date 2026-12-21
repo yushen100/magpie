@@ -100,9 +100,9 @@ func (x *TraceSessionIndex) update(files []file) *traceIdentitySnapshot {
 			continue
 		}
 		cached, exists := x.headers[f.path]
-		if !exists || cached.size != f.size || !cached.mod.Equal(f.mod) {
+		if !exists || cached.size != f.size || !cached.mod.Equal(f.mod.Time()) {
 			identity, ok := traceSessionHeader(f)
-			cached = traceHeaderCache{f.size, f.mod, identity, ok}
+			cached = traceHeaderCache{f.size, f.mod.Time(), identity, ok}
 		}
 		headers[f.path] = cached
 		if cached.ok && f.key == cached.session.Agent+":"+cached.session.ID {
@@ -158,7 +158,7 @@ func (r *TraceReader) VisibleSessions() []TraceSession { return r.visible }
 // children cannot evict Codex/Pi readiness. Preserve recency order for the
 // unchanged shared 8 MiB polling budget.
 func traceRecentFiles(files []file) []file {
-	sort.Slice(files, func(i, j int) bool { return files[i].mod.After(files[j].mod) })
+	sort.Slice(files, func(i, j int) bool { return files[i].changedTime().After(files[j].changedTime()) })
 	recent := make([]file, 0, min(len(files), 2*Limit))
 	main, children := 0, 0
 	for _, f := range files {

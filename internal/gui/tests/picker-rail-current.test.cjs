@@ -23,7 +23,7 @@ const options = [
 ];
 const state = (wired, value) => ({
   agents: [{ id: "codex", name: "Codex", path: "/test/config.toml", icon: "codex-color", wired, fields: [{ key: "model", label: "model", value, options }] }],
-  profiles: [], settings: { lang: "en", theme: "light" },
+  profiles: [], settings: { lang: "en", theme: "light", guideHidden: true },
 });
 
 function serve(st) {
@@ -58,7 +58,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
             await page.unroute("http://magpie.test/**").catch(() => {});
             await page.route("http://magpie.test/**", serve(state(wired, value)));
             await page.goto("http://magpie.test/");
-            await page.locator('#nav [data-view="agents"]').click();
+            await page.locator('#nav button[data-view="agents"]').click();
             if (wired) await page.locator("#agents .ag-link").first().click();
             await page.locator('#agents [data-key="model"]').first().click();
             await page.locator("#pickerRail .rail-item").first().waitFor();

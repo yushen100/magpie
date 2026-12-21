@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -126,10 +128,14 @@ func TestGeminiThoughtSignatureThroughPi(t *testing.T) {
 			}
 			id := first[i+len(`"id":"`):]
 			id = id[:strings.IndexByte(id, '"')]
-			// Pi's next request: the call as it kept it, no extra_content
+			// Pi's next request: the call as it kept it, no extra_content,
+			// and an earlier turn's text signature that a translated reply
+			// gave it in reasoning_details (textSigDetail), which goes to
+			// Google's OpenAI-compatible API as nothing at all
+			carried, _ := json.Marshal([]any{textSigDetail("dGV4dC1zaWduYXR1cmU=", 0)})
 			second := `{"model":"google/gemini-3.8-flash","stream":true,"reasoning_effort":"high","messages":[
 				{"role":"user","content":"list files"},
-				{"role":"assistant","content":null,"tool_calls":[{"id":"` + id + `","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}}]},
+				{"role":"assistant","content":null,"reasoning_details":` + string(carried) + `,"tool_calls":[{"id":"` + id + `","type":"function","function":{"name":"bash","arguments":"{\"command\":\"ls\"}"}}]},
 				{"role":"tool","tool_call_id":"` + id + `","content":"a.txt"}],
 				"tools":[{"type":"function","function":{"name":"bash","parameters":{"type":"object"}}}]}`
 			out := sigPost(t, s, "/v1/chat/completions", second)
@@ -143,7 +149,112 @@ func TestGeminiThoughtSignatureThroughPi(t *testing.T) {
 			if got != sig || call["id"] != "function-call-7" || msgs[2].(map[string]any)["tool_call_id"] != "function-call-7" {
 				t.Fatalf("Gemini was sent the call %v and the result for %v", call, msgs[2].(map[string]any)["tool_call_id"])
 			}
+			if d, ok := msgs[1].(map[string]any)["reasoning_details"]; ok {
+				t.Fatalf("Gemini was sent magpie's reasoning_details %v", d)
+			}
 		})
+	}
+}
+
+// vertexThoughtSig is the signature on vertexThought's text.
+const vertexThoughtSig = "AY89a18F86qTRNOglIpYqN/kZnCtY22JzpO9qF7Q27EsQ3bPInT9r2XEy8I6A9+V"
+
+// Pi on Vertex AI (XYenon, #3282): pi, mu and stepcode reach Gemini over
+// chat completions, which magpie translates. Gemini's signature on its
+// answer's text reaches Pi in reasoning_details, Pi sends it back with
+// the turn as openai-completions does, and Vertex AI is sent it on that
+// text. When the group moves on to AI Studio's OpenAI-compatible API,
+// which the request is relayed to as it is, magpie's entry goes with it
+// to nobody.
+func TestGeminiTextSignatureThroughPi(t *testing.T) {
+	limited := false
+	v := &vertexUp{reply: func(n int, body map[string]any) (int, string) {
+		if limited {
+			return http.StatusTooManyRequests, `{"error":{"code":429,"message":"Resource exhausted. Please try again later.","status":"RESOURCE_EXHAUSTED"}}`
+		}
+		return http.StatusOK, vertexThought
+	}}
+	vertexServe(t, v, vertexLevels)
+	up, bodies := geminiSigUpstream(t, "c2lnbmF0dXJlLW9uZQ==", true)
+	if err := provider.Save(provider.Provider{ID: "google", Name: "Google Gemini", Key: "k", Models: []string{"gemini-3.8-flash"}, Chat: up.URL}); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.SaveGroup(provider.Group{Name: "G", Routing: provider.Ordered,
+		Members: []string{"google-vertex/gemini-3.8-flash", "google/gemini-3.8-flash"}}); err != nil {
+		t.Fatal(err)
+	}
+	s := New()
+	const ask = `{"role":"user","content":"Is 391 prime? Answer in one short sentence."}`
+	var next string
+	for _, stream := range []bool{true, false} {
+		code, out := postAs(t, s, "", `{"model":"group/g","stream":`+strconv.FormatBool(stream)+`,"reasoning_effort":"medium","messages":[`+ask+`]}`)
+		if code != http.StatusOK {
+			t.Fatalf("stream=%v turn 1: %d %s", stream, code, out)
+		}
+		var msgs []map[string]any
+		if stream {
+			msgs = sseData(t, []byte(out))
+		} else {
+			var m map[string]any
+			if err := json.Unmarshal([]byte(out), &m); err != nil {
+				t.Fatalf("%v: %s", err, out)
+			}
+			msgs = []map[string]any{m}
+		}
+		// what Pi keeps of the reply: the text, and reasoning_details
+		// in place of the reasoning it sends back no more
+		var text strings.Builder
+		var details []any
+		for _, m := range msgs {
+			choices, _ := m["choices"].([]any)
+			for _, c := range choices {
+				for _, k := range []string{"delta", "message"} {
+					msg, _ := c.(map[string]any)[k].(map[string]any)
+					if piece, ok := msg["content"].(string); ok {
+						text.WriteString(piece)
+					}
+					list, _ := msg["reasoning_details"].([]any)
+					details = append(details, list...)
+				}
+			}
+		}
+		if len(details) != 1 || strings.Contains(out, vertexThoughtSig) || !strings.Contains(text.String(), "391 is not prime") {
+			t.Fatalf("stream=%v turn 1: text %q, reasoning_details %v:\n%s", stream, text.String(), details, out)
+		}
+		kept, _ := json.Marshal(details)
+		next = `{"model":"group/g","stream":true,"reasoning_effort":"medium","messages":[` + ask + `,
+			{"role":"assistant","content":` + strconvQuote(text.String()) + `,"reasoning_details":` + string(kept) + `},
+			{"role":"user","content":"And 393?"}]}`
+		if code, out := postAs(t, s, "", next); code != http.StatusOK {
+			t.Fatalf("stream=%v turn 2: %d %s", stream, code, out)
+		}
+		contents := v.last(t).body["contents"].([]any)
+		var signed []any
+		for _, p := range contents[1].(map[string]any)["parts"].([]any) {
+			p := p.(map[string]any)
+			if p["thought"] == true {
+				continue
+			}
+			signed = append(signed, p["thoughtSignature"])
+		}
+		if len(signed) != 1 || signed[0] != vertexThoughtSig {
+			t.Fatalf("stream=%v turn 2: Vertex AI was sent the model turn %v", stream, contents[1])
+		}
+
+	}
+
+	// Vertex AI out of quota: the same turn relayed to AI Studio
+	limited = true
+	if code, out := postAs(t, s, "", next); code != http.StatusOK {
+		t.Fatalf("turn 3: %d %s", code, out)
+	}
+	if len(*bodies) != 1 {
+		t.Fatalf("turn 3: AI Studio was asked %d times", len(*bodies))
+	}
+	sent, _ := json.Marshal((*bodies)[0])
+	if strings.Contains(string(sent), sigMark) || strings.Contains(string(sent), "reasoning_details") || strings.Contains(string(sent), vertexThoughtSig) ||
+		!strings.Contains(string(sent), "391 is not prime") {
+		t.Fatalf("turn 3: AI Studio was sent %s", sent)
 	}
 }
 
@@ -221,7 +332,7 @@ func TestGeminiCallsWithoutSignature(t *testing.T) {
 			} `json:"tool_calls"`
 		} `json:"messages"`
 	}
-	if err := json.Unmarshal(chatCallSignatures(body, true), &q); err != nil {
+	if err := json.Unmarshal(chatCallSignatures(body, true, "google", true), &q); err != nil {
 		t.Fatal(err)
 	}
 	sigOf := func(m, c int) string {
@@ -236,7 +347,7 @@ func TestGeminiCallsWithoutSignature(t *testing.T) {
 	if sigOf(3, 0) != "c2ln" || sigOf(3, 1) != "" || q.Messages[3].ToolCalls[0].ID != "call_a" || q.Messages[4].ToolCallID != "call_a" {
 		t.Errorf("a signed turn went as %+v", q.Messages[3:5])
 	}
-	other := string(chatCallSignatures(body, false))
+	other := string(chatCallSignatures(body, false, "google", true))
 	if strings.Contains(other, sigMark) || strings.Contains(other, "extra_content") || !strings.Contains(other, `"id":"call_a"`) {
 		t.Errorf("another upstream was sent %s", other)
 	}
@@ -357,7 +468,7 @@ func TestShortenedIDGoesUnsigned(t *testing.T) {
 			body := []byte(`{"messages":[{"role":"user","content":"list files"},
 				{"role":"assistant","tool_calls":[{"id":"` + cut + `","type":"function","function":{"name":"bash","arguments":"{}"}}]},
 				{"role":"tool","tool_call_id":"` + cut + `","content":"a.txt"}]}`)
-			if relayed := string(chatCallSignatures(body, true)); !strings.Contains(relayed, `"thought_signature":"`+skipSignature+`"`) {
+			if relayed := string(chatCallSignatures(body, true, "google", true)); !strings.Contains(relayed, `"thought_signature":"`+skipSignature+`"`) {
 				t.Fatalf("%q cut to %d: relayed as %s", c.id, n, relayed)
 			}
 			r := &Request{Messages: []Message{
@@ -469,7 +580,7 @@ func TestKeptSignatureGoneOrChanged(t *testing.T) {
 		t.Fatalf("a gone file read as %q, %d bytes", got, len(back))
 	}
 	body := []byte(`{"messages":[{"role":"assistant","tool_calls":[{"id":"` + id + `","type":"function","function":{"name":"bash","arguments":"{}"}}]}]}`)
-	if out := string(chatCallSignatures(body, true)); !strings.Contains(out, `"thought_signature":"`+skipSignature+`"`) {
+	if out := string(chatCallSignatures(body, true, "google", true)); !strings.Contains(out, `"thought_signature":"`+skipSignature+`"`) {
 		t.Fatalf("relayed as %s", out)
 	}
 	// written again, it is read again
@@ -518,5 +629,69 @@ func TestOldSignaturesPruned(t *testing.T) {
 	}
 	if _, back := unsignedID(keptID); back != sigFixtures()[1].sig {
 		t.Fatal("a signature read lately was pruned")
+	}
+}
+
+// callHistory is a Gemini agent's Chat request of turns tool calls, each
+// writing a file, with members after the messages as a client sends them.
+func callHistory(turns int) []byte {
+	var b strings.Builder
+	b.WriteString(`{"model": "gemini-3-pro", "messages": [{"role":"user","content":"go <b>&amp;</b>"}`)
+	for i := range turns {
+		id := strconv.Itoa(i)
+		b.WriteString(`, {"role":"assistant","content":null,"tool_calls":[{"id":"c` + id + `","type":"function","function":{"name":"write","arguments":"{\"text\":\"` + strings.Repeat(`line <i>é</i> of a file `, 60) + `\"}"}}]}`)
+		b.WriteString(`, {"role":"tool","tool_call_id":"c` + id + `","content":"done"}`)
+	}
+	b.WriteString(`], "stream": true, "tools": [{"type":"function","function":{"name":"write","parameters":{"type":"object"}}}]}`)
+	return []byte(b.String())
+}
+
+// A Gemini request's calls each get a signature, so its body is
+// rewritten on every request: the messages are written once into it,
+// every byte around them as it came, where the list and then the whole
+// body were encoded again, each a copy of the conversation.
+func TestChatCallSignaturesKeepTheRest(t *testing.T) {
+	body := callHistory(40)
+	out := chatCallSignatures(body, true, "google", true)
+	var q struct {
+		Messages []struct {
+			Content   any `json:"content"`
+			ToolCalls []struct {
+				ID           string          `json:"id"`
+				ExtraContent json.RawMessage `json:"extra_content"`
+				Function     struct {
+					Arguments string `json:"arguments"`
+				} `json:"function"`
+			} `json:"tool_calls"`
+		} `json:"messages"`
+		Stream bool `json:"stream"`
+	}
+	if err := json.Unmarshal(out, &q); err != nil {
+		t.Fatalf("%v: %.300s", err, out)
+	}
+	if len(q.Messages) != 81 || !q.Stream {
+		t.Fatalf("%d messages, stream %v", len(q.Messages), q.Stream)
+	}
+	for _, m := range q.Messages[1:] {
+		for _, c := range m.ToolCalls {
+			if !strings.Contains(string(c.ExtraContent), skipSignature) || !strings.Contains(c.Function.Arguments, "<i>é</i>") {
+				t.Fatalf("call %s: extra_content %s", c.ID, c.ExtraContent)
+			}
+		}
+	}
+	if !bytes.HasPrefix(out, []byte(`{"model": "gemini-3-pro", "messages": [{"role":"user","content":"go <b>&amp;</b>"},`)) ||
+		!bytes.HasSuffix(out, []byte(`], "stream": true, "tools": [{"type":"function","function":{"name":"write","parameters":{"type":"object"}}}]}`)) {
+		t.Fatalf("the members around the messages changed: %.200s … %.200s", out, out[len(out)-200:])
+	}
+	if a := testing.AllocsPerRun(5, func() { chatCallSignatures(body, true, "google", true) }); a > 3000 {
+		t.Fatalf("%v allocations", a)
+	}
+}
+
+func BenchmarkChatCallSignatures(b *testing.B) {
+	body := callHistory(200)
+	b.ReportAllocs()
+	for b.Loop() {
+		chatCallSignatures(body, true, "google", true)
 	}
 }

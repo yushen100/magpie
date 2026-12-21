@@ -59,7 +59,9 @@ import (
 // the fake address is pinned and dialled, and the TUN carries it to the
 // host the name stands for. Through a proxy on this computer (loopback or
 // localhost), the proxy is given the name, never the fake address, which
-// it can't route; through a proxy elsewhere it is refused. An address
+// it can't route; through a proxy elsewhere it is refused. The fake-IP
+// resolver's own AAAA beside its fake A (netguard.FakePaired, mihomo's
+// fake-ip-range6) is left out and never dialled. An address
 // literal in the range, or an answer with any other address beside the
 // fake ones, is judged as ever. What the name stands for is then the
 // fake-IP resolver's to decide, where magpie can't see: a name that
@@ -143,10 +145,11 @@ func hostOf(u string) string {
 }
 
 // vendorClient downloads what a vendor answered with by URL: from public
-// addresses, and the hosts its own endpoints are at.
+// addresses, and the hosts its own endpoints are at (its images and videos
+// URL among them).
 func vendorClient(p provider.Provider) *http.Client {
 	var own []string
-	for _, u := range []string{p.Chat, p.Responses, p.Anthropic, p.Gemini} {
+	for _, u := range []string{p.Chat, p.Responses, p.Anthropic, p.Gemini, p.MediaURL} {
 		if h := hostOf(u); h != "" {
 			own = append(own, h)
 		}
@@ -202,7 +205,7 @@ func (pt publicTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	// the proxy this request would take, as any other of magpie's: chosen
 	// by the name, before it is pinned to an address
-	proxy, err := netproxy.Func(req)
+	proxy, configured, err := netproxy.ForRequest(req)
 	if err != nil {
 		return nil, err
 	}
@@ -238,7 +241,13 @@ func (pt publicTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			return nil, errPrivateAddress
 		}
 	}
-	byName := fake && proxy != nil && onThisComputer(proxy)
+	// A local or explicitly configured HTTP proxy may resolve the name
+	// for HTTPS CONNECT (#7869). No private-address allowance applies to
+	// this path: every address must pass the public check.
+	byName := proxy != nil && fake && onThisComputer(proxy)
+	if proxy != nil && !literal && req.URL.Scheme == "https" && (proxy.Scheme == "http" || proxy.Scheme == "https") && (configured || onThisComputer(proxy)) {
+		byName = byName || allAllowed(fetchAllow{}, addrs)
+	}
 	var tc *tls.Config
 	if upstreamTLS != nil {
 		tc = upstreamTLS.Clone()
@@ -313,12 +322,14 @@ func fakeAnswer(addrs []netip.Addr) bool {
 }
 
 // dropLoon leaves out the AAAA records Loon synthesizes for an A answer
-// in the same reply (netguard.LoonPaired): the A answer is judged, and
-// pinned, in their place.
+// in the same reply (netguard.LoonPaired), and the fake AAAA a fake-IP
+// resolver answers beside its fake A (netguard.FakePaired: mihomo's
+// fake-ip-range6, on by default in Clash Verge Rev): the A answer is
+// judged, and pinned, in their place.
 func dropLoon(addrs []netip.Addr) []netip.Addr {
 	var out []netip.Addr
 	for _, a := range addrs {
-		if !netguard.LoonPaired(a, addrs) {
+		if !netguard.LoonPaired(a, addrs) && !netguard.FakePaired(a, addrs) {
 			out = append(out, a)
 		}
 	}

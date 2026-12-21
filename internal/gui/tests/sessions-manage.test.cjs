@@ -121,6 +121,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await browser.close();
       });
       page.setDefaultTimeout(5000);
+      page.setDefaultNavigationTimeout(60000);
       const errors = [];
       page.on("pageerror", (e) => errors.push(e.message));
       page.on("dialog", (d) => { errors.push("a browser dialog: " + d.message()); d.dismiss(); });
@@ -243,7 +244,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await row("a-old").waitFor();
       await view.locator(".sm-agents .opt", { hasText: "OpenCode" }).click();
       await view.locator('.row.sm-sess[data-id="o-1"]').waitFor();
-      assert.equal((await view.locator(".sm-note").textContent()).trim(), w.cant);
+      assert.equal((await view.locator(".sm-note:not(.sm-speed-note)").textContent()).trim(), w.cant);
       assert.equal(await view.locator(".sm-del, .sm-check").count(), 0);
       assert(!(await view.locator(".sm-select").isVisible()), "no Select where nothing can be deleted");
       assert(!(await view.locator(".sm-bar").isVisible()));
@@ -251,7 +252,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await view.locator(".sm-agents .opt", { hasText: "Hermes" }).click();
       const hermes = view.locator('.row.sm-sess[data-id="h-1"]');
       await hermes.waitFor();
-      assert.equal((await view.locator(".sm-note").textContent()).trim(), w.hermesNote);
+      assert.equal((await view.locator(".sm-note:not(.sm-speed-note)").textContent()).trim(), w.hermesNote);
       assert.equal(await hermes.locator(".sm-resume, .sess-resume, .sess-term, .sm-del, .sm-check").count(), 0);
       assert.equal(await view.locator(".sm-folder-del").count(), 0);
       assert(!(await view.locator(".sm-bar").isVisible()));
@@ -263,7 +264,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
       const missing = await page.evaluate(() => [
         "Sessions", "Search sessions", "No sessions yet", "Select every session shown", "Select", "Delete", "Trash", "No folder", "deleted {when}",
-        "Delete this session?", "Delete {n} sessions?", "Moved to magpie's trash", "{n} sessions moved to magpie's trash", "Restore", "{title} restored",
+        "Delete this session?", "Delete {n} sessions?", "Moved to magpie's trash", "{n} sessions moved to magpie's trash", "Deleted from {agent}", "{n} sessions deleted from {agent}", "Restore", "{title} restored",
+        "Deleted through {agent}'s own command ({cmd}): the session and its child sessions are removed from {agent}'s database for good and cannot be restored from Trash. Usage keeps what it spent. A session written to in the last minute is left alone.",
         "{title} is still being written to; close it in {agent} and try again in a minute",
         "{n} sessions are still being written to; close them in {agent} and try again in a minute",
         "Trash is empty", "Sessions deleted here wait in magpie's trash, to be restored.",

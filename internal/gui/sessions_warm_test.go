@@ -40,12 +40,13 @@ func TestWarmUpReadsCodexEffort(t *testing.T) {
 	statsMemo.Lock()
 	saved := statsMemo.m
 	statsMemo.Unlock()
-	old := warmCodexEffort
+	old, oldShown := warmCodexEffort, pageShown
+	pageShown = func(string) bool { return true }
 	t.Cleanup(func() {
 		statsMemo.Lock()
 		statsMemo.m = saved
 		statsMemo.Unlock()
-		warmCodexEffort = old
+		warmCodexEffort, pageShown = old, oldShown
 	})
 	for _, c := range []struct {
 		keys []string
@@ -67,6 +68,93 @@ func TestWarmUpReadsCodexEffort(t *testing.T) {
 		warmUp(warmSteps()...)
 		if read != c.want {
 			t.Fatalf("with sessions %v Codex's effort was read %d times, want %d", c.keys, read, c.want)
+		}
+	}
+}
+
+// The warm-up reads every day's and 30 days' stats in one pass over the
+// session files, not one pass each (~100 MB of garbage apiece with a real
+// history), and keeps both.
+func TestWarmUpReadsTheStatsInOnePass(t *testing.T) {
+	statsMemo.Lock()
+	saved := statsMemo.m
+	statsMemo.m = nil
+	statsMemo.Unlock()
+	old := statsAndNative
+	t.Cleanup(func() {
+		statsMemo.Lock()
+		statsMemo.m = saved
+		statsMemo.Unlock()
+		statsAndNative = old
+	})
+	var passes [][]int
+	statsAndNative = func(days []int) ([]sessions.Stats, map[string]bool) {
+		passes = append(passes, days)
+		return make([]sessions.Stats, len(days)), nil
+	}
+	warmStats(0, 30)
+	if len(passes) != 1 || len(passes[0]) != 2 {
+		t.Fatalf("the warm-up's stats were read in passes %v, want one for both ranges", passes)
+	}
+	statsMemo.Lock()
+	kept := statsMemo.m[0] != nil && statsMemo.m[30] != nil
+	statsMemo.Unlock()
+	if !kept {
+		t.Fatal("the warm-up's stats are not kept for the page")
+	}
+	warmStats(0, 30)
+	if len(passes) != 1 {
+		t.Fatalf("stats kept were read again: passes %v", passes)
+	}
+}
+
+// The warm-up reads only for the pages the window shows: with Sessions
+// and Usage both off nothing reads the history or the ledger (royce: every
+// built-in off, ~500 MB), and Usage alone still has its requests read.
+func TestWarmUpOnlyForPagesShown(t *testing.T) {
+	statsMemo.Lock()
+	saved := statsMemo.m
+	statsMemo.m = nil
+	statsMemo.Unlock()
+	oldShown, oldStats, oldEffort := pageShown, statsAndNative, warmCodexEffort
+	t.Cleanup(func() {
+		statsMemo.Lock()
+		statsMemo.m = saved
+		statsMemo.Unlock()
+		pageShown, statsAndNative, warmCodexEffort = oldShown, oldStats, oldEffort
+	})
+	reads := 0
+	statsAndNative = func(days []int) ([]sessions.Stats, map[string]bool) {
+		reads++
+		st := make([]sessions.Stats, len(days))
+		for i := range st {
+			st[i].Keys = []string{"codex:a"}
+		}
+		return st, nil
+	}
+	efforts := 0
+	warmCodexEffort = func() { efforts++ }
+	for _, c := range []struct {
+		on                   map[string]bool
+		steps, reads, effort int
+	}{
+		{map[string]bool{}, 0, 0, 0},
+		{map[string]bool{"usage": true}, 3, 1, 1},
+		{map[string]bool{"sessions": true}, 2, 1, 1},
+		{map[string]bool{"sessions": true, "usage": true}, 3, 1, 1},
+	} {
+		statsMemo.Lock()
+		statsMemo.m = nil
+		statsMemo.Unlock()
+		reads, efforts = 0, 0
+		pageShown = func(id string) bool { return c.on[id] }
+		steps := warmSteps()
+		if len(steps) != c.steps {
+			t.Fatalf("with %v on the warm-up has %d steps, want %d", c.on, len(steps), c.steps)
+		}
+		warmUp(steps...)
+		if reads != c.reads || efforts != c.effort {
+			t.Fatalf("with %v on the warm-up read the stats %d times and Codex's effort %d, want %d and %d", c.on, reads, efforts, c.reads, c.effort)
 		}
 	}
 }

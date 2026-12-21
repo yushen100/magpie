@@ -4,11 +4,13 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/charmbracelet/lipgloss"
 	"github.com/yetone/magpie/internal/fx"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/sessions"
@@ -77,6 +79,24 @@ func TestQuotaLines(t *testing.T) {
 // fmtCost shows a computed cost at Settings' currency choice — $ (its own,
 // unconverted) by default, ¥ at the cached exchange rate once cny is chosen
 // — never touching a vendor's own balance string (that's quotaLines above).
+// A balance its quota group already tells as left is said once, by the
+// group (FrankYa25198244 on X); one apart from the windows stays.
+func TestQuotaLinesBalanceOnce(t *testing.T) {
+	now := time.Date(2026, 9, 26, 12, 0, 0, 0, time.UTC)
+	month := provider.QuotaWindow{Name: "Month", Group: true, Amount: 12.5, Limit: 100, Unit: "USD", Used: 12.5}
+	qs := []provider.SubscriptionQuota{
+		{Name: "Relay", Balance: "$87.50", Windows: []provider.QuotaWindow{month}},
+		{Name: "Wallet", Balance: "$20.00", Windows: []provider.QuotaWindow{month}},
+	}
+	got := strings.Join(quotaLines(qs, true, false, 200, now), "\n")
+	if strings.Contains(got, "$87.50 left") {
+		t.Errorf("the group's left told again as a balance:\n%s", got)
+	}
+	if !strings.Contains(got, "$20.00 left") {
+		t.Errorf("a balance apart from the group is gone:\n%s", got)
+	}
+}
+
 func TestFmtCostShowsChosenCurrency(t *testing.T) {
 	home(t)
 	// a currency read in the last second (an earlier run's ¥, -count) is
@@ -111,6 +131,36 @@ func TestFmtCostShowsChosenCurrency(t *testing.T) {
 	if got := fmtCost(usage.Totals{Cost: 0, Unpriced: 1}); got != "no price" {
 		t.Fatalf("unpriced: %q", got)
 	}
+
+	// By provider (onkashiko on X): DeepSeek's row in yuan, OpenAI's in
+	// dollars, a total in the currency picked for totals
+	for _, p := range []provider.Provider{
+		{ID: "deepseek", Name: "DeepSeek", Preset: "deepseek", Key: "k", Chat: "https://api.deepseek.com/v1"},
+		{ID: "openai", Name: "OpenAI", Preset: "openai", Key: "k", Chat: "https://api.openai.com/v1"},
+	} {
+		if err := provider.Save(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := settings.Save(settings.Settings{Currency: settings.CurrencyByProvider, TotalCurrency: "usd"}); err != nil {
+		t.Fatal(err)
+	}
+	costAt = time.Time{}
+	for _, c := range []struct{ id, want string }{{"deepseek", "≈¥8.86"}, {"openai", "≈$1.23"}, {"", "≈$1.23"}, {usage.UnknownProvider, "≈$1.23"}} {
+		if got := fmtCostOf(usage.Totals{Cost: 1.23}, c.id); got != c.want {
+			t.Errorf("by provider, %q: %q, want %q", c.id, got, c.want)
+		}
+	}
+	if err := settings.Save(settings.Settings{Currency: settings.CurrencyByProvider, TotalCurrency: "cny"}); err != nil {
+		t.Fatal(err)
+	}
+	costAt = time.Time{}
+	if got := fmtCost(usage.Totals{Cost: 1.23}); got != "≈¥8.86" {
+		t.Errorf("by provider, the total in cny: %q", got)
+	}
+	if got := fmtCostOf(usage.Totals{Cost: 1.23}, "openai"); got != "≈$1.23" {
+		t.Errorf("by provider, openai with totals in cny: %q", got)
+	}
 }
 
 func TestUnlimitedQuotaCell(t *testing.T) {
@@ -129,6 +179,35 @@ func TestTextQuotaCell(t *testing.T) {
 		got := quotaCell(provider.QuotaWindow{Name: "积分余额", Display: "1,234 积分", Text: true}, left, time.Now())
 		if !strings.Contains(got, "1,234 积分") || strings.Contains(got, "%") || strings.Contains(got, "░") {
 			t.Fatalf("text: %q", got)
+		}
+	}
+}
+
+// #9605: a wallet window (a balance, no share) reads as its balance, or
+// the plugin's own words for it, with no meter and no share, where its
+// used 0 read "0% used" and "100% left"
+func TestWalletQuotaCell(t *testing.T) {
+	bal := 6291.0
+	for _, left := range []bool{false, true} {
+		for _, w := range []struct{ said, want string }{{"", "6,291 积分 left"}, {"6,291 points", "6,291 points"}} {
+			got := quotaCell(provider.QuotaWindow{Name: "积分", Balance: &bal, Unit: "积分", BalanceText: w.said}, left, time.Now())
+			if !strings.Contains(got, w.want) || strings.Contains(got, "%") || strings.Contains(got, "░") || strings.Contains(got, "█") {
+				t.Fatalf("wallet (left %v, balanceText %q): %q", left, w.said, got)
+			}
+		}
+	}
+}
+
+// plugins#1923: a kept window that has reset since its reading reads as
+// not read since, with no meter and no share, where its used 0 read
+// "100% left"
+func TestNotReadSinceQuotaCell(t *testing.T) {
+	now := time.Now()
+	reset := now.Add(-30 * time.Minute)
+	for _, left := range []bool{false, true} {
+		got := quotaCell(provider.QuotaWindow{Name: "5 hours", NotReadSince: &reset}, left, now)
+		if !strings.Contains(got, "not read since") || !strings.Contains(got, provider.ResetClock(reset, now)) || strings.Contains(got, "%") || strings.Contains(got, "░") {
+			t.Fatalf("not read since: %q", got)
 		}
 	}
 }
@@ -266,5 +345,55 @@ func TestQleftWritesBack(t *testing.T) {
 	m = press(t, m, "u")
 	if m.qleft || settings.Load().QuotaLeft {
 		t.Fatalf("after the second u: qleft %v, Settings %v", m.qleft, settings.Load().QuotaLeft)
+	}
+}
+
+// The Usage page says how fast the replies wrote, as the app's Usage page
+// does (ledGroupSpeed), on the totals and on each agent's and model's
+// row: a measured speed with how many timed replies it is of, a floor of
+// replies read from session files with "≥" and how many they are, and the
+// one of more replies first (an X user asked for it in the TUI).
+func TestUsagePageShowsTokensASecond(t *testing.T) {
+	home(t)
+	now := time.Date(2026, 9, 30, 12, 0, 0, 0, time.Local)
+	oldClock := usage.Clock
+	usage.Clock = func() time.Time { return now }
+	t.Cleanup(func() { usage.Clock = oldClock })
+	// 500 tokens 1 s to the first and 5 s in all: 125 a second after it
+	usage.Append(usage.Record{Time: now.Add(-time.Minute), Agent: "claude", Provider: "relay", Model: "m", Input: 50, Output: 500, TTFT: 1000, Millis: 5000, Status: 200})
+	old := usage.LogCalls
+	usage.LogCalls = func(time.Time) []sessions.Call {
+		return []sessions.Call{
+			// timed: 600 tokens over the 3 s after the first, 200 a second
+			{Time: now.Add(-5 * time.Minute), Agent: "claude", Session: "c1", Model: "gpt-6-luna", Tokens: sessions.Tokens{Input: 1200, Output: 600}, TTFT: 1000, Millis: 4000},
+			// untimed: at least 2000 tokens over 20 s, two of them
+			{Time: now.Add(-4 * time.Minute), Agent: "claude", Session: "c1", Model: "gpt-6-luna", Tokens: sessions.Tokens{Input: 1300, Output: 2000}, Millis: 20000},
+			{Time: now.Add(-3 * time.Minute), Agent: "claude", Session: "c1", Model: "gpt-6-luna", Tokens: sessions.Tokens{Input: 1400, Output: 2000}, Millis: 20000},
+		}
+	}
+	t.Cleanup(func() { usage.LogCalls = old })
+	m := press(t, model{w: 200, h: 60, page: pageUsage}, "t")
+	v := m.viewUsage()
+	gw, own, ok := strings.Cut(v, "not through magpie")
+	if !ok {
+		t.Fatal(v)
+	}
+	// the totals, the agent's row and the model's: three times each
+	if n := strings.Count(gw, "125 tok/s · 1 timed reply"); n != 3 {
+		t.Errorf("the gateway's calls say 125 tok/s %d times, want 3:\n%s", n, gw)
+	}
+	floorFirst := regexp.MustCompile(`≥\d+ tok/s · 2 replies; 200 tok/s · 1 timed reply`)
+	if n := len(floorFirst.FindAllString(own, -1)); n != 3 {
+		t.Errorf("the agents' own calls say floor then speed %d times, want 3:\n%s", n, own)
+	}
+	if strings.Contains(v, "tok/s · 1 timed replies") || strings.Contains(v, "2 reply;") {
+		t.Errorf("a count with the wrong plural:\n%s", v)
+	}
+	// a narrow terminal cuts the speed rather than wrapping the line
+	m.w = 90
+	for _, l := range strings.Split(m.viewUsage(), "\n") {
+		if w := lipgloss.Width(l); w > 90 && strings.Contains(l, "tok/s") {
+			t.Errorf("a line %d wide at 90: %q", w, l)
+		}
 	}
 }

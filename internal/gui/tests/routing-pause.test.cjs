@@ -78,25 +78,29 @@ const EDIT = { en: "Edit", zh: "编辑", "zh-TW": "編輯", ja: "編集", de: "B
 async function open(engine, lang, width, t) {
   const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
   t.after(() => browser.close());
-  const page = await (await browser.newContext({ viewport: { width, height: 1400 } })).newPage();
+  const page = await (await browser.newContext({ viewport: { width, height: 1400 }, timezoneId: "Asia/Tokyo" })).newPage();
   page.setDefaultTimeout(5000);
+  page.setDefaultNavigationTimeout(60000);
   const errors = [], posts = [];
   page.on("pageerror", (e) => errors.push(e.message));
   await page.route("**/*", serve(lang, posts));
   await page.goto("http://magpie.test/?view=routing");
   const group = page.locator(".rt-group").first();
-  await group.waitFor();
+  await group.waitFor({ state: "attached" });
   return { page, group, errors, posts };
 }
 // a click as the reader's: wheeled into the middle of the view first (a
 // click never moves the page, so Playwright's own scroll is put back), then
 // the mouse on it once it holds still
 async function press(page, x) {
-  const d = await x.evaluate((e) => { const v = document.querySelector("#view-routing");
+  // a group opening into its editor moves its height and parts for ~700ms
+  // (91b0be836): where x will be is read once that has stopped
+  await page.waitForFunction(() => !document.getAnimations().some((a) => a.playState === "running" && Number.isFinite(a.effect?.getComputedTiming().endTime)));
+  const d = await x.evaluate((e) => { const v = document.querySelector("#view-groups");
     return Math.round(e.getBoundingClientRect().top - v.getBoundingClientRect().top - v.clientHeight / 2); });
   if (Math.abs(d) > 100) {
     // over the view, not the sidebar beside it
-    const v = await page.locator("#view-routing").boundingBox();
+    const v = await page.locator("#view-groups").boundingBox();
     await page.mouse.move(v.x + 10, 300);
     await page.mouse.wheel(0, d);
     await page.waitForTimeout(400);
@@ -119,6 +123,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
       // the trace: the model paused, by which rule and when
       await page.waitForFunction((s) => document.documentElement.innerText.includes(s), w.aside);
+      await page.evaluate(() => window.show("groups"));
+      await group.waitFor();
 
       // the group's rule, in words
       const title = await group.evaluate((g) => [...g.querySelectorAll("[title]")].map((e) => e.title).join("\n"));
@@ -162,9 +168,14 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
       // not saved without hours, days or agents
       const saveBtn = ed.locator("button.primary", { hasText: w.save });
-      await press(page, saveBtn);
-      await page.waitForFunction(() => document.querySelector("#status").textContent).catch(() => {});
-      assert.equal(await page.locator("#status").textContent(), w.bare, JSON.stringify(posts));
+      await saveBtn.click();
+      // the refusal itself is waited for: a wait that times out says so, and
+      // never leaves an empty line to compare. The line goes after a few
+      // seconds, its title stays: the two tell a line gone by from none said
+      await page.waitForFunction((s) => document.querySelector("#status").textContent === s, w.bare).catch(async (e) => {
+        const s = await page.locator("#status").evaluate((el) => ({ text: el.textContent, title: el.title }));
+        assert.fail(`#status never read the refusal: ${JSON.stringify(s)}, posts ${JSON.stringify(posts)}: ${e.message}`);
+      });
       assert.equal(posts.filter((p) => p.path === "/api/groups/save").length, 0);
 
       // its hours typed: saved as pause:true, the tokens it had gone
@@ -172,13 +183,14 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await tm2.locator("input").nth(0).fill("09:00");
       await tm2.locator("input").nth(1).fill("12:00");
       await tm2.locator("input").nth(1).blur();
-      await press(page, saveBtn);
+      await saveBtn.click();
       await page.waitForFunction(() => !document.querySelector(".rt-gedit"));
       const save = posts.find((p) => p.path === "/api/groups/save");
       assert(save, `saved: ${JSON.stringify(posts)}`);
       assert.deepEqual(save.body.rules.map((r) => [r.use, !!r.pause, r.tokens || 0, r.time]), [
         ["a/glm", true, 0, { from: "14:00", to: "18:00", days: WEEKDAYS }],
-        ["b/other", true, 0, { from: "09:00", to: "12:00", days: [] }],
+        // hours set here are in the browser's zone, saved with them (c888ef272)
+        ["b/other", true, 0, { from: "09:00", to: "12:00", days: [], zone: "Asia/Tokyo" }],
       ]);
       assert.deepEqual(errors, []);
     });
@@ -187,6 +199,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
   for (const lang of Object.keys(words)) {
     test(`${engine} ${lang}: a pause rule at a narrow width`, async (t) => {
       const { page, group, errors } = await open(engine, lang, 420, t);
+      await page.evaluate(() => window.show("groups"));
+      await group.waitFor();
       await press(page, group.locator("button", { hasText: EDIT[lang] }));
       const row = page.locator(".rt-gedit .rt-rule").first();
       await row.waitFor();

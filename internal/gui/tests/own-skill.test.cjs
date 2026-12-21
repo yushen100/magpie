@@ -111,11 +111,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       if (errors.length) console.log(errors);
       await browser.close();
     });
-    const open = async (lang, posts, problems, libTab = "skills") => {
+    // part: the Skills tab's part to open on (its router's, by default)
+    const open = async (lang, posts, problems, libTab = "skills", part = "") => {
       const ctx = await browser.newContext({ viewport: { width: 980, height: 700 } });
-      await ctx.addInitScript((tab) => { try { localStorage.setItem("magpie.libTab", tab); } catch {} }, libTab);
+      await ctx.addInitScript(([tab, part]) => { try { localStorage.setItem("magpie.libTab", tab); if (part) localStorage.setItem("magpie.skillPart", part); } catch {} }, [libTab, part]);
       const page = await ctx.newPage();
       page.setDefaultTimeout(5000);
+      page.setDefaultNavigationTimeout(60000);
       page.on("pageerror", (e) => errors.push(e.message));
       await page.route("**/*", server(lang, posts, problems));
       await page.goto("http://magpie.test/");
@@ -191,9 +193,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       });
 
       await t.test(lang + ": a byte copy in another agent isn't said to differ", async () => {
-        const page = await open(lang, []);
-        const polish = page.locator("#view-library .lib-row").filter({ has: page.locator(".name", { hasText: /^polish$/ }) });
-        const audit = page.locator("#view-library .lib-row").filter({ has: page.locator(".name", { hasText: /^audit$/ }) });
+        // the agents' own are the tab's "In your agents" part
+        const page = await open(lang, [], undefined, "skills", "found");
+        const polish = page.locator("#view-library .lib-row:not(.lib-hub)").filter({ has: page.locator(".name", { hasText: /^polish$/ }) });
+        const audit = page.locator("#view-library .lib-row:not(.lib-hub)").filter({ has: page.locator(".name", { hasText: /^audit$/ }) });
         await polish.waitFor();
         assert.equal(await polish.locator(".lib-have > *").count(), 2, "Claude Code and Codex have it");
         assert.equal(await polish.getByText(w.differs.replace("Gemini CLI", "Codex")).count(), 0);

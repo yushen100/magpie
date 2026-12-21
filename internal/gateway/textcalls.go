@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"regexp"
 	"strings"
 	"sync/atomic"
+	"unicode"
+
+	"github.com/yetone/magpie/internal/lazyre"
 )
 
 // A model deep into a long conversation may write its tool calls into its
@@ -26,7 +28,78 @@ import (
 
 // textCallMarks are what a call written into the text opens with, beside
 // DeepSeek's DSML tags, which dsmlMark reads.
-var textCallMarks = []string{"<tool_call>"}
+// The plain invoke (packinggoodsllc_07668 on Discord: a model of a
+// routing group, in Claude Code, wrote <invoke name="ToolSearch">
+// <parameter name="query">…</parameter></invoke>, then a "*Result: …*" of
+// its own making and the next invoke) is the shape of Claude's own calls
+// and of MiniMax's, which wraps it in <minimax:tool_call>; Claude's wraps
+// it in <function_calls>.
+var textCallMarks = []string{"<tool_call>", "<invoke name=", "<function_calls>", "<minimax:tool_call>"}
+
+// nsOpens and nsCloses are the tags of a call written in a namespace of
+// the model's own, <ns:function_calls>, <ns:invoke name=…> and their
+// closes, which nsMark reads whatever the namespace: Muse's ATEM
+// (#9967, sodaa-l, and Orang1soda on X: Muse Ember through OpenCode Go
+// put <atem:function_calls><atem:invoke name="…"> into a Responses
+// message), whose form vLLM's Muse parser and chat template give
+// (vllm/tool_parsers/muse_tool_parser.py), and MiniMax's <minimax:
+// tool_call>.
+var (
+	nsOpens  = []string{"function_calls>", "function_calls ", "invoke ", "parameter ", "tool_call>"}
+	nsCloses = []string{"function_calls>", "invoke>", "parameter>", "tool_call>"}
+)
+
+// nsMark tells whether s begins with a namespaced call tag (nsOpens, and
+// nsCloses too when closing is true): <, / for a close, a namespace of up
+// to 32 letters, digits, _ and -, a colon, then the tag. n is the mark's
+// length when s begins with one; more is whether s, too short for one,
+// could be one's beginning still being written.
+func nsMark(s string, closing bool) (n int, more bool) {
+	if !strings.HasPrefix(s, "<") {
+		return 0, false
+	}
+	i, tags := 1, nsOpens
+	if closing && i < len(s) && s[i] == '/' {
+		i, tags = 2, nsCloses
+	}
+	start := i
+	for i < len(s) && i-start < 32 {
+		c := s[i]
+		letter := c == '_' || (c|0x20 >= 'a' && c|0x20 <= 'z')
+		if !letter && (i == start || !(c == '-' || (c >= '0' && c <= '9'))) {
+			break
+		}
+		i++
+	}
+	if i == len(s) {
+		return 0, i-start < 32
+	}
+	if i == start || s[i] != ':' {
+		return 0, false
+	}
+	i++
+	rest := s[i:]
+	for _, t := range tags {
+		if strings.HasSuffix(t, " ") {
+			base := t[:len(t)-1]
+			if len(rest) > len(base) && strings.HasPrefix(rest, base) &&
+				(rest[len(base)] == ' ' || rest[len(base)] == '\t' || rest[len(base)] == '\n' || rest[len(base)] == '\r') {
+				return i + len(base) + 1, false
+			}
+			if strings.HasPrefix(base, rest) {
+				more = true
+			}
+			continue
+		}
+		if strings.HasPrefix(rest, t) {
+			return i + len(t), false
+		}
+		if strings.HasPrefix(t, rest) {
+			more = true
+		}
+	}
+	return 0, more
+}
 
 // dsmlMark tells whether s begins with a DSML tag's mark, read as the
 // parse regexes read one (dsmlTag): <, spaces, / and spaces for a close
@@ -102,14 +175,20 @@ type writtenCall struct {
 }
 
 var (
-	dsmlTag    = `<\s*/?\s*[|｜][\s|｜]*DSML[\s|｜]*`
-	dsmlInvoke = regexp.MustCompile(`<\s*[|｜][\s|｜]*DSML[\s|｜]*invoke\s+name\s*=\s*"([^"]+)"\s*>`)
-	dsmlParam  = regexp.MustCompile(`(?s)<\s*[|｜][\s|｜]*DSML[\s|｜]*parameter\s+name\s*=\s*"([^"]+)"((?:\s+\w+\s*=\s*"[^"]*")*)\s*>(.*?)` + dsmlTag + `parameter\s*>`)
-	dsmlClose  = regexp.MustCompile(`<\s*/\s*[|｜][\s|｜]*DSML[\s|｜]*invoke\s*>`)
-	dsmlString = regexp.MustCompile(`string\s*=\s*"true"`)
+	dsmlTag = `<\s*/?\s*[|｜][\s|｜]*DSML[\s|｜]*`
+	// invokePre is what an invoke's or a parameter's tag name follows:
+	// DeepSeek's DSML pipes, a namespace (minimax:), or nothing, the plain
+	// invoke
+	invokePre   = `(?:[|｜][\s|｜]*DSML[\s|｜]*|[A-Za-z_][\w-]*:)?`
+	dsmlInvoke  = lazyre.New(`<\s*` + invokePre + `invoke\b[^<>]*?\bname\s*=\s*(?:"([^"]+)"|'([^']+)')[^<>]*>`)
+	dsmlParam   = lazyre.New(`(?s)<\s*` + invokePre + `parameter\b([^<>]*?)\bname\s*=\s*(?:"([^"]+)"|'([^']+)')([^<>]*?)>(.*?)<\s*/?\s*` + invokePre + `parameter\s*>`)
+	dsmlClose   = lazyre.New(`<\s*/\s*` + invokePre + `invoke\s*>`)
+	dsmlString  = lazyre.New(`string\s*=\s*(?:"true"|'true')`)
+	nsTailClose = lazyre.New(`<\s*/\s*([A-Za-z_][\w-]*):(?:invoke|function_calls)\s*>`)
 	// what is left of the tags once the calls are read out, and the
-	// braces, quotes or > GLM leaves before a close (#1945)
-	textCallJunk = regexp.MustCompile(dsmlTag + `[^<>]*>?|[}\]"'>]*\s*</tool_calls?>|<tool_calls?>`)
+	// braces, quotes or > GLM leaves before a close (#1945); and the
+	// plain invoke's, with its wrappers
+	textCallJunk = lazyre.New(dsmlTag + `[^<>]*>?|[}\]"'>]*\s*</tool_calls?>|<tool_calls?>|<\s*/?\s*(?:[A-Za-z_][\w-]*:)?(?:invoke|parameter|function_calls|tool_calls?)\b[^<>]*>`)
 )
 
 // textCallNames are the tools a request offers, by name.
@@ -124,6 +203,150 @@ func textCallNames(tools []Tool) map[string]bool {
 		}
 	}
 	return m
+}
+
+// dropPseudoCalls is a history's model turns with the call one of them
+// wrote out in its text gone, the answer after it staying (#5091).
+func dropPseudoCalls(msgs []Message, tools []Tool) []Message {
+	names := textCallNames(tools)
+	if names == nil {
+		return msgs
+	}
+	var out []Message
+	for i, m := range msgs {
+		kept, ok := withoutPseudoCall(m, names)
+		if ok && out == nil {
+			out = append(make([]Message, 0, len(msgs)), msgs[:i]...)
+		}
+		if out != nil {
+			out = append(out, kept)
+		}
+	}
+	if out == nil {
+		return msgs
+	}
+	return out
+}
+
+// withoutPseudoCall is m with the completion call it wrote out in its text
+// gone, and whether it was. A turn is rewritten only when nothing
+// structured is in it, the whole call written out is there — of a tool the
+// request offers, its arguments readable, closed — and the text after it
+// says the call's result again, up to punctuation and spaces; anything
+// less, a bare tool name or a JSON fragment, stays as it is (#5091, as
+// gemini-4-argon deep in a long session wrote its completion call into the
+// text and the answer after it, and every later turn read its own wrapper
+// back and wrote the next one the same way). The text's signatures go with
+// the turn it was: history a client sends back carries none.
+func withoutPseudoCall(m Message, names map[string]bool) (Message, bool) {
+	if m.Role != "assistant" {
+		return m, false
+	}
+	for _, p := range m.Parts {
+		if p.Kind != Text && p.Kind != Thinking {
+			// a real call, its result, a picture: they stand
+			return m, false
+		}
+	}
+	joined := false
+	for _, p := range m.Parts {
+		if p.Kind == Text && strings.Contains(p.Text, "<") {
+			joined = true
+			break
+		}
+	}
+	if !joined {
+		return m, false
+	}
+	var b strings.Builder
+	for _, p := range m.Parts {
+		if p.Kind == Text {
+			b.WriteString(p.Text)
+		}
+	}
+	said := b.String()
+	at, _ := textCallAt(said)
+	if at < 0 {
+		return m, false
+	}
+	c, n, good := historyCall(said[at:], names)
+	if !good {
+		return m, false
+	}
+	if block := strings.TrimRight(said[at:at+n], " \t\r\n"); !strings.HasSuffix(block, ">") {
+		// no close the model wrote: not a whole wrapper
+		return m, false
+	}
+	res, ok := callResult(c.Args)
+	if !ok || !saysAgain(said[at+n:], res) {
+		// no result to compare, or the answer says something else
+		return m, false
+	}
+	kept := strings.TrimLeft(said[:at]+said[at+n:], " \t\r\n")
+	return Message{Role: m.Role, Parts: []Part{{Kind: Text, Text: kept}}}, true
+}
+
+// historyCall reads one call written out at the start of s, the way
+// parseTextCalls reads a reply's: a <tool_call> block, Hermes' JSON, GLM's
+// pairs, an invoke — of one of names, with arguments that can be read. n is
+// how much of s the block took, its close included where it wrote one.
+func historyCall(s string, names map[string]bool) (c writtenCall, n int, good bool) {
+	if strings.HasPrefix(s, "<tool_call>") {
+		s = s[len("<tool_call>"):]
+		if c, n, good = paramCall(s, names); !good {
+			if c, n, good = hermesCall(s, names); !good && !strings.HasPrefix(strings.TrimLeft(s, " \t\r\n"), "{") {
+				c, n, good = glmCall(s, names)
+			}
+		}
+		return c, n + len("<tool_call>"), good
+	}
+	if d := dsmlInvoke.FindStringSubmatchIndex(s); d != nil {
+		if c, n, good = dsmlCall(s, s[d[2]:d[3]], d[1]-d[0], names); !good {
+			return writtenCall{}, 0, false
+		}
+		return c, n, good
+	}
+	return writtenCall{}, 0, false
+}
+
+// callResult is a written-out call's result: its result member, a string as
+// it stands, any other JSON as it marshals. The completion call of #5091
+// carries the answer it went on to repeat there.
+func callResult(args json.RawMessage) (string, bool) {
+	var a map[string]json.RawMessage
+	if decodeJSON(args, &a) != nil {
+		return "", false
+	}
+	r, ok := a["result"]
+	if !ok {
+		return "", false
+	}
+	var s string
+	if decodeJSON(r, &s) == nil {
+		return s, true
+	}
+	return string(r), true
+}
+
+// saysAgain says whether t says s again, up to the punctuation, spaces and
+// case the answer and its result may differ by (#5091).
+func saysAgain(t, s string) bool {
+	if w := plainWords(s); w != "" {
+		return strings.Contains(plainWords(t), w)
+	}
+	return false
+}
+
+// plainWords is s with its letters and digits kept, lowercased: everything
+// the model's punctuation and spacing may differ by goes.
+func plainWords(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(unicode.ToLower(r))
+		}
+	}
+	return b.String()
 }
 
 // chatToolNames are the function tools of a Chat Completions request.
@@ -152,7 +375,10 @@ func chatToolNames(body []byte) map[string]bool {
 
 // textCallAt is where in s a call written into the text begins, -1 for
 // nowhere; and, when it doesn't, how much of s's end could be one's
-// beginning still being written. A DSML close begins one too: DeepSeek
+// beginning still being written. A namespaced tag (nsMark: <atem:
+// function_calls>) begins one whatever its namespace, and a < followed by
+// what could still grow into one is held back while it may. A DSML
+// close, or a namespaced one, begins one too: DeepSeek
 // writes its calls wrapper's close however it likes (</｜｜DSML｜｜ calls>,
 // 喜欢一个人 on Discord), and one left behind with nothing before it, after
 // calls an upstream made of the invokes, is held to be dropped, not shown.
@@ -165,6 +391,11 @@ func textCallAt(s string) (at, tail int) {
 	}
 	for i := strings.IndexByte(s, '<'); i >= 0 && (at < 0 || i < at); {
 		n, more := dsmlMark(s[i:], true)
+		if n == 0 {
+			var ns bool
+			n, ns = nsMark(s[i:], true)
+			more = more || ns
+		}
 		if n > 0 {
 			at = i
 			break
@@ -195,14 +426,36 @@ func textCallAt(s string) (at, tail int) {
 // parseTextCalls reads the calls written in s, which begins with one.
 // ok is false unless every block in it is a call of one of names whose
 // arguments can be read; rest is the text in it that is no call or tag.
+//
+// Text after a call read out of it, other than tags, ends the calls, and
+// it and all after it go (packinggoodsllc_07668: "*Result: Tool loaded.*"
+// after an invoke, then the next invoke, then "已用 magpie 的浏览器打开了
+// 谷歌"): the model went on as if its call had run and wrote the result
+// itself, before anything ran. The call runs, and the model reads its
+// real result.
 func parseTextCalls(s string, names map[string]bool) (calls []writtenCall, rest string, ok bool) {
 	var left strings.Builder
+	// text is the text before a block, or after the last; after a call,
+	// other than tags, it ends the calls
+	text := func(t string) bool {
+		if len(calls) > 0 {
+			t = strings.TrimSpace(textCallJunk.ReplaceAllString(t, ""))
+			if strings.TrimSpace(strings.TrimSuffix(t, cutMark(t))) != "" {
+				return false
+			}
+		}
+		left.WriteString(t)
+		return true
+	}
 	for s != "" {
 		h := strings.Index(s, "<tool_call>")
 		d := dsmlInvoke.FindStringSubmatchIndex(s)
 		switch {
 		case h >= 0 && (d == nil || h < d[0]):
-			left.WriteString(s[:h])
+			if !text(s[:h]) {
+				s = ""
+				continue
+			}
 			if t := strings.TrimLeft(s[h+len("<tool_call>"):], " \t\r\n"); t == "" || strings.HasPrefix(t, "<") {
 				// no JSON after it: DeepSeek's own tags, an invoke or the
 				// closes of one (#823), or nothing; the opener is dropped
@@ -224,25 +477,106 @@ func parseTextCalls(s string, names map[string]bool) (calls []writtenCall, rest 
 			calls = append(calls, c)
 			s = s[h+len("<tool_call>")+n:]
 		case d != nil:
-			left.WriteString(s[:d[0]])
-			c, n, good := dsmlCall(s[d[0]:], s[d[2]:d[3]], d[1]-d[0], names)
+			if !text(s[:d[0]]) {
+				s = ""
+				continue
+			}
+			iname := ""
+			if d[2] >= 0 {
+				iname = s[d[2]:d[3]]
+			} else if d[4] >= 0 {
+				iname = s[d[4]:d[5]]
+			}
+			c, n, good := dsmlCall(s[d[0]:], iname, d[1]-d[0], names)
+			if n > 0 && !good && c.Name == "" {
+				// a namespaced invoke cut short: no call, and its tags go
+				s = s[d[0]+n:]
+				continue
+			}
 			if !good {
 				return nil, "", false
 			}
 			calls = append(calls, c)
 			s = s[d[0]+n:]
 		default:
-			left.WriteString(s)
+			text(s)
 			s = ""
 		}
 	}
 	rest = strings.TrimSpace(textCallJunk.ReplaceAllString(left.String(), ""))
 	rest = strings.TrimSpace(strings.TrimSuffix(rest, cutMark(rest)))
+	if len(calls) == 0 && rest != "" && nsParamTail(left.String()) {
+		return nil, "", true
+	}
 	// tags and nothing else (#823, Dazzle-sys: <tool_call></｜DSML｜parameter>
 	// </｜DSML｜invoke></ was all a reply said) are dropped too: shown to the
 	// agent and read back, they had the model write its next calls the same
 	// way
 	return calls, rest, len(calls) > 0 || rest == ""
+}
+
+// nsParamTail reports whether s is exclusively an orphan namespaced
+// tool-call tail (one or more <ns:parameter ...>...</ns:parameter>
+// elements ending at </ns:invoke> or </ns:function_calls> with no prose
+// outside the tags): Muse occasionally omits the opening <atem:invoke>
+// and starts a text block mid-call with <atem:parameter ...> (#9967).
+func nsParamTail(s string) bool {
+	m := nsTailClose.FindStringSubmatchIndex(s)
+	if m == nil {
+		return false
+	}
+	ns := s[m[2]:m[3]]
+	openPre := "<" + ns + ":parameter"
+	closeTag := "</" + ns + ":parameter>"
+	closeInv := "</" + ns + ":invoke>"
+	closeFC := "</" + ns + ":function_calls>"
+	var rem strings.Builder
+	stripped := 0
+	for pos := 0; pos < len(s); {
+		i := strings.Index(s[pos:], openPre)
+		if i < 0 {
+			rem.WriteString(s[pos:])
+			break
+		}
+		abs := pos + i
+		after := abs + len(openPre)
+		if after >= len(s) || !(s[after] == ' ' || s[after] == '\t' || s[after] == '\n' || s[after] == '\r' || s[after] == '>') {
+			rem.WriteString(s[pos:after])
+			pos = after
+			continue
+		}
+		gt := strings.IndexByte(s[after:], '>')
+		if gt < 0 {
+			rem.WriteString(s[pos:])
+			break
+		}
+		rem.WriteString(s[pos:abs])
+		bodyStart := after + gt + 1
+		if c := strings.Index(s[bodyStart:], closeTag); c >= 0 {
+			stripped++
+			pos = bodyStart + c + len(closeTag)
+			continue
+		}
+		end := -1
+		for _, cl := range []string{closeInv, closeFC} {
+			if c := strings.Index(s[bodyStart:], cl); c >= 0 && (end < 0 || c < end) {
+				end = c
+			}
+		}
+		if end >= 0 {
+			stripped++
+			pos = bodyStart + end
+			continue
+		}
+		rem.WriteString(s[abs:])
+		break
+	}
+	if stripped == 0 {
+		return false
+	}
+	left := strings.TrimSpace(textCallJunk.ReplaceAllString(rem.String(), ""))
+	left = strings.TrimSpace(strings.TrimSuffix(left, cutMark(left)))
+	return left == ""
 }
 
 // tagsOnly reports whether held text is the tags of calls and nothing
@@ -266,11 +600,14 @@ func spaceBack(native, holding bool, pending, held, s string) (string, string, s
 }
 
 // settled is what is held and pending once the reply ends or makes a
-// call: held tags and nothing else go, and so does what is only spaces
-// after a call the reply made itself.
-func settled(native, holding bool, pending, held string) (string, string, bool) {
-	if holding && tagsOnly(held) {
-		held, holding = "", false
+// call: held tags and nothing else go, and so do calls written of tools
+// the reply called itself (called; echoed), and what is only spaces after
+// a call the reply made itself.
+func settled(native, holding bool, pending, held string, names, called map[string]bool) (string, string, bool) {
+	if holding {
+		if rest, ok := echoed(held, names, called); ok {
+			held, holding = rest, false
+		}
 	}
 	if native && strings.TrimSpace(pending+held) == "" {
 		pending, held, holding = "", "", false
@@ -281,7 +618,7 @@ func settled(native, holding bool, pending, held string) (string, string, bool) 
 // cutMark is the end of s that is a mark's beginning cut short (</ of
 // </tool_call>), "" when there's none; a lone < may be text.
 func cutMark(s string) string {
-	for _, m := range append([]string{"</tool_call>", "</parameter>"}, textCallMarks...) {
+	for _, m := range append([]string{"</tool_call>", "</parameter>", "</invoke>", "</function_calls>", "</minimax:tool_call>"}, textCallMarks...) {
 		for n := len(m) - 1; n >= 2; n-- {
 			if strings.HasSuffix(s, m[:n]) {
 				return m[:n]
@@ -293,6 +630,12 @@ func cutMark(s string) string {
 	// begun its pipes (a full-width one's first bytes too): "x < " is text
 	if i := strings.LastIndexByte(s, '<'); i >= 0 && strings.IndexAny(s[i:], "|｜\xef") >= 0 {
 		if _, more := dsmlMark(s[i:], true); more {
+			return s[i:]
+		}
+	}
+	// a namespaced tag's (</atem:inv), once its colon is written
+	if i := strings.LastIndexByte(s, '<'); i >= 0 && strings.IndexByte(s[i:], ':') >= 0 {
+		if _, more := nsMark(s[i:], true); more {
 			return s[i:]
 		}
 	}
@@ -354,8 +697,8 @@ func hermesCall(s string, names map[string]bool) (writtenCall, int, bool) {
 }
 
 var (
-	paramHead = regexp.MustCompile(`^\s*\{\s*"name"\s*:\s*"([^"]+)"\s*\}?\s*>?`)
-	paramOpen = regexp.MustCompile(`^\s*<parameter(?:\s+name\s*=\s*"([^"]+)"|=([^\s>]+))\s*>`)
+	paramHead = lazyre.New(`^\s*\{\s*"name"\s*:\s*"([^"]+)"\s*\}?\s*>?`)
+	paramOpen = lazyre.New(`^\s*<parameter(?:\s+name\s*=\s*"([^"]+)"|=([^\s>]+))\s*>`)
 )
 
 // paramCall reads a call DeepSeek wrote half as Hermes' block and half as
@@ -418,8 +761,8 @@ func paramCall(s string, names map[string]bool) (writtenCall, int, bool) {
 }
 
 var (
-	glmPair = regexp.MustCompile(`(?s)^\s*<arg_key>(.*?)</arg_key>\s*<arg_value>(.*?)</arg_value>`)
-	glmName = regexp.MustCompile(`^\s*([^\s<>{}"]+)\s*`)
+	glmPair = lazyre.New(`(?s)^\s*<arg_key>(.*?)</arg_key>\s*<arg_value>(.*?)</arg_value>`)
+	glmName = lazyre.New(`^\s*([^\s<>{}"]+)\s*`)
 )
 
 // glmCall reads GLM's own call (#906, nullburn: GLM-5.3-Flash through
@@ -465,30 +808,44 @@ func glmCall(s string, names map[string]bool) (writtenCall, int, bool) {
 }
 
 // dsmlCall reads DeepSeek's <｜DSML｜invoke name="…"> and its parameters,
-// up to its close, the next invoke or the end of s.
+// up to its close, the next invoke or the end of s. An invoke in a
+// namespace of the model's own (Muse's <atem:invoke>) is read only up to
+// its close: one cut short before it (the reply ran out, or the model
+// went on to the next invoke) is no call, as vLLM's Muse parser has it,
+// and comes back with no name, not good, and n the length of what it
+// took, so its tags go (#9967: an empty invoke ended the turn as text).
+// DeepSeek's and the plain invoke may go without their close, which their
+// APIs drop.
 func dsmlCall(s, name string, open int, names map[string]bool) (writtenCall, int, bool) {
-	if !names[name] {
-		return writtenCall{}, 0, false
-	}
-	end := len(s)
+	end, closed := len(s), false
 	if m := dsmlClose.FindStringIndex(s[open:]); m != nil {
-		end = open + m[1]
+		end, closed = open+m[1], true
 	}
 	if m := dsmlInvoke.FindStringIndex(s[open:]); m != nil && open+m[0] < end {
-		end = open + m[0]
+		end, closed = open+m[0], false
+	}
+	if !closed && nsInvoke(s[:open]) {
+		return writtenCall{}, end, false
+	}
+	if name = calledAs(name, names); !names[name] {
+		return writtenCall{}, 0, false
 	}
 	args := map[string]any{}
 	for _, p := range dsmlParam.FindAllStringSubmatch(s[open:end], -1) {
-		val := p[3]
-		if dsmlString.MatchString(p[2]) {
-			args[p[1]] = val
+		key := p[2]
+		if key == "" {
+			key = p[3]
+		}
+		val := p[5]
+		if dsmlString.MatchString(p[1]) || dsmlString.MatchString(p[4]) {
+			args[key] = val
 			continue
 		}
 		var v any
 		if decodeJSON([]byte(strings.TrimSpace(val)), &v) == nil {
-			args[p[1]] = v
+			args[key] = v
 		} else {
-			args[p[1]] = val
+			args[key] = val
 		}
 	}
 	b, err := json.Marshal(args)
@@ -496,6 +853,75 @@ func dsmlCall(s, name string, open int, names map[string]bool) (writtenCall, int
 		return writtenCall{}, 0, false
 	}
 	return writtenCall{Name: name, Args: b}, end, true
+}
+
+// nsInvoke tells whether tag, an invoke's open tag, is in a namespace of
+// the model's own (<atem:invoke …>), not DeepSeek's DSML or the plain one.
+func nsInvoke(tag string) bool {
+	head, _, _ := strings.Cut(tag, "invoke")
+	return strings.IndexByte(head, ':') >= 0
+}
+
+// calledAs is the offered tool an invoke's name stands for: the name
+// itself when it is one, else the head of name.rest when that is offered
+// and rest says it again or no offered name lives under head. (vLLM's
+// Muse parser, _normalize_name: Muse's template lists a bare tool name's
+// recipients as "name.*", and the model fills the * with the name again,
+// a parameter or a verb: Write.Write, Write.path.) A leaf alone is never
+// matched, which could call the wrong tool. Any other name stays as it
+// is, to be turned away.
+func calledAs(name string, names map[string]bool) string {
+	if names[name] {
+		return name
+	}
+	for _, pre := range []string{"functions.", "functions:", "default_api:", "tools.", "tool:"} {
+		if sub, ok := strings.CutPrefix(name, pre); ok && sub != "" {
+			if got := calledAs(sub, names); names[got] {
+				return got
+			}
+		}
+	}
+	head, tail, ok := strings.Cut(name, ".")
+	if !ok || !names[head] {
+		return name
+	}
+	if head == tail {
+		return head
+	}
+	for n := range names {
+		if strings.HasPrefix(n, head+".") {
+			return name
+		}
+	}
+	return head
+}
+
+// echoed tells whether held, text held from where a call written in it
+// begins, says only what the reply did itself (called, the names of the
+// calls it made): tags and nothing else, or calls of tools it called, as
+// #9967's Muse wrote a call into its message beside the function_call
+// made of it. rest is the text of it that is no call or tag. A call of a
+// tool it didn't call goes on as the text it was.
+func echoed(held string, names, called map[string]bool) (rest string, ok bool) {
+	if tagsOnly(held) {
+		return "", true
+	}
+	if len(called) == 0 {
+		return "", false
+	}
+	if names == nil {
+		names = called
+	}
+	calls, rest, ok := parseTextCalls(held, names)
+	if !ok || len(calls) == 0 {
+		return "", false
+	}
+	for _, c := range calls {
+		if !called[c.Name] {
+			return "", false
+		}
+	}
+	return rest, true
 }
 
 // callArgs is a call's arguments as a JSON object: one given as a string
@@ -563,14 +989,58 @@ func textCallID() string { return fmt.Sprintf("call_text_%d", textCallSeq.Add(1)
 // held, or the text when it held no calls.
 type textCallSee struct {
 	names   map[string]bool
+	aliases map[string]string // pre-rename client tool name → offered name (zenFreeTools)
 	see     func(Event)
 	pending string // the text's end, which may be a mark begun
 	held    string
 	holding bool
 	// the reply made a call itself: no call is read out of its text, but
 	// tags left in it (an upstream that made calls of DeepSeek's invokes
-	// left the wrapper's </｜｜DSML｜｜ calls>) are still dropped
+	// left the wrapper's </｜｜DSML｜｜ calls>) are still dropped, and so
+	// are calls written of the tools it called (called, echoed)
 	native bool
+	called map[string]bool
+}
+
+func (t *textCallSee) allowed() map[string]bool {
+	if len(t.aliases) == 0 {
+		return t.names
+	}
+	m := make(map[string]bool, len(t.names)+len(t.aliases))
+	for k, v := range t.names {
+		m[k] = v
+	}
+	for k := range t.aliases {
+		m[k] = true
+	}
+	return m
+}
+
+func (t *textCallSee) calledSet() map[string]bool {
+	if len(t.aliases) == 0 || len(t.called) == 0 {
+		return t.called
+	}
+	m := make(map[string]bool, len(t.called)+len(t.aliases))
+	for k, v := range t.called {
+		m[k] = v
+	}
+	for alias, offered := range t.aliases {
+		if t.called[offered] {
+			m[alias] = true
+		}
+	}
+	return m
+}
+
+// calledName adds name to called, the tools a reply called itself.
+func calledName(called *map[string]bool, name string) {
+	if name == "" {
+		return
+	}
+	if *called == nil {
+		*called = map[string]bool{}
+	}
+	(*called)[name] = true
 }
 
 func (t *textCallSee) event(ev Event) {
@@ -594,6 +1064,7 @@ func (t *textCallSee) event(ev Event) {
 		}
 		return
 	case KToolStart:
+		calledName(&t.called, ev.Name)
 		t.settle()
 		t.native = true
 	case KStop:
@@ -601,13 +1072,17 @@ func (t *textCallSee) event(ev Event) {
 			t.settle()
 		}
 		if t.holding && !t.native {
-			if calls, rest, ok := parseTextCalls(t.held, t.names); ok {
+			if calls, rest, ok := parseTextCalls(t.held, t.allowed()); ok {
 				t.holding, t.held = false, ""
 				if rest != "" {
 					t.see(Event{Kind: KText, Text: rest})
 				}
 				for _, c := range calls {
-					t.see(Event{Kind: KToolStart, ID: textCallID(), Name: c.Name})
+					name := c.Name
+					if mapped, ok := t.aliases[name]; ok {
+						name = mapped
+					}
+					t.see(Event{Kind: KToolStart, ID: textCallID(), Name: name})
 					t.see(Event{Kind: KToolArgs, Text: string(c.Args)})
 				}
 				if len(calls) > 0 {
@@ -633,7 +1108,7 @@ func (t *textCallSee) keepSpace(s string) string {
 // settle drops what is held when it is tags and nothing else, or after a
 // call the reply made only spaces, and hands it on as text when it isn't.
 func (t *textCallSee) settle() {
-	t.pending, t.held, t.holding = settled(t.native, t.holding, t.pending, t.held)
+	t.pending, t.held, t.holding = settled(t.native, t.holding, t.pending, t.held, t.allowed(), t.calledSet())
 	t.release()
 }
 
@@ -653,7 +1128,8 @@ type textCallTidy struct {
 	held    string
 	holding bool
 	native  bool
-	last    map[string]any // the last chunk read, for the ones made
+	called  map[string]bool // the tools the reply called itself
+	last    map[string]any  // the last chunk read, for the ones made
 }
 
 func (t *textCallTidy) write(b []byte) []byte {
@@ -695,7 +1171,7 @@ func (t *textCallTidy) chunk(delta map[string]any, finish any) []byte {
 // settle is release, but what is held goes as textCallSee's settle has
 // it go.
 func (t *textCallTidy) settle() []byte {
-	t.pending, t.held, t.holding = settled(t.native, t.holding, t.pending, t.held)
+	t.pending, t.held, t.holding = settled(t.native, t.holding, t.pending, t.held, t.names, t.called)
 	return t.release()
 }
 
@@ -736,8 +1212,17 @@ func (t *textCallTidy) line(line []byte) []byte {
 	}
 	var pre []byte
 	changed := false
-	if calls, _ := delta["tool_calls"].([]any); len(calls) > 0 && !t.native {
-		pre, t.native = t.settle(), true
+	if calls, _ := delta["tool_calls"].([]any); len(calls) > 0 {
+		for _, c := range calls {
+			if c, _ := c.(map[string]any); c != nil {
+				f, _ := c["function"].(map[string]any)
+				n, _ := f["name"].(string)
+				calledName(&t.called, n)
+			}
+		}
+		if !t.native {
+			pre, t.native = t.settle(), true
+		}
 	}
 	if s, isStr := delta["content"].(string); isStr && s != "" {
 		s = t.pending + s
@@ -796,21 +1281,27 @@ func (t *textCallTidy) line(line []byte) []byte {
 // written into its text, for a request that offered names: one of
 // textCallMarks' words is in it, however its JSON escapes the brackets.
 func mayWriteCalls(b []byte, names map[string]bool) bool {
-	return names != nil && (bytes.Contains(b, []byte("tool_call")) || bytes.Contains(b, []byte("DSML")))
+	return names != nil && (bodyHas(b, "tool_call") || bodyHas(b, "DSML") ||
+		bodyHas(b, "invoke name=") || bodyHas(b, "function_calls"))
 }
 
 // wholeTextCalls reads the calls written into the content of a whole Chat
 // reply's message, as textCallTidy reads a stream's: the text before the
 // first is kept, the blocks become tool_calls and what is left of their
 // tags goes. wrote is whether msg changed, called whether it now calls
-// tools. A message that made a call itself, or whose written blocks
-// aren't all calls of names with arguments that can be read, is left as
-// it came.
+// tools. A message that made a call itself has only tags and the calls
+// it wrote of the tools it called taken out of its text (echoed); one
+// whose written blocks aren't all calls of names with arguments that can
+// be read is left as it came.
 func wholeTextCalls(msg map[string]json.RawMessage, names map[string]bool) (wrote, called bool) {
 	if names == nil {
 		return false, false
 	}
-	var native []json.RawMessage
+	var native []struct {
+		Function struct {
+			Name string `json:"name"`
+		} `json:"function"`
+	}
 	made := decodeJSON(msg["tool_calls"], &native) == nil && len(native) > 0
 	var s string
 	if decodeJSON(msg["content"], &s) != nil {
@@ -822,11 +1313,17 @@ func wholeTextCalls(msg map[string]json.RawMessage, names map[string]bool) (wrot
 	}
 	if made {
 		// the upstream made the calls itself: only tags left in its
-		// text go (</｜｜DSML｜｜ calls>, 喜欢一个人 on Discord)
-		if !tagsOnly(s[at:]) {
+		// text go (</｜｜DSML｜｜ calls>, 喜欢一个人 on Discord), and the
+		// calls it wrote of the tools it called (#9967)
+		var did map[string]bool
+		for _, c := range native {
+			calledName(&did, c.Function.Name)
+		}
+		rest, ok := echoed(s[at:], names, did)
+		if !ok {
 			return false, false
 		}
-		if text := strings.TrimRight(s[:at], " \t\r\n"); text != "" {
+		if text := strings.TrimRight(s[:at]+rest, " \t\r\n"); text != "" {
 			msg["content"], _ = marshalPlain(text)
 		} else {
 			msg["content"] = json.RawMessage("null")

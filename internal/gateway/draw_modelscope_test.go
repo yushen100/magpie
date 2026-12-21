@@ -23,6 +23,7 @@ type modelScope struct {
 	running atomic.Int32
 	most    atomic.Int32
 	full    atomic.Int32 // "user queue is full" answers left to give
+	busy    atomic.Int32 // 429s left to give a task's status check
 	fail    bool
 	sync    bool // answer at once, without a task
 	bodies  []string
@@ -69,6 +70,12 @@ func (m *modelScope) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-ModelScope-Task-Type") != "image_generation" {
 			w.WriteHeader(400)
 			io.WriteString(w, `{"errors":{"message":"task type missing"}}`)
+			return
+		}
+		if m.busy.Load() > 0 {
+			m.busy.Add(-1)
+			w.WriteHeader(429)
+			io.WriteString(w, `{"errors":{"message":"Too many requests"}}`)
 			return
 		}
 		id := strings.TrimPrefix(r.URL.Path, "/v1/tasks/")
@@ -180,6 +187,19 @@ func TestModelScopeQueueFull(t *testing.T) {
 	}
 }
 
+// A task's status check answered 429 hasn't failed the task: it is asked
+// after again, and its image is the answer.
+func TestModelScopeBusyStatusCheckIsWaitedOut(t *testing.T) {
+	s, m := modelScoped(t)
+	m.busy.Store(3)
+	if code, _, raw := postImages(t, s, "/v1/images/generations", "application/json", `{"model":"ms/Qwen/Qwen-Image-2.1","prompt":"a cat"}`); code != 200 || !strings.Contains(raw, ".png") {
+		t.Fatalf("a busy status check failed the task: %d %s", code, raw)
+	}
+	if left := m.busy.Load(); left != 0 {
+		t.Fatalf("%d busy answers left", left)
+	}
+}
+
 // What went wrong is what ModelScope said, not "drew nothing".
 func TestModelScopeSaysWhy(t *testing.T) {
 	s, m := modelScoped(t)
@@ -210,5 +230,20 @@ func TestImagesAPINoImageSaysWhy(t *testing.T) {
 	code, _, raw := postImages(t, New(), "/v1/images/generations", "application/json", `{"model":"art/gpt-image-1","prompt":"a cat"}`)
 	if code != 502 || !strings.Contains(raw, "model not supported for images") {
 		t.Fatalf("%d %s", code, raw)
+	}
+}
+
+// ModelScope Global's API-Inference (devjia on Discord) draws as China's
+// does, by tasks: its host is ModelScope's too; another host is not.
+func TestModelScopeHosts(t *testing.T) {
+	for chat, want := range map[string]bool{
+		"https://api-inference.modelscope.cn/v1": true,
+		"https://api-inference.modelscope.ai/v1": true,
+		"https://api.siliconflow.cn/v1":          false,
+		"https://modelscope.ai.example.com/v1":   false,
+	} {
+		if got := isModelScope(provider.Provider{Chat: chat}); got != want {
+			t.Errorf("%s: isModelScope %v, want %v", chat, got, want)
+		}
 	}
 }

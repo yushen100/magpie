@@ -2,7 +2,8 @@ package agent
 
 // MiniMax Code — MiniMax's mcode CLI and the desktop app, which run the same
 // runtime (#362) — keeps its settings in config.yaml in its data folder,
-// $MINIMAX_DATA_DIR or ~/.minimax. The model sessions start on is
+// $MINIMAX_DATA_DIR, the folder the desktop app moved it to, or ~/.minimax
+// (appdir.MiniMaxDirIn). The model sessions start on is
 // defaultModel, "<provider>/<model>" split at the first slash, where a
 // provider the user added (Add 3rd-party provider…, mcode provider add) is
 // "custom_provider:<key>", an entry of custom_provider. magpie adds itself
@@ -39,6 +40,10 @@ const (
 	mcodeEntry    = "custom_provider." + magpieID
 )
 
+// mcodeAPIs are the apis of magpie's entry the gateway serves at its
+// baseURL, one the user picked kept over anthropic-messages.
+var mcodeAPIs = []string{"anthropic-messages", "openai-completions", "openai-responses"}
+
 // mcodeRefs are the settings in config.yaml that name a model as
 // "<provider>/<model>": the default, the light one and memory's two.
 var mcodeRefs = []string{"defaultModel", "defaultLightModel", "memory.captureModel", "memory.consolidationModel"}
@@ -72,19 +77,16 @@ func mcodeID(key string) string {
 // it too (#1605: a provider pointed at magpie by hand).
 const mcodeUA = "minimax-code"
 
-// MiniMaxDir is the folder MiniMax Code keeps its config.yaml in.
-func MiniMaxDir(home string) string {
-	if d := strings.TrimSpace(appdir.Getenv("MINIMAX_DATA_DIR")); d != "" {
-		return d
-	}
-	return filepath.Join(home, ".minimax")
-}
+// MiniMaxDir is the folder MiniMax Code keeps its config.yaml in:
+// $MINIMAX_DATA_DIR, the folder its desktop app moved it to, or ~/.minimax
+// (appdir.MiniMaxDirIn).
+func MiniMaxDir(home string) string { return appdir.MiniMaxDirIn(home) }
 
 func miniMax(home string) *Agent { return miniMaxAt(here(home), MiniMaxDir(home)) }
 
 // miniMaxIn is MiniMax Code's mcode in a WSL distro (see wsl.go): ~/.minimax,
 // as MINIMAX_DATA_DIR there isn't read.
-func miniMaxIn(at place) *Agent { return miniMaxAt(at, filepath.Join(at.home, ".minimax")) }
+func miniMaxIn(at place) *Agent { return miniMaxAt(at, at.join(".minimax")) }
 
 // miniMaxAt is MiniMax Code with its data folder at dir, reaching the
 // gateway as at does.
@@ -110,17 +112,58 @@ func miniMaxAt(at place, dir string) *Agent {
 		}
 		return edit.SetYAML(path, kvs...)
 	}
+	// dropEntry takes magpie's entry out, and an empty custom_provider left
+	// where magpie's was the one
+	dropEntry := func() error {
+		if err := edit.DelYAML(path, mcodeEntry); err != nil {
+			return err
+		}
+		if t, ok := edit.GetYAMLText(path, "custom_provider"); ok && strings.TrimSpace(t) == "{}" {
+			return edit.DelYAML(path, "custom_provider")
+		}
+		return nil
+	}
+	// joined: magpie's entry is in the config, on, whichever model the
+	// sessions start on. MiniMax Code's /model lists the user's own models
+	// beside magpie's, so one of their own picked there or on the Agents
+	// page leaves it connected, as Kimi Code (yingxianyu on X: a pick of
+	// the user's own turned Kimi Code's switch off by itself)
+	joined := func() bool {
+		return edit.HasYAML(path, mcodeEntry) && get(mcodeEntry+".enabled") != "false"
+	}
 	return atomic(&Agent{
 		ID: "minimax-code", Name: "MiniMax Code", Icon: "minimax-color", Aliases: []string{"mcode"}, Spelled: prefixed,
 		UA:  []string{mcodeUA, "minimaxcode"},
 		Bin: "mcode", Dir: dir, Path: path,
+		ListOnly: true,
+		Joined:   joined,
+		// Disconnect on a default of the user's own takes magpie's entry
+		// out and leaves the default; one of magpie's goes back by the field
+		Unwire: func() error {
+			if !joined() || onMagpie() {
+				return nil
+			}
+			return dropEntry()
+		},
 		Sync: func() error {
-			if _, ok := edit.GetYAMLText(path, mcodeEntry); !ok {
+			if !edit.HasYAML(path, mcodeEntry) {
 				return nil
 			}
 			return writeMiniMaxEntry(path)
 		},
 		Notice: func() string {
+			// MiniMax Code Desktop (on this machine; a distro has none)
+			// runs the same runtime on the same config.yaml, but its window
+			// keeps the model last picked in it and shows that, not
+			// defaultModel, while that model is still listed (3.1.10's
+			// renderer, localStorage "mavis:model-selection"). Its runtime
+			// reads config.yaml at start-up and doesn't watch it, so after a
+			// restart magpie's models are in its menu, and one picked there
+			// once is what it runs (教父 on Discord: Desktop went on with
+			// MiniMax-M3.1-Flash, and Sessions showed nothing).
+			if at.spell == nil && (&Agent{ID: "minimax-code"}).HasApp() {
+				return noticeMinimaxDesktop.String()
+			}
 			if Running(`(^|/)mcode( |$)`) {
 				return noticeMinimax.String()
 			}
@@ -130,7 +173,7 @@ func miniMaxAt(at place, dir string) *Agent {
 			if !onMagpie() {
 				return ""
 			}
-			if _, ok := edit.GetYAMLText(path, mcodeEntry); !ok {
+			if !edit.HasYAML(path, mcodeEntry) {
 				return "MiniMax Code's " + mcodeEntry + " (config.yaml) is gone, so it no longer reaches magpie"
 			}
 			if get(mcodeEntry+".enabled") == "false" {
@@ -163,6 +206,7 @@ func miniMaxAt(at place, dir string) *Agent {
 					return setDefault(mcodeProvider+"/"+mcodeKey(provider.Flattened(), ref), "")
 				}
 				// the variant goes with the model it was picked for
+				own := v != ""
 				variant := ""
 				if onMagpie() {
 					was, wasVariant := unstash(key+"defaultModel"), unstash(key+"defaultModelVariant")
@@ -172,23 +216,22 @@ func miniMaxAt(at place, dir string) *Agent {
 					if v == was {
 						variant = wasVariant
 					}
-				} else if v == get("defaultModel") {
-					variant = get("defaultModelVariant")
+				} else if v == "" || v == get("defaultModel") {
+					// on one of the user's own (Disconnect too): it stays
+					v, variant = get("defaultModel"), get("defaultModelVariant")
 				}
 				if err := setDefault(v, variant); err != nil {
 					return err
 				}
-				if err := edit.DelYAML(path, mcodeEntry); err != nil {
-					return err
+				if own {
+					// one of the user's own: the default alone moves,
+					// magpie's models stay in /model beside it (joined)
+					return nil
 				}
-				// nor an empty custom_provider left where magpie's was the one
-				if t, ok := edit.GetYAMLText(path, "custom_provider"); ok && strings.TrimSpace(t) == "{}" {
-					return edit.DelYAML(path, "custom_provider")
-				}
-				return nil
+				return dropEntry()
 			},
 			Options: func(cur map[string]string) []Option {
-				return append(miniMaxOwnOptions(path, cur["model"]), viaMagpie("minimax-code", magpieID+"/")...)
+				return withVia(miniMaxOwnOptions(path, cur["model"]), "minimax-code", magpieID+"/")
 			},
 		}},
 	}, path)
@@ -212,8 +255,15 @@ func writeMiniMaxEntryAt(path, gw string) error {
 	yamlSet(entry, "kind", "custom")
 	yamlSet(entry, "enabled", true)
 	// the gateway takes every model as Anthropic messages, as Claude Code
-	// sends them; MiniMax Code's own API is that too
-	yamlSet(entry, "api", "anthropic-messages")
+	// sends them; MiniMax Code's own API is that too. An api is the
+	// provider's, not a model's (@minimax-ai/code 0.8.4: the resolver reads
+	// custom_provider.<key>.api, anthropic-messages where it is none), and
+	// magpie only ever wrote this one, so another the gateway serves at the
+	// same baseURL (/chat/completions, /responses) is the user's and stays
+	// (uk.jent on Discord)
+	if a := yamlGet(entry, "api"); a == nil || a.Kind != yaml.ScalarNode || !slices.Contains(mcodeAPIs, a.Value) {
+		yamlSet(entry, "api", "anthropic-messages")
+	}
 	opts := yamlMap(entry, "options")
 	yamlSet(opts, "apiKey", keyAt(gw))
 	yamlSet(opts, "baseURL", gw)
@@ -226,7 +276,7 @@ func writeMiniMaxEntryAt(path, gw string) error {
 	models := &yaml.Node{Kind: yaml.MappingNode}
 	// keys is each model's key, its flat one where it has one
 	keys := map[string]string{}
-	for _, m := range magpieModels("minimax-code") {
+	for _, m := range sharedModels("minimax-code") {
 		key := mcodeKey(flat, m.ID)
 		keys[m.ID] = key
 		mn := yamlGet(old, key)
@@ -277,6 +327,16 @@ func writeMiniMaxEntryAt(path, gw string) error {
 			if def = keptEffort(was, levels, def); def != "" {
 				yamlSet(th, "defaultEffort", def)
 			}
+		}
+		// a thinking block the gateway writes for a model that isn't
+		// Claude has an empty signature, and MiniMax Code sends one back as
+		// a text block unless the model's compat allows it (hXc in
+		// @minimax-ai/code 0.8.4): the model then reads its own reasoning
+		// as what it said (uk.jent on Discord). Allowed, it goes back as
+		// thinking, which the gateway gives the model as its reasoning and
+		// leaves out for Anthropic. A value the user set stays
+		if compat := yamlMap(mn, "compat"); yamlGet(compat, "allowEmptySignature") == nil {
+			yamlSet(compat, "allowEmptySignature", true)
 		}
 		if caps := yamlGet(mn, "capabilities"); m.Images {
 			yamlSet(yamlMap(mn, "capabilities"), "support_image", true)
@@ -461,5 +521,6 @@ func miniMaxIcon(provider, model string) string {
 
 // what minimax says after a change (notice.go)
 var (
-	noticeMinimax = newNotice("MiniMax Code reads its settings at start-up — restart open mcode sessions to use this.")
+	noticeMinimax        = newNotice("MiniMax Code reads its settings at start-up — restart open mcode sessions to use this.")
+	noticeMinimaxDesktop = newNotice("MiniMax Code's desktop app keeps the model last picked in it: restart the app, then pick a magpie model once in its model menu (under magpie). Open mcode sessions need a restart too.")
 )

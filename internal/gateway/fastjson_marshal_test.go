@@ -71,6 +71,13 @@ func TestMarshalRawIsEncodingJSON(t *testing.T) {
 		all[k] = json.RawMessage(mrValues[i%14])
 	}
 	mrCompare(t, all)
+	// a message's tool calls, as chatCallSignatures edits them
+	mrCompare(t, []map[string]json.RawMessage(nil))
+	mrCompare(t, []map[string]json.RawMessage{})
+	mrCompare(t, []map[string]json.RawMessage{nil, all, {"id": json.RawMessage(` "c1" `)}})
+	for _, v := range mrValues {
+		mrCompare(t, []map[string]json.RawMessage{{"id": json.RawMessage(`"c"`)}, {"<x>": json.RawMessage(v)}})
+	}
 	// whole bodies split at their members and items, as the rewrites do
 	for _, proto := range []provider.Protocol{provider.Anthropic, provider.Chat, provider.Responses} {
 		body := largeConversation(proto, "m", 300)
@@ -114,6 +121,30 @@ func TestMarshalPlainRawTypes(t *testing.T) {
 	}
 	if _, err := marshalPlain(map[string]json.RawMessage{"a": json.RawMessage(`{`)}); err == nil {
 		t.Fatal("marshalPlain took a value that isn't JSON")
+	}
+}
+
+// TestMarshalRawLineSeparators pins U+2028/U+2029 behavior against the
+// linked encoding/json for both escapeHTML settings (Go <=1.26 leaves them
+// raw when SetEscapeHTML(false), while Go 1.27 / jsonv2 escapes them) and
+// exercises appendLineSepEscaped directly across adjacent separators,
+// literal escape text, HTML characters, and truncated UTF-8 tails (#10817).
+func TestMarshalRawLineSeparators(t *testing.T) {
+	cases := []string{
+		"\"line\u2028sep\u2029\"",
+		"\"\u2028\u2029\"",
+		"\"<a>\u2028&\\u2028\u2029\\\\u2029\"",
+		"\"tail\xe2\x80\"",
+		"{\"k\u2028\":\"v\u2029\",\"lit\":\"\\\\u2028\\u2029\",\"html\":\"<&>\"}",
+	}
+	for _, raw := range cases {
+		mrCompare(t, []json.RawMessage{json.RawMessage(raw)})
+		mrCompare(t, map[string]json.RawMessage{"k": json.RawMessage(raw), "u\u2028\u2029": json.RawMessage(raw)})
+	}
+	in := []byte("\"<a>\u2028\u2029&\\u2028\\\\u2029\xe2\x80\xaa\xe2\x80\"")
+	want := []byte("\"<a>\\u2028\\u2029&\\u2028\\\\u2029\xe2\x80\xaa\xe2\x80\"")
+	if got := appendLineSepEscaped(nil, in); !bytes.Equal(got, want) {
+		t.Fatalf("appendLineSepEscaped:\n got  %q\n want %q", got, want)
 	}
 }
 

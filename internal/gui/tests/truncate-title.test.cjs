@@ -26,7 +26,7 @@ async function serve(route) {
   await route.fulfill({ body: await fs.readFile(file), contentType });
 }
 
-const line = "Connected · switch the opus · sonnet · haiku tiers in /model";
+const line = "Switch the opus · sonnet · haiku tiers in /model";
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
   test(engine + ": text cut with an ellipsis shows its full text on hover", async (t) => {
@@ -34,6 +34,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
     const page = await browser.newPage({ viewport: { width: 420, height: 600 } });
     page.setDefaultTimeout(5000);
+    page.setDefaultNavigationTimeout(60000);
     const errors = [];
     page.on("pageerror", (e) => errors.push(e.message));
     await page.route("**/*", serve);

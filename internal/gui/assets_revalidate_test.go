@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -22,7 +24,7 @@ func TestPageFilesRevalidate(t *testing.T) {
 	t.Setenv("USERPROFILE", h)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(h, ".config"))
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(h, ".cache"))
-	srv := Handler(webHost{}, nil)
+	srv := webPageHandler(t, webHost{}, nil)
 	get := func(path, etag string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest("GET", path, nil)
 		if etag != "" {
@@ -80,7 +82,7 @@ func TestPageNamesItsFilesByContent(t *testing.T) {
 	t.Setenv("USERPROFILE", h)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(h, ".config"))
 	t.Setenv("XDG_CACHE_HOME", filepath.Join(h, ".cache"))
-	srv := Handler(webHost{}, nil)
+	srv := webPageHandler(t, webHost{}, nil)
 	get := func(path, etag string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest("GET", path, nil)
 		if etag != "" {
@@ -113,10 +115,133 @@ func TestPageNamesItsFilesByContent(t *testing.T) {
 			t.Errorf("/%s: %d, %d bytes, want the file", want, rec.Code, rec.Body.Len())
 		}
 	}
-	if !strings.Contains(body, `src="boot.js"`) {
-		t.Error("boot.js is the API's, asked for afresh each time: it keeps its name")
+	if !strings.Contains(body, `src="boot.js?v=`+url.QueryEscape(Version)+`"`) {
+		t.Error("boot.js is the API's, named with the version serving it so a page reloading after an update asks for a new one")
 	}
 	if again := get("/", page.Header().Get("ETag")); again.Code != http.StatusNotModified {
 		t.Errorf("/ asked again with its ETag: %d, want 304", again.Code)
+	}
+}
+
+// A page left open when magpie updates itself asks for boot.js afresh on
+// its reload: the address carries the version now serving, which the
+// browser never held. Named like the page's own files by content, boot.js
+// kept one address across versions, and a browser answering the reload
+// from its memory cache with the old one gave the page the old pageVersion
+// again: servedAnew saw them differ and reloaded, every few seconds, until
+// a hard reload or a new tab.
+func TestBootJSAddressFollowsVersion(t *testing.T) {
+	was := Version
+	defer func() { Version = was }()
+	Version = "0.1.4667"
+	page := []byte(`<script src="boot.js"></script>`)
+	got := string(versionedPage(page))
+	if want := `src="boot.js?v=0.1.4667"`; !strings.Contains(got, want) {
+		t.Errorf("boot.js: %s, want %s", got, want)
+	}
+	Version = "0.1.4668"
+	if next := string(versionedPage(page)); next == got {
+		t.Errorf("boot.js still names %s after the version changed", next)
+	}
+}
+
+func TestBootJSAddressKeepsVersionAsOneQueryValue(t *testing.T) {
+	was := Version
+	t.Cleanup(func() { Version = was })
+	for _, version := range []string{"", "0.1.4668+local preview&x=1", `dev/branch?tag="preview"#fragment`} {
+		Version = version
+		page := string(versionedPage([]byte(`<script src="boot.js"></script>`)))
+		address := strings.TrimSuffix(strings.TrimPrefix(page, `<script src="`), `"></script>`)
+		u, err := url.Parse(address)
+		if err != nil {
+			t.Fatalf("version %q: %v", version, err)
+		}
+		if u.Path != "boot.js" || u.Fragment != "" || len(u.Query()) != 1 || u.Query().Get("v") != version || strings.ContainsAny(address, `"<>&`) {
+			t.Errorf("version %q escaped outside its query value: %s", version, page)
+		}
+	}
+}
+
+func TestVersionedBootJSKeepsNoStore(t *testing.T) {
+	h := t.TempDir()
+	t.Setenv("HOME", h)
+	t.Setenv("USERPROFILE", h)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(h, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(h, ".cache"))
+	srv := webPageHandler(t, webHost{}, nil)
+	page := string(versionedPage([]byte(`<script src="boot.js"></script>`)))
+	address := "/" + strings.TrimSuffix(strings.TrimPrefix(page, `<script src="`), `"></script>`)
+	legacy := httptest.NewRecorder()
+	srv.ServeHTTP(legacy, httptest.NewRequest("GET", "/boot.js", nil))
+	req := httptest.NewRequest("GET", address, nil)
+	req.Header.Set("If-None-Match", `"old-boot"`)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" || rec.Header().Get("ETag") != "" || !bytes.Equal(rec.Body.Bytes(), legacy.Body.Bytes()) {
+		t.Fatalf("versioned boot: status=%d, headers=%v, same body=%v", rec.Code, rec.Header(), bytes.Equal(rec.Body.Bytes(), legacy.Body.Bytes()))
+	}
+}
+
+// The modules the page imports once it runs (import("./appearance.js"))
+// are named by their content's hash too, through the page's import map:
+// by their bare names a reload asked for each of them again, one round
+// trip apiece after the settings came in, and a Settings tab showed its
+// labels tenths of a second before their switches and pickers on a link
+// to magpie web (chen on Discord). Each address the map gives is the file,
+// kept for good; the map comes before the page's first script, as a
+// browser takes it only there.
+func TestPageMapsModulesByContent(t *testing.T) {
+	h := t.TempDir()
+	t.Setenv("HOME", h)
+	t.Setenv("USERPROFILE", h)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(h, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(h, ".cache"))
+	srv := webPageHandler(t, webHost{}, nil)
+	get := func(path string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
+		return rec
+	}
+	body := get("/").Body.String()
+	const open = `<script type="importmap">`
+	at := strings.Index(body, open)
+	if at < 0 {
+		t.Fatal("the page has no import map")
+	}
+	if first := strings.Index(body, "<script"); first != at {
+		t.Errorf("a script comes before the import map: %q", body[first:min(first+60, len(body))])
+	}
+	end := strings.Index(body[at:], "</script>")
+	var m struct{ Imports map[string]string }
+	if err := json.Unmarshal([]byte(body[at+len(open):at+end]), &m); err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []string{"appearance.js", "navpages.js", "navorder.js", "generalmore.js", "autobackup.js", "plugins/routing/client.js", "pageshare.js"} {
+		b, err := fs.ReadFile(staticFS(), f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(b)
+		if got, want := m.Imports["./"+f], "./"+f+"?v="+hex.EncodeToString(sum[:6]); got != want {
+			t.Errorf("./%s maps to %q, want %q", f, got, want)
+		}
+	}
+	n := 0
+	for k, v := range m.Imports {
+		if !strings.HasPrefix(k, "./") || !strings.HasSuffix(k, ".js") || !strings.HasPrefix(v, k+"?v=") {
+			t.Errorf("%s → %s", k, v)
+			continue
+		}
+		if n++; n > 40 {
+			continue
+		}
+		rec := get(strings.TrimPrefix(v, "."))
+		b, _ := fs.ReadFile(staticFS(), strings.TrimPrefix(k, "./"))
+		if rec.Code != http.StatusOK || !bytes.Equal(rec.Body.Bytes(), b) || !strings.Contains(rec.Header().Get("Cache-Control"), "immutable") {
+			t.Errorf("%s: %d, Cache-Control %q, the file: %v", v, rec.Code, rec.Header().Get("Cache-Control"), bytes.Equal(rec.Body.Bytes(), b))
+		}
+	}
+	if n < 100 {
+		t.Errorf("the map names %d scripts", n)
 	}
 }

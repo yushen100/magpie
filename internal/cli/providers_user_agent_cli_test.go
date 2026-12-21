@@ -7,26 +7,27 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// user-agent=agent has a key+URL provider pass the agent's User-Agent on
-// (#1851), user-agent=magpie goes back to magpie's, and a signed-in
-// account, which goes as its own client, is refused it.
+// A key+URL provider passes the agent's User-Agent on by default (#1851,
+// nb5p on Discord): user-agent=magpie sends magpie's in its place,
+// user-agent=agent goes back to the default, and a signed-in account, which
+// goes as its own client, is refused agent.
 func TestProviderUserAgentPair(t *testing.T) {
 	p := provider.Provider{ID: "plan", Name: "Plan", Chat: "https://plan.example/v1", Key: "k"}
-	if err := applyPairs(&p, []string{"user-agent=agent"}); err != nil || !p.PassUserAgent {
-		t.Fatalf("agent: %v %v", p.PassUserAgent, err)
+	if err := applyPairs(&p, []string{"user-agent=magpie"}); err != nil || !p.MagpieUserAgent || p.PassesUserAgent() {
+		t.Fatalf("magpie: %v %v", p.MagpieUserAgent, err)
 	}
-	if err := applyPairs(&p, []string{"user-agent=magpie"}); err != nil || p.PassUserAgent {
-		t.Fatalf("magpie: %v %v", p.PassUserAgent, err)
+	if err := applyPairs(&p, []string{"user-agent=agent"}); err != nil || p.MagpieUserAgent || !p.PassesUserAgent() {
+		t.Fatalf("agent: %v %v", p.MagpieUserAgent, err)
 	}
 	if err := applyPairs(&p, []string{"user-agent=claude"}); err == nil || !strings.Contains(err.Error(), "agent|magpie") {
 		t.Fatalf("a made-up value: %v", err)
 	}
 	a := provider.Provider{ID: "zcode", Name: "ZCode", Account: &provider.Account{Agent: "zcode"}}
-	if err := applyPairs(&a, []string{"user-agent=agent"}); err == nil || a.PassUserAgent {
+	if err := applyPairs(&a, []string{"user-agent=agent"}); err == nil || a.MagpieUserAgent {
 		t.Fatalf("an account took it: %v", err)
 	}
-	if err := applyPairs(&a, []string{"user-agent=magpie"}); err != nil {
-		t.Fatalf("an account turning it off: %v", err)
+	if err := applyPairs(&a, []string{"user-agent=magpie"}); err != nil || a.MagpieUserAgent {
+		t.Fatalf("an account turning it off: %v %v", a.MagpieUserAgent, err)
 	}
 }
 
@@ -51,5 +52,13 @@ func TestProviderCompactionPair(t *testing.T) {
 	cp := provider.Provider{ID: "copilot", Name: "GitHub Copilot", Responses: "https://api.githubcopilot.com", Account: &provider.Account{Agent: "copilot"}}
 	if err := applyPairs(&cp, []string{"compaction=native"}); err != nil || !cp.NativeCompaction {
 		t.Fatalf("copilot: %v %v", cp.NativeCompaction, err)
+	}
+	goP := provider.Provider{ID: "opencode-go", Preset: "opencode-go", Name: "OpenCode Go", Responses: provider.OpenCodeGoChat, Key: "k"}
+	if err := applyPairs(&goP, []string{"compaction=native"}); err == nil {
+		t.Fatalf("OpenCode Go took compaction=native")
+	}
+	goStale := provider.Provider{ID: "opencode-go", Preset: "opencode-go", Name: "OpenCode Go", Responses: provider.OpenCodeGoChat, Key: "k", NativeCompaction: true}
+	if err := applyPairs(&goStale, []string{"key=k2"}); err != nil || goStale.NativeCompaction || goStale.Key != "k2" {
+		t.Fatalf("stale opencode-go key update: err=%v native=%v key=%q", err, goStale.NativeCompaction, goStale.Key)
 	}
 }

@@ -186,3 +186,122 @@ func TestSkillRelinkKeepsUnreadableCopy(t *testing.T) {
 		t.Fatalf("the unreadable copy's edits weren't kept: %v", kept)
 	}
 }
+
+// The By agent sheet says why an agent gets copies it didn't ask for
+// (4kT1FohCTP97031 on X read Claude Desktop's bare "Only ever takes
+// copies" as Claude Code's): Claude Code takes links as every agent
+// does, Claude Desktop only copies, for Cowork's reason, and an agent
+// reading the very same folder as one given copies gets copies too, and
+// says so, rather than claim links.
+func TestSkillHowSaysWhyCopies(t *testing.T) {
+	h := sandbox(t)
+	p, _ := desktopFiles(t, h)
+	write(t, p, `{}`)
+	desktopAccount(t, filepath.Dir(p), "org1", "acct1", `{"lastUpdated": "2026-10-01T00:00:00.000Z", "skills": []}`)
+	src := filepath.Join(h, "src/skills")
+	skill(t, filepath.Join(src, "pdf"), "pdf", "Read PDFs")
+	ok(t)(InstallSkills(src, []string{"pdf"}, []string{"claude", "claude-desktop"}))
+
+	how := func() map[string]AgentView {
+		t.Helper()
+		v, err := Read(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := map[string]AgentView{}
+		for _, a := range v.Agents {
+			m[a.ID] = a
+		}
+		return m
+	}
+	m := how()
+	if a := m["claude"]; a.How != HowLink || a.MustCopy || a.CopyWhy != "" {
+		t.Errorf("Claude Code: how %q, must copy %v, why %q; it takes links", a.How, a.MustCopy, a.CopyWhy)
+	}
+	if !isLink(t, filepath.Join(h, ".claude/skills/pdf")) {
+		t.Error("Claude Code's skill isn't a link")
+	}
+	if a := m["claude-desktop"]; a.How != HowCopy || !a.MustCopy || a.CopyWhy != copyDesktop {
+		t.Errorf("Claude Desktop: how %q, must copy %v, why %q", a.How, a.MustCopy, a.CopyWhy)
+	}
+
+	// Codex reads Claude Code's very folder and is to have copies: both
+	// get copies, and Claude Code's row says whose
+	cx := filepath.Join(h, ".codex/skills")
+	os.RemoveAll(cx)
+	os.MkdirAll(filepath.Dir(cx), 0o755)
+	if err := os.Symlink(filepath.Join(h, ".claude/skills"), cx); err != nil {
+		t.Skipf("no symlink here: %v", err)
+	}
+	ok(t)(SetSkillHow("codex", HowCopy))
+	if isLink(t, filepath.Join(h, ".claude/skills/pdf")) {
+		t.Fatal("the shared folder kept a link while Codex is to have copies")
+	}
+	m = how()
+	if a := m["claude"]; a.How != HowCopy || a.MustCopy || a.CopyWhy != copyShared || !slices.Equal(a.CopyWith, []string{"Codex"}) {
+		t.Errorf("Claude Code: how %q, must copy %v, why %q with %v; it gets copies for Codex", a.How, a.MustCopy, a.CopyWhy, a.CopyWith)
+	}
+	if a := m["codex"]; a.How != HowCopy || a.CopyWhy != "" {
+		t.Errorf("Codex: how %q, why %q; copies are its own way", a.How, a.CopyWhy)
+	}
+
+	// Codex back to links: Claude Code's folder is links again
+	ok(t)(SetSkillHow("codex", ""))
+	if !isLink(t, filepath.Join(h, ".claude/skills/pdf")) {
+		t.Error("not a link again")
+	}
+	if a := how()["claude"]; a.How != HowLink || a.CopyWhy != "" {
+		t.Errorf("Claude Code after: how %q, why %q", a.How, a.CopyWhy)
+	}
+}
+
+// What a file manager writes into a folder the user opened — desktop.ini
+// and Thumbs.db from Windows Explorer, .DS_Store from Finder — is not the
+// user editing the skill. A copy with any of it in it was read as edited:
+// the page said the copy differed from the library's, and a sync took them
+// into the library's own folder for every other agent to be given.
+func TestSkillCopyIgnoresExplorerMetadata(t *testing.T) {
+	h := sandbox(t)
+	src := filepath.Join(h, "src/skills")
+	skill(t, filepath.Join(src, "pdf"), "pdf", "Read PDFs")
+	ok(t)(InstallSkills(src, []string{"pdf"}, []string{"claude", "codex"}))
+	ok(t)(SetSkillHow("", HowCopy))
+	cl, cx := filepath.Join(h, ".claude/skills/pdf"), filepath.Join(h, ".codex/skills/pdf")
+	lib := skillDir("pdf")
+	time.Sleep(20 * time.Millisecond) // after the copy's mark
+	// what Explorer leaves in a folder the user opened, and Finder on macOS,
+	// in the copy itself and in a folder of the skill's own
+	write(t, filepath.Join(cl, "desktop.ini"), "[.ShellClassInfo]\n")
+	write(t, filepath.Join(cl, "Thumbs.db"), "thumbnails")
+	write(t, filepath.Join(cl, ".DS_Store"), "finder")
+	write(t, filepath.Join(cl, "scripts", "THUMBS.DB"), "thumbnails")
+
+	v, err := Read(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := v.Skills[0].Behind; len(b) != 0 {
+		t.Fatalf("the file manager's files made the copy look edited: %v", b)
+	}
+
+	// the library's own keeps what it has, and the copy stands as it is
+	meta := []string{"desktop.ini", "Thumbs.db", ".DS_Store", filepath.Join("scripts", "THUMBS.DB")}
+	ok(t)(Sync())
+	for _, name := range meta {
+		if _, err := os.Lstat(filepath.Join(lib, name)); !os.IsNotExist(err) {
+			t.Errorf("the library took %s in from the agent's copy", name)
+		}
+		if _, err := os.Lstat(filepath.Join(cx, name)); !os.IsNotExist(err) {
+			t.Errorf("codex's copy was made again with %s in it", name)
+		}
+	}
+	if kept, _ := filepath.Glob(filepath.Join(BackupDir(), "*", "library", "skills", "pdf", "SKILL.md")); len(kept) != 0 {
+		t.Errorf("the library's skill was kept aside for an edit nobody made: %v", kept)
+	}
+	if s := read(t, filepath.Join(cl, "scripts/run.sh")); s != "echo hi\n" {
+		t.Errorf("claude's copy lost a file of the skill's: %q", s)
+	}
+	if isLink(t, cx) {
+		t.Error("codex's copy went with claude's")
+	}
+}

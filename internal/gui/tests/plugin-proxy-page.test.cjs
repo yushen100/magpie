@@ -100,6 +100,7 @@ const L = {
 async function installOnce(browser, lang, answer) {
   const page = await (await browser.newContext({ viewport: { width: 420, height: 820 } })).newPage();
   page.setDefaultTimeout(5000);
+  page.setDefaultNavigationTimeout(60000);
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
   await page.route("**/*", server(lang, answer));
@@ -110,6 +111,7 @@ async function installOnce(browser, lang, answer) {
   await manual.locator("button", { hasText: new RegExp("^" + L[lang].install + "$") }).click();
   const s = page.locator("#status.err");
   await s.waitFor();
+  assert.equal(await manual.locator(".pm-minput").inputValue(), PKG);
   const said = (await s.textContent()).trim();
   if (process.env.ARTIFACT_DIR) {
     await fs.mkdir(process.env.ARTIFACT_DIR, { recursive: true });

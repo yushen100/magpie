@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 
@@ -25,7 +26,9 @@ import (
 // write one, and magpie keeps no list of proxies to believe. A proxy or
 // tunnel on this computer reaches magpie from loopback, so what it passes
 // on is let in here, and still needs a gateway key (proxied); limit who
-// reaches such a proxy at the proxy.
+// reaches such a proxy at the proxy. The client a forwarding header names
+// is only shown, beside the connection's address, as the proxy's word
+// (forwardedFor): the Routing page, the Usage page's rows and log lines.
 
 // AllowIPsEnv names the environment variable that sets the list, in place
 // of Settings' (for Docker and `magpie web`).
@@ -56,7 +59,7 @@ func allowList() (list []string, fromEnv, unknown bool) {
 	if v := strings.TrimSpace(os.Getenv(AllowIPsEnv)); v != "" {
 		return settings.SplitAllowIPs(v), true, false
 	}
-	s, err := settings.LoadChecked()
+	s, err := settings.SharedChecked() // only AllowIPs read, kept as is
 	lastAllow.Lock()
 	defer lastAllow.Unlock()
 	if err == nil {
@@ -119,20 +122,7 @@ func peerAddr(r *http.Request) (netip.Addr, bool) {
 // ownAddr: a is one of this computer's own addresses, which a connection
 // comes from only when it was made here (an agent calling the address
 // MAGPIE_ADDR names, which isn't loopback).
-var ownAddr = func(a netip.Addr) bool {
-	addrs, err := net.InterfaceAddrs()
-	if err != nil {
-		return false
-	}
-	for _, ia := range addrs {
-		if n, ok := ia.(*net.IPNet); ok {
-			if b, ok := netip.AddrFromSlice(n.IP); ok && b.Unmap() == a {
-				return true
-			}
-		}
-	}
-	return false
-}
+var ownAddr = func(a netip.Addr) bool { return slices.Contains(ownAddrs(), a) }
 
 // AllowedFrom: a request from a may reach magpie under the allow list —
 // there is none, a is this computer's, or a is in it.

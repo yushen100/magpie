@@ -8,7 +8,8 @@
 //     middleware (internal/middleware) is the one there, registered by
 //     plugins/middleware. It fails open: a middleware that fails leaves the
 //     request as it was. A Run that is also Tried changes the body again
-//     for each provider the gateway tries the request on.
+//     for each provider the gateway tries the request on, and one that is
+//     also Accounts can have an account passed over for the request.
 //   - Masker: what magpie sends to a vendor, masked as the settings say,
 //     and what the vendor answers with the values back. The redact plugin
 //     registers it. It fails closed: when the settings ask for masking and
@@ -32,6 +33,22 @@ type Info struct {
 	Stream   bool   `json:"stream"`
 	Path     string `json:"path"`
 	Agent    string `json:"agent,omitempty"`
+	// Caller is the agent the request came from, here or on the first of
+	// the magpies that passed it on: what a plugin's chat.headers is told
+	// as input.caller. nil when no agent is known.
+	Caller *Caller `json:"caller,omitempty"`
+}
+
+// Caller is the agent a request came from, as the gateway records it:
+// its id, the name people know it by, and the computers it came through
+// when other magpies passed it on (the agent's first; empty for an agent
+// on this computer). The same shape and value as a plugin's
+// chat.headers input.caller, so a plugin reads one caller wherever it is
+// told one.
+type Caller struct {
+	Agent string   `json:"agent"`
+	Name  string   `json:"name"`
+	Via   []string `json:"via"`
 }
 
 // Reject is a request a middleware turned away: the agent gets Status with
@@ -64,6 +81,10 @@ type To struct {
 	Name    string `json:"name"`
 	Account string `json:"account,omitempty"` // the subscription's kind (claude, antigravity, …); empty for a key
 	Model   string `json:"model"`             // the model asked of it, by its id there
+	// Origin is the scheme://host[:port] the provider is sent to, with no
+	// userinfo, path, query or fragment (provider.UpstreamOrigin); empty for a
+	// plugin, or a provider whose protocols go to different hosts.
+	Origin string `json:"origin,omitempty"`
 }
 
 // Tried is a Run that also changes the body each provider the request is
@@ -71,6 +92,24 @@ type To struct {
 // changes no other try's.
 type Tried interface {
 	Tried(body []byte, to To) []byte
+}
+
+// Account is the subscription account a request is about to be tried on,
+// as the gateway knows it. Agent, User and Plan are who it is
+// (provider.Account) and never reach a middleware: a middleware is told a
+// ref made from them (internal/middleware's accountRef). A zero Agent is
+// a try on a key, no account.
+type Account struct {
+	Agent, User, Plan string
+	ID, Name, Model   string // the provider, and the model asked of it there
+}
+
+// Accounts is a Run asked, before each try, whether the account it goes
+// to may be used for this request: skip says it may not, and the gateway
+// goes on to the next as it does past an account that can't be used,
+// resting nothing. by names the middleware that said so.
+type Accounts interface {
+	Account(a Account) (skip bool, by string)
 }
 
 // Masker masks what magpie sends to a vendor and puts the values back in
@@ -93,11 +132,20 @@ type Masker interface {
 // placeholder, what was done with it (Action: "" masked, "warn" sent as
 // written, "block" masked and the request to be held back), and as much
 // of it as may be kept where it may not (Head, its first character or a
-// key's prefix, and Len, how many it has).
+// key's prefix, and Len, how many it has). Image says it was found in the
+// text of an image the request carries, where masked means covered with
+// its placeholder drawn in the box (put back in the answer as in text); an
+// image whose text couldn't be read is a hit of its own, Action Unread
+// and Kind "IMAGE", sent as written with nothing found in it.
 type Hit struct {
 	Kind, By, Placeholder, Action, Head string
 	Len                                 int
+	Image                               bool
 }
+
+// Unread is a Hit's Action for an image sent as written because its text
+// couldn't be read: nothing in it was looked for.
+const Unread = "unread"
 
 // Blocks says hits have a value the user asked to hold a request back
 // for.
@@ -249,7 +297,7 @@ func ForgetRefreshForTest() {
 
 // ErrUnmasked is the error a request gets when masking is wanted and
 // nothing can mask it.
-var ErrUnmasked = fmt.Errorf("masking is on in magpie's Settings → Privacy, but the redact plugin isn't serving it, so nothing was sent; turn the plugin on in Settings → Plugins")
+var ErrUnmasked = fmt.Errorf("masking is on in magpie's Settings › Privacy & Security, but the Masking built-in isn't serving it, so nothing was sent; turn it on in Plugins › Built-in")
 
 // Served is the masker that serves now. With none, one refresh is asked
 // (at most once a second, never from inside one) and it is looked for

@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -45,12 +44,26 @@ func requestDiskPath() string {
 // requestDiskBinary names the code a file was written by: another may make
 // a row of a call differently. It was the binary itself, so every upgrade
 // read every session file again (~15.6k call shards, a cold start's
-// longest step); it is the call shards' version and this package's own
-// source, which 17 of 99 releases changed.
+// longest step). It was then this package's whole source, which a change
+// anywhere in it named anew: on a long history the start after such an
+// upgrade read every call shard again, ~14 s of CPU and 2.6 GB of
+// allocations, for an edit to the effort or log files (#2278). It is the
+// call shards' version and the source of the files a row of a call is made,
+// kept and read back through (rowSource).
 var requestDiskBinary = sync.OnceValue(func() string {
-	h := sha256.New()
-	io.WriteString(h, sessions.CallCacheVersion)
-	// unread, it is the binary's, as it was
+	return sourceKey(rowSource, sessions.CallCacheVersion())
+})
+
+// logDiskBinary names the code log-v1.bin was written by, as
+// requestDiskBinary does requests-v1.bin's: the files a log is read into
+// blocks, kept and read back through (logSource).
+var logDiskBinary = sync.OnceValue(func() string {
+	return sourceKey(logSource, "log")
+})
+
+// sourceKey is a hash of salt and src's files, or the binary's own name
+// when they can't be read, as it was.
+func sourceKey(src embed.FS, salt string) string {
 	binary := func() string {
 		exe, err := os.Executable()
 		if err != nil {
@@ -58,15 +71,14 @@ var requestDiskBinary = sync.OnceValue(func() string {
 		}
 		return statKey(exe)
 	}
-	names, err := fs.Glob(ownSource, "*.go")
+	names, err := fs.Glob(src, "*.go")
 	if err != nil || len(names) == 0 {
 		return binary()
 	}
+	h := sha256.New()
+	io.WriteString(h, salt)
 	for _, name := range names { // in lexical order
-		if strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		b, err := ownSource.ReadFile(name)
+		b, err := src.ReadFile(name)
 		if err != nil {
 			return binary()
 		}
@@ -74,12 +86,20 @@ var requestDiskBinary = sync.OnceValue(func() string {
 		h.Write(b)
 	}
 	return fmt.Sprintf("source %x", h.Sum(nil))
-})
+}
 
-// ownSource is this package's source, for requestDiskBinary.
+// rowSource is the files a session file's chunk of rows is made, written
+// and read back through: TestRequestDiskNamesTheCodeOfItsRows finds them
+// from its roots, and fails when one is missing or another isn't one.
 //
-//go:embed *.go
-var ownSource embed.FS
+//go:embed block_price.go catalog_asks.go client_agents.go codex_actors.go codex_identity.go gateway_alias.go ledger.go media_billing.go request_disk.go request_disk_map_other.go request_disk_map_unix.go request_page.go request_snapshot.go request_spill.go served.go session_provider.go usage.go
+var rowSource embed.FS
+
+// logSource is the files a log is read into blocks, kept and read back
+// through, found as rowSource's are.
+//
+//go:embed block_price.go catalog_asks.go client_agents.go codex_actors.go codex_identity.go ledger.go log_change_darwin.go log_change_linux.go log_change_other.go log_change_windows.go log_disk.go log_file.go log_file_other.go log_index.go probes.go refset.go request_cells.go request_disk.go request_disk_map_other.go request_disk_map_unix.go request_page.go request_snapshot.go served.go usage.go
+var logSource embed.FS
 
 // requestDiskLeast is how many session files must want reading before the
 // file is read for them: a page after a call reads one or two again.
@@ -99,10 +119,14 @@ func appendDiskString(b []byte, s string) []byte {
 	return append(b, s...)
 }
 
-// diskEntry is c as an entry, or nil when it can't be kept: a chunk of
-// another computer's day, or one whose times are in a zone that can't be
-// named again.
-func diskEntry(c *rowChunk) []byte {
+// diskEntry is c as an entry, appended to b[:0], or nil when it can't be
+// kept: a chunk of another computer's day, or one whose times are in a
+// zone that can't be named again. A write hands each entry the last one's
+// b: grown from nil an entry at a time, a first write of 15.7k sessions
+// allocated ~300 MB in the seconds after a cold start's first page, and
+// the heap grew to 764 MB before a collection, the footprint's peak
+// (#2278).
+func diskEntry(b []byte, c *rowChunk) []byte {
 	if c.Computer != "" {
 		return nil
 	}
@@ -110,7 +134,7 @@ func diskEntry(c *rowChunk) []byte {
 	if len(archive) == 0 {
 		archive, locations = c.encode(func([]byte) bool { return true })
 	}
-	var b []byte
+	b = b[:0]
 	put := func(v uint64) { b = binary.AppendUvarint(b, v) }
 	s := c.Source
 	for _, t := range []string{s.Path, s.Key, s.Agent} {
@@ -119,7 +143,15 @@ func diskEntry(c *rowChunk) []byte {
 	put(uint64(s.Size))
 	put(uint64(s.Modified.UnixNano()))
 	put(uint64(c.Count))
-	put(uint64(c.Latest.UnixNano()))
+	// a chunk without calls has no Latest: the zero time's UnixNano is
+	// another time, read back as a call long ago, and such a chunk was
+	// settled after a read where it wasn't after a build (heatSplit), so a
+	// new version paired its whole history on two starts, not one (#2278)
+	latest := int64(0)
+	if !c.Latest.IsZero() {
+		latest = c.Latest.UnixNano()
+	}
+	put(uint64(latest))
 	put(uint64(len(locations)))
 	for _, loc := range locations {
 		name, offset := time.Unix(0, 0).In(loc).Zone()
@@ -132,9 +164,9 @@ func diskEntry(c *rowChunk) []byte {
 		b = appendDiskString(b, name)
 		put(uint64(int64(offset)))
 	}
-	put(uint64(len(c.codexActors)))
-	for _, actor := range c.codexActors {
-		b = appendDiskString(b, actor)
+	put(uint64(c.codexActors.len()))
+	for i := range c.codexActors.len() {
+		b = appendDiskString(b, c.codexActors.at(i))
 	}
 	put(uint64(len(archive)))
 	if !readMapped(c.mapped, func() { b = append(b, archive...) }) {
@@ -176,7 +208,9 @@ func readDiskEntry(b []byte) (*rowChunk, error) {
 	c.Source.Size = int64(take())
 	c.Source.Modified = time.Unix(0, int64(take()))
 	c.Count = int(take())
-	c.Latest = time.Unix(0, int64(take())).In(time.Local)
+	if latest := int64(take()); latest != 0 {
+		c.Latest = time.Unix(0, latest).In(time.Local)
+	}
 	n := take()
 	if b == nil || n > uint64(len(b)) {
 		return nil, errDiskEntry
@@ -213,14 +247,14 @@ func readDiskEntry(b []byte) (*rowChunk, error) {
 		if !good {
 			return nil, errDiskEntry
 		}
-		c.codexActors = append(c.codexActors, actor)
+		c.codexActors.add(actor)
 	}
 	n = take()
 	if b == nil || n != uint64(len(b)) || n == 0 {
 		return nil, errDiskEntry
 	}
 	c.Archive = b
-	c.Bytes = int64(len(b)+len(c.Locations)*8) + codexActorBytes(c.codexActors)
+	c.Bytes = int64(len(b)+len(c.Locations)*8) + c.codexActors.bytes()
 	return c, nil
 }
 
@@ -356,8 +390,8 @@ func (idx *requestIndex) fromDisk(want map[string]sessions.CallSource) {
 			return true
 		}
 		c.Source = s
-		c.serial = nextChunkSerial()
-		c.Used = idx.tick
+		c.serial = sourceSerial(idx.root, idx.meta, s)
+		c.used = useAt(idx.tick)
 		idx.chunks[s.Path] = c
 		return true
 	})
@@ -366,6 +400,7 @@ func (idx *requestIndex) fromDisk(want map[string]sessions.CallSource) {
 // toDisk writes chunks, and the entries of the file before it for the
 // paths in on that chunks doesn't hold, as the file for root and meta.
 func toDisk(root, meta string, chunks map[string]*rowChunk, on map[string]bool) error {
+	saveAsks() // the asks its rows were made of first (catalogBase)
 	path, binary := requestDiskPath(), requestDiskBinary()
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
@@ -377,12 +412,14 @@ func toDisk(root, meta string, chunks map[string]*rowChunk, on map[string]bool) 
 	defer os.Remove(out.Name())
 	w := bufio.NewWriterSize(out, 1<<20)
 	err = writeDiskEntry(w, diskHeader(binary, root, meta))
+	var buf []byte
 	for _, c := range chunks {
 		if err != nil {
 			break
 		}
-		if b := diskEntry(c); b != nil {
+		if b := diskEntry(buf, c); b != nil {
 			err = writeDiskEntry(w, b)
+			buf = b
 		}
 	}
 	if err == nil {
@@ -391,7 +428,7 @@ func toDisk(root, meta string, chunks map[string]*rowChunk, on map[string]bool) 
 			if !ok {
 				return false
 			}
-			if on[p] && chunks[p] == nil {
+			if on[string(p)] && chunks[string(p)] == nil {
 				err = writeDiskEntry(w, raw)
 			}
 			return err == nil
@@ -425,27 +462,155 @@ func onDisk(root, meta string, chunks map[string]*rowChunk) map[string]*rowChunk
 		if !ok {
 			return false
 		}
-		c := chunks[path]
+		c := chunks[string(path)]
 		if c == nil || c.serial == 0 || c.pagesRank() == 2 || len(c.Archive) == 0 {
 			return true
 		}
-		e, err := readDiskEntry(raw)
-		if err != nil || e.Source.Size != c.Source.Size || !e.Source.Modified.Equal(c.Source.Modified) || !bytes.Equal(e.Archive, c.Archive) {
+		size, modified, archive, ok := diskEntryArchive(raw)
+		if !ok || size != c.Source.Size || modified != c.Source.Modified.UnixNano() || !bytes.Equal(archive, c.Archive) {
 			return true
 		}
 		next := *c
-		next.Archive, next.mapped = e.Archive, m
-		kept[path] = &next
+		next.Archive, next.mapped = archive, m
+		kept[string(path)] = &next
 		return true
 	})
 	return kept
 }
 
-// diskEntryPath is the path of the source an entry is of.
-func diskEntryPath(b []byte) (string, bool) {
+// diskEntryPath is the path of the source an entry is of, of b's bytes.
+func diskEntryPath(b []byte) ([]byte, bool) {
 	n, k := binary.Uvarint(b)
 	if k <= 0 || n > uint64(len(b)-k) {
-		return "", false
+		return nil, false
 	}
-	return string(b[k : k+int(n)]), true
+	return b[k : k+int(n)], true
+}
+
+// sourceKnown records the (size, modified) fingerprint and latest row
+// timestamp of a cached chunk so since-filtered reads can prune unchanged old
+// files accurately even when ModTime stayed behind on Windows NTFS.
+type sourceKnown struct {
+	size, modified, latest int64
+}
+
+func knownOf(c *rowChunk) sourceKnown {
+	var latest int64
+	if !c.Latest.IsZero() {
+		latest = c.Latest.UnixNano()
+	}
+	return sourceKnown{size: c.Source.Size, modified: c.Source.Modified.UnixNano(), latest: latest}
+}
+
+func diskEntryKnown(b []byte) (path []byte, k sourceKnown, ok bool) {
+	take := func() uint64 {
+		n, m := binary.Uvarint(b)
+		if m <= 0 {
+			b = nil
+			return 0
+		}
+		b = b[m:]
+		return n
+	}
+	skip := func() bool {
+		n := take()
+		if b == nil || n > uint64(len(b)) {
+			return false
+		}
+		b = b[n:]
+		return true
+	}
+	n := take()
+	if b == nil || n > uint64(len(b)) {
+		return nil, sourceKnown{}, false
+	}
+	path = b[:n]
+	b = b[n:]
+	if !skip() || !skip() { // key, agent
+		return nil, sourceKnown{}, false
+	}
+	size := int64(take())
+	modified := int64(take())
+	take() // count
+	latest := int64(take())
+	if b == nil {
+		return nil, sourceKnown{}, false
+	}
+	return path, sourceKnown{size: size, modified: modified, latest: latest}, true
+}
+
+// readDiskKnown reads the (size, modified, latest) prefix of every entry in
+// requests-v1.bin matching root and meta without decoding archives.
+func readDiskKnown(root, meta string) map[string]sourceKnown {
+	var known map[string]sourceKnown
+	readDiskEntries(requestDiskPath(), requestDiskBinary(), root, meta, func(raw []byte, _ *diskMapping) bool {
+		path, k, ok := diskEntryKnown(raw)
+		if !ok {
+			return false
+		}
+		if known == nil {
+			known = map[string]sourceKnown{}
+		}
+		known[string(path)] = k
+		return true
+	})
+	return known
+}
+
+// diskEntryArchive is the size and mtime of the source an entry is of, and
+// its archive, of b's bytes: what onDisk compares, with nothing else of
+// the entry copied out (readDiskEntry's strings were ~95 MB of a first
+// write's ~440 MB, #2278).
+func diskEntryArchive(b []byte) (size, modified int64, archive []byte, ok bool) {
+	take := func() uint64 {
+		n, k := binary.Uvarint(b)
+		if k <= 0 {
+			b = nil
+			return 0
+		}
+		b = b[k:]
+		return n
+	}
+	skip := func() bool {
+		n := take()
+		if b == nil || n > uint64(len(b)) {
+			return false
+		}
+		b = b[n:]
+		return true
+	}
+	for range 3 { // path, key, agent
+		if !skip() {
+			return 0, 0, nil, false
+		}
+	}
+	size, modified = int64(take()), int64(take())
+	take() // count
+	take() // latest
+	n := take()
+	if b == nil || n > uint64(len(b)) {
+		return 0, 0, nil, false
+	}
+	for range n { // a zone's name and offset
+		if !skip() {
+			return 0, 0, nil, false
+		}
+		if take(); b == nil {
+			return 0, 0, nil, false
+		}
+	}
+	n = take()
+	if b == nil || n > uint64(len(b)) {
+		return 0, 0, nil, false
+	}
+	for range n { // actors
+		if !skip() {
+			return 0, 0, nil, false
+		}
+	}
+	n = take()
+	if b == nil || n != uint64(len(b)) || n == 0 {
+		return 0, 0, nil, false
+	}
+	return size, modified, b, true
 }

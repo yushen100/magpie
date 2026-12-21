@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/yetone/magpie/internal/backup"
 	"github.com/yetone/magpie/internal/provider"
@@ -272,7 +273,9 @@ func TestSyncTeraCloudStillSeesOtherWrites(t *testing.T) {
 	if err := Now(ctx); err != nil {
 		t.Fatal(err)
 	}
-	provider.Save(provider.Provider{ID: "kimi", Name: "Kimi", Chat: "https://api.moonshot.cn/v1", Key: "k2"})
+	// b and then a edit the same provider (each adding its own would join
+	// them, TestSyncRace)
+	provider.Save(provider.Provider{ID: "deepseek", Name: "DeepSeek", Chat: "https://api.deepseek.com/v1", Key: "k2"})
 	// b's sealed file, made by a sync whose result is then taken back off
 	// the server, to land in the middle of a's
 	fake.mu.Lock()
@@ -289,7 +292,13 @@ func TestSyncTeraCloudStillSeesOtherWrites(t *testing.T) {
 	fake.mu.Unlock()
 
 	a.use(t)
-	provider.Save(provider.Provider{ID: "three", Name: "Three", Chat: "https://z/v1", Key: "k3"})
+	provider.Save(provider.Provider{ID: "deepseek", Name: "DeepSeek", Chat: "https://api.deepseek.com/v1", Key: "k3"})
+	// dated to the moment, as b's push is: the file's own time, a tick of
+	// the kernel's clock behind, made a's newer providers read as the
+	// older (red 21 of 100 alone on a Linux box), as in TestSync
+	if at := time.Now(); os.Chtimes(provider.Path(), at, at) != nil {
+		t.Fatal("dating a's providers")
+	}
 	if err := Now(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -298,6 +307,9 @@ func TestSyncTeraCloudStillSeesOtherWrites(t *testing.T) {
 	}
 	// both changed the providers: the newer, a's, stays, and b's is kept
 	// aside and told — as any sync that saw the other's write does
+	if got := ids(); !slices.Equal(got, []string{"deepseek=k3"}) {
+		t.Fatalf("a's newer edit: %v", got)
+	}
 	n := Status().Notice
 	if n == nil || !slices.Contains(n.There, "providers") || n.Saved == "" {
 		t.Fatalf("a wrote over b's providers without seeing them: %+v", n)

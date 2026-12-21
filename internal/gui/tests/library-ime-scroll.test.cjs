@@ -16,6 +16,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { scrollStill } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const HOME = "/Users/aimer";
@@ -27,7 +28,7 @@ const library = () => ({
   agents: ids.map((id) => ({ id, name: named(id), icon: "", instructions: `${HOME}/.${id}/AGENTS.md` })),
   instructions: {
     shared: "",
-    sets: [{ id: "default", name: "", active: true, text: lines(60, "rule") }],
+    sets: [{ id: "default", name: "", on: true, text: lines(60, "rule") }],
     agents: ids.map((id) => ({ agent: id, name: named(id), icon: "", path: `${HOME}/.${id}/AGENTS.md`, on: true, extra: id === "cline" ? lines(10, "note") : "" })),
   },
   foundServers: [], projects: [], foundSkills: [], skills: [], servers: [],
@@ -101,6 +102,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "instructions"); } catch {} });
         const page = await ctx.newPage();
         page.setDefaultTimeout(5000);
+        page.setDefaultNavigationTimeout(60000);
         page.on("pageerror", (e) => errors.push(e.message));
         await page.route("**/*", server(lang));
         await page.goto("http://magpie.test/");
@@ -118,10 +120,12 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
             const [bottom, foot] = await ta.evaluate((e) => [e.getBoundingClientRect().bottom, e.closest(".view").getBoundingClientRect().bottom]);
             if (bottom < foot - 60) break;
             await wheel(1);
+            await scrollStill(v); // the text is read where the wheel lands
           }
         } else {
           // Cline's own text, open at the foot of the page
           await wheel(30);
+          await scrollStill(v);
           await page.waitForTimeout(300);
           const row = page.locator(`${view} .lib-row:not(.lib-set)`).filter({ hasText: "Cline" }).first();
           const b = await row.boundingBox();
@@ -129,6 +133,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           await ta.waitFor();
           await page.waitForTimeout(300);
           await wheel(10); // to the new foot, the click's hold let go of
+          await scrollStill(v);
         }
         await page.waitForTimeout(400);
         const before = await v.evaluate((e) => e.scrollTop);

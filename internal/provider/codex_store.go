@@ -31,13 +31,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"sync"
 	"time"
 
-	toml "github.com/pelletier/go-toml/v2"
-
+	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/proc"
+	"github.com/yetone/magpie/internal/settings"
 )
 
 const codexKeychainService = "Codex Auth"
@@ -93,6 +94,9 @@ var (
 type securityKeychain struct{}
 
 func (securityKeychain) Find(service, account string) ([]byte, error) {
+	if settings.KeychainOff() {
+		return nil, errKeychainOff
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), keychainAsk)
 	defer cancel()
 	out, err := proc.CommandContext(ctx, "security", "find-generic-password", "-s", service, "-a", account, "-w").Output()
@@ -107,6 +111,9 @@ func (securityKeychain) Find(service, account string) ([]byte, error) {
 // macOS doesn't ask. Its "mdat" line is the modification date, to the
 // second.
 func (securityKeychain) Stat(service, account string) (string, error) {
+	if settings.KeychainOff() {
+		return "", errKeychainOff
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), keychainWait)
 	defer cancel()
 	out, err := proc.CommandContext(ctx, "security", "find-generic-password", "-s", service, "-a", account).Output()
@@ -129,15 +136,19 @@ func keychainMdat(out []byte) (string, error) {
 }
 
 func (securityKeychain) Put(service, account string, secret []byte) error {
-	ctx, cancel := context.WithTimeout(context.Background(), keychainWait)
-	defer cancel()
-	if err := proc.CommandContext(ctx, "security", "add-generic-password", "-U", "-s", service, "-a", account, "-w", string(secret)).Run(); err != nil {
+	if settings.KeychainOff() {
+		return errKeychainOff
+	}
+	if _, err := securityAdd(keychainWait, []string{"add-generic-password", "-U", "-s", service, "-a", account}, string(secret)); err != nil {
 		return errors.New("the keychain didn't take the sign-in")
 	}
 	return nil
 }
 
 func (securityKeychain) Remove(service, account string) error {
+	if settings.KeychainOff() {
+		return errKeychainOff
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), keychainWait)
 	defer cancel()
 	if err := proc.CommandContext(ctx, "security", "delete-generic-password", "-s", service, "-a", account).Run(); err != nil && !keychainItemMissing(err) {
@@ -200,7 +211,7 @@ func readCodexStoreSetting(home string) (codexStoreSetting, error) {
 			Store    string         `toml:"cli_auth_credentials_store"`
 			Features map[string]any `toml:"features"`
 		}
-		if err := toml.Unmarshal(b, &c); err != nil {
+		if err := edit.UnmarshalTOML(edit.TOMLWithout(b, "projects"), &c); err != nil {
 			return codexStoreSetting{}, fmt.Errorf("%s doesn't read as TOML", path)
 		}
 		s := codexStoreSetting{Mode: c.Store, Secrets: secretAuthStorageDefault}
@@ -249,14 +260,21 @@ type codexStoreError struct {
 	Cause   error // nil: a store magpie doesn't read on this system
 }
 
-func (e *codexStoreError) Error() string {
+func (e *codexStoreError) Error() string { return e.words().String() }
+
+// words is Error as Words, for the GUI to say in its language
+// (codexSignedOutWhy): the store and the cause are slots of their own.
+func (e *codexStoreError) words() Words {
+	vars := map[string]string{"config": e.Config}
 	if e.Setting.Mode == "ephemeral" {
-		return fmt.Sprintf("Codex keeps its sign-in in its own memory (cli_auth_credentials_store = \"ephemeral\" in %s), which no other program can read", e.Config)
+		return Words{"Codex keeps its sign-in in its own memory (cli_auth_credentials_store = \"ephemeral\" in {config}), which no other program can read", vars}
 	}
+	vars["store"], vars["mode"] = e.Setting.where(), strconv.Quote(e.Setting.Mode)
 	if e.Cause != nil {
-		return fmt.Sprintf("Codex keeps its sign-in in %s (cli_auth_credentials_store = %q in %s), and %v", e.Setting.where(), e.Setting.Mode, e.Config, e.Cause)
+		vars["cause"] = e.Cause.Error()
+		return Words{"Codex keeps its sign-in in {store} (cli_auth_credentials_store = {mode} in {config}), and {cause}", vars}
 	}
-	return fmt.Sprintf("Codex keeps its sign-in in %s (cli_auth_credentials_store = %q in %s), which magpie doesn't read", e.Setting.where(), e.Setting.Mode, e.Config)
+	return Words{"Codex keeps its sign-in in {store} (cli_auth_credentials_store = {mode} in {config}), which magpie doesn't read", vars}
 }
 
 // codexStore is where a Codex sign-in was read from, so that a refresh
@@ -299,9 +317,9 @@ type codexKeychainRead struct {
 }
 
 // codexKeychainAsk is a read of the secret in flight; b and err are set
-// before done closes.
+// before done ends.
 type codexKeychainAsk struct {
-	done  chan struct{}
+	done  *inFlight
 	start time.Time
 	b     []byte
 	err   error
@@ -387,24 +405,25 @@ func askCodexKeychain(account string) ([]byte, error) {
 	codexKeychainMu.Lock()
 	a := codexKeychainAsks[account]
 	if a == nil {
-		a = &codexKeychainAsk{done: make(chan struct{}), start: time.Now()}
+		a = &codexKeychainAsk{done: newInFlight(), start: time.Now()}
 		codexKeychainAsks[account] = a
 		go a.run(account, codexKeychain, codexKeychainGen)
 	}
 	codexKeychainMu.Unlock()
 	hold := time.NewTimer(max(0, keychainHold-time.Since(a.start)))
 	defer hold.Stop()
+	done, stop := a.done.ended()
+	defer stop()
 	select {
-	case <-a.done:
+	case <-done:
 		return a.b, a.err
 	case <-hold.C:
 	}
-	select {
-	case <-a.done:
+	// ended just now: done may not be closed yet, so ask the flight
+	if a.done.isOver() {
 		return a.b, a.err
-	default:
-		return nil, errKeychainWaiting
 	}
+	return nil, errKeychainWaiting
 }
 
 func (a *codexKeychainAsk) run(account string, k keychain, gen uint64) {
@@ -434,7 +453,7 @@ func (a *codexKeychainAsk) run(account string, k keychain, gen uint64) {
 	}
 	a.b, a.err = b, err
 	codexKeychainMu.Unlock()
-	close(a.done)
+	a.done.end()
 }
 
 // keepCodexKeychain keeps what magpie itself just wrote to the item for

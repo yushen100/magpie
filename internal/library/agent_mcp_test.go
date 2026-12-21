@@ -70,11 +70,55 @@ func TestAgentMCPFiles(t *testing.T) {
 			sse:  entry{"type": "sse", "url": "https://example.com/sse"},
 		},
 		{
+			// MiniMax Code's mcp.json in its data folder, the user's server
+			// as its desktop app writes one (MilkDragon_00 on X)
+			id: "minimax-code", file: ".minimax/mcp.json",
+			pre: func(t *testing.T, h string) {
+				t.Setenv("MINIMAX_DATA_DIR", "")
+				t.Setenv("MAVIS_DATA_DIR", "")
+				write(t, filepath.Join(h, ".minimax/config.yaml"), "")
+			},
+			user: miniMaxUserMCP,
+			fs:   entry{"type": "stdio", "command": "npx", "args": []any{"-y", "@mcp/fs"}, "env": entry{"K": "V"}},
+			web:  entry{"type": "http", "url": "https://example.com/mcp", "headers": entry{"Authorization": "Bearer x"}},
+			sse:  entry{"type": "sse", "url": "https://example.com/sse"},
+		},
+		{
+			// and in $MINIMAX_DATA_DIR, where the skills go too
+			id: "minimax-code", file: "mm/mcp.json",
+			env: map[string]string{"MINIMAX_DATA_DIR": "mm"},
+			pre: func(t *testing.T, h string) {
+				t.Setenv("MAVIS_DATA_DIR", "")
+				write(t, filepath.Join(h, "mm/config.yaml"), "")
+			},
+			user: miniMaxUserMCP,
+			fs:   entry{"type": "stdio", "command": "npx", "args": []any{"-y", "@mcp/fs"}, "env": entry{"K": "V"}},
+			web:  entry{"type": "http", "url": "https://example.com/mcp", "headers": entry{"Authorization": "Bearer x"}},
+			sse:  entry{"type": "sse", "url": "https://example.com/sse"},
+		},
+		{
 			// Qoder's settings.json, which magpie's provider is in too
 			id: "qoder", file: ".qoder/settings.json",
 			user: `{"model": {"name": "auto"}, "mcpServers": {"mine": {"command": "uvx", "args": ["mine"], "trust": true}}}`,
 			fs:   entry{"command": "npx", "args": []any{"-y", "@mcp/fs"}, "env": entry{"K": "V"}},
 			web:  entry{"type": "http", "url": "https://example.com/mcp", "headers": entry{"Authorization": "Bearer x"}},
+			sse:  entry{"type": "sse", "url": "https://example.com/sse"},
+		},
+		{
+			// Qwen Code's settings.json, magpie's model in it too: SSE named
+			// by type, which 0.29 and 1.0 both read as SSE; HTTP as httpUrl,
+			// which both read as HTTP (plugins#1686)
+			id: "qwen", file: ".qwen/settings.json",
+			user: `{"model": {"name": "qwen3-coder-plus"}, "mcpServers": {"mine": {"command": "uvx", "args": ["mine"], "trust": true, "timeout": 30000}}}`,
+			fs:   entry{"command": "npx", "args": []any{"-y", "@mcp/fs"}, "env": entry{"K": "V"}},
+			web:  entry{"httpUrl": "https://example.com/mcp", "headers": entry{"Authorization": "Bearer x"}},
+			sse:  entry{"type": "sse", "url": "https://example.com/sse"},
+		},
+		{
+			id: "qwen", file: "qh/settings.json", env: map[string]string{"QWEN_HOME": "qh"},
+			user: `{"mcpServers": {"mine": {"command": "uvx", "args": ["mine"]}}}`,
+			fs:   entry{"command": "npx", "args": []any{"-y", "@mcp/fs"}, "env": entry{"K": "V"}},
+			web:  entry{"httpUrl": "https://example.com/mcp", "headers": entry{"Authorization": "Bearer x"}},
 			sse:  entry{"type": "sse", "url": "https://example.com/sse"},
 		},
 		{
@@ -148,6 +192,16 @@ func TestAgentMCPFiles(t *testing.T) {
 				}
 				os.MkdirAll(filepath.Join(cfg, "alma"), 0o755)
 			},
+		},
+		{
+			// as Juggler's own MCP settings write them, in its config folder
+			// (#5897): transport for a url alone, and its user's server kept
+			// with the keys only Juggler reads
+			id: "juggler", file: "jg/mcp.json", env: map[string]string{"JUGGLER_CONFIG_DIR": "jg"},
+			user: `{"mcpServers": {"mine": {"command": "uvx", "args": ["mine"], "enabled": false, "autoApprove": true}}}`,
+			fs:   entry{"command": "npx", "args": []any{"-y", "@mcp/fs"}, "env": entry{"K": "V"}},
+			web:  entry{"url": "https://example.com/mcp", "transport": "http", "headers": entry{"Authorization": "Bearer x"}},
+			sse:  entry{"url": "https://example.com/sse", "transport": "sse"},
 		},
 		{
 			id: "grok", file: ".grok/config.toml", toml: true,
@@ -284,7 +338,7 @@ func TestAgentMCPFiles(t *testing.T) {
 			if len(got) != 1 || got["mine"] == nil {
 				t.Errorf("after removing:\n%s", read(t, p))
 			}
-			for _, keep := range []string{`"$schema"`, "timeout", "disabled", "enabled", "# mine", `default = "grok-4"`, `default = "deepseek"`, `model = "grok/grok-4.7"`, "A = "} {
+			for _, keep := range []string{`"$schema"`, "timeout", "disabled", "enabled", "autoApprove", "trust", `"qwen3-coder-plus"`, "# mine", `default = "grok-4"`, `default = "deepseek"`, `model = "grok/grok-4.7"`, "A = "} {
 				if strings.Contains(c.user, keep) && !strings.Contains(read(t, p), keep) {
 					t.Errorf("lost %s:\n%s", keep, read(t, p))
 				}

@@ -16,11 +16,12 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/source"
 )
 
-// dl is the download under way, one at a time.
-var dl struct {
+// dlState is a model's download under way, one at a time.
+type dlState struct {
 	mu     sync.Mutex
 	cancel context.CancelFunc // nil when none is under way
 	err    string             // the last one's, "" when it worked
@@ -28,13 +29,22 @@ var dl struct {
 	done   atomic.Int64
 }
 
+// dl is Privacy Filter's.
+var dl dlState
+
 // client has no timeout: the model takes minutes on a slow line. A
 // download that stops getting bytes is ended by stall instead, and one
-// whose server doesn't answer by the header timeout.
+// whose server doesn't answer by the header timeout. It goes through
+// magpie's proxy (netproxy.Func: the one set in magpie, else the
+// system's), like every other request magpie makes: cloned from
+// http.DefaultTransport when this package loads, before netproxy.Install
+// set its Proxy, it went direct, and in China huggingface.co answered with
+// a *.facebook.com certificate (hh0592821 on Discord).
 var client = func() *http.Client {
 	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.Proxy = netproxy.Func
 	t.ResponseHeaderTimeout = 60 * time.Second
-	return &http.Client{Transport: t}
+	return &http.Client{Transport: netproxy.Dispatch(t)}
 }()
 
 // stallAfter is how long a download waits for its next byte.
@@ -49,25 +59,34 @@ func Download(done func()) error {
 	if !Supported() {
 		return fmt.Errorf("the local masking model doesn't run on %s yet", target())
 	}
-	dl.mu.Lock()
-	defer dl.mu.Unlock()
-	if dl.cancel != nil {
+	if err := downloadable(); err != nil {
+		return err
+	}
+	return dl.run(modelSize, install, done)
+}
+
+// run runs install in the background, unless a download is under way,
+// and calls done once it worked.
+func (d *dlState) run(total int64, install func(context.Context) error, done func()) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.cancel != nil {
 		return nil
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	dl.cancel, dl.err, dl.total = cancel, "", modelSize
-	dl.done.Store(0)
+	d.cancel, d.err, d.total = cancel, "", total
+	d.done.Store(0)
 	go func() {
 		err := install(ctx)
-		dl.mu.Lock()
-		dl.cancel = nil
+		d.mu.Lock()
+		d.cancel = nil
 		if err != nil {
-			dl.err = err.Error()
+			d.err = err.Error()
 			if ctx.Err() != nil {
-				dl.err = ""
+				d.err = ""
 			}
 		}
-		dl.mu.Unlock()
+		d.mu.Unlock()
 		cancel()
 		if err == nil && done != nil {
 			done()
@@ -77,12 +96,22 @@ func Download(done func()) error {
 }
 
 // Cancel stops the download under way, keeping what it fetched.
-func Cancel() {
-	dl.mu.Lock()
-	if dl.cancel != nil {
-		dl.cancel()
+func Cancel() { dl.stop() }
+
+func (d *dlState) stop() {
+	d.mu.Lock()
+	if d.cancel != nil {
+		d.cancel()
 	}
-	dl.mu.Unlock()
+	d.mu.Unlock()
+}
+
+// fill puts d's state in s.
+func (d *dlState) fill(s *Status) {
+	d.mu.Lock()
+	s.Downloading, s.Error = d.cancel != nil, d.err
+	s.Done, s.Total = d.done.Load(), d.total
+	d.mu.Unlock()
 }
 
 func install(ctx context.Context) error {
@@ -134,19 +163,25 @@ func upgrade() {
 		return
 	}
 	defer upgrading.Store(false)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-	defer cancel()
-	if err := ensureServe(ctx); err != nil {
+	// no bound on the whole, as the model's download has none: get's
+	// stall timer ends one that stops sending (#5572)
+	if err := ensureServe(context.Background()); err != nil {
 		return
 	}
 	stopWhenFree()
 	removeOld()
 }
 
-// removeOld deletes oldTags' pf-serve.
+// removeOld deletes oldTags' pf-serve, and serveTag's for a system
+// other than target (an Intel one under Rosetta).
 func removeOld() {
 	for _, tag := range oldTags {
-		os.RemoveAll(tagDir(tag))
+		for _, d := range tagDirs(tag) {
+			os.RemoveAll(d)
+		}
+	}
+	for _, d := range tagDirs(serveTag)[1:] {
+		os.RemoveAll(d)
 	}
 }
 
@@ -203,6 +238,13 @@ func unzipTo(f *zip.File, path string) error {
 	return out.Close()
 }
 
+// Fetch is fetch for another package's pinned file (memembed's model):
+// through magpie's proxy, taken up where a stopped one left off, and
+// renamed into place only when its sha256 is want.
+func Fetch(ctx context.Context, url, path string, size int64, want string, done *atomic.Int64) error {
+	return fetch(ctx, url, path, size, want, done)
+}
+
 // fetch downloads url to path through path+".part", taking up a part
 // already there with a Range request, and renames it to path only when
 // its sha256 is want (and its size size, unless that is -1). done counts
@@ -222,6 +264,16 @@ func fetch(ctx context.Context, url, path string, size int64, want string, done 
 	}
 	if size < 0 || have < size {
 		got, err := get(ctx, url, part, have, done)
+		if err != nil && ctx.Err() == nil && netproxy.BrokeOff(err) {
+			// once more over HTTP/1.1, from what is on disk: a proxy
+			// that cuts HTTP/2 streams part way carries HTTP/1.1 whole
+			// (netproxy.OverHTTP1)
+			have = 0
+			if fi, serr := os.Stat(part); serr == nil {
+				have = fi.Size()
+			}
+			got, err = get(netproxy.OverHTTP1(ctx), url, part, have, done)
+		}
 		if err != nil {
 			return err
 		}

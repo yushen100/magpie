@@ -7,6 +7,7 @@
 // with the reason, on the row and in the editor.
 // In en, zh, zh-TW, ja and de, at 1100px and 560px: no sideways scroll.
 // No backend: the API is faked here.
+// The MCP tab opens on its servers' part (the Library's tabs are in parts).
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -99,9 +100,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           };
           const posts = [], errors = [];
           const ctx = await browser.newContext({ viewport: { width, height: 1000 }, reducedMotion: "reduce" });
-          await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "mcp"); } catch {} });
+          await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "mcp"); localStorage.setItem("magpie.mcpPart", "servers"); } catch {} });
           const page = await ctx.newPage();
           page.setDefaultTimeout(5000);
+          page.setDefaultNavigationTimeout(60000);
           page.on("pageerror", (e) => errors.push(e.message));
           await page.route("**/*", server(lang, state, posts));
           await page.goto("http://magpie.test/");

@@ -1,19 +1,15 @@
 package gateway
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"log"
-	"os"
-	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
+	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/settings"
 )
 
@@ -25,9 +21,9 @@ import (
 // nothing bounded how many ran: a 512 MiB service had 2 busy runs and 14
 // starting at once, and the kernel killed them (#2956). A new one waits for
 // room (take): an idle run is let go for it first, its session shelved for
-// its next turn, then one waiting parkLongest on tool results; with neither,
-// it waits for one to end, claudeRoomWait at most, and is answered 503,
-// which routing passes to the next account or provider.
+// its next turn, then one waiting roomParkLongest on tool results; with
+// neither, it waits for one to end, claudeRoomWait at most, and is answered
+// 503, which routing passes to the next account or provider.
 type claudeRoomT struct {
 	mu sync.Mutex
 	// live is how many Claude Code processes run; leaving how many of them
@@ -57,9 +53,10 @@ type claudeFull struct {
 const claudeNoRoomSaid = "Claude Code processes are running, as many as may run at once"
 
 // claudeNoRoom says whether a failed reply is the bridge's 503 for a full
-// claudeRoom.
+// claudeRoom, or for no Claude Code on this computer (claudeMissing): either
+// is the same for every Claude account.
 func claudeNoRoom(status int, body []byte) bool {
-	return status == 503 && bytes.Contains(body, []byte(claudeNoRoomSaid))
+	return status == 503 && (bodyHas(body, claudeNoRoomSaid) || bodyHas(body, claudeMissingSaid))
 }
 
 func (e *claudeFull) Error() string {
@@ -72,7 +69,7 @@ func (e *claudeFull) Error() string {
 // what says so: the user's claudeRunsMost, else what this machine's memory
 // holds (claudeMemRuns), else 0, no bound.
 func claudeRunsMost() (int, string) {
-	if n := settings.Load().ClaudeRunsMost; n > 0 {
+	if n := settings.Shared().ClaudeRunsMost; n > 0 {
 		return n, "claudeRunsMost in settings"
 	}
 	return claudeMemRuns()
@@ -129,78 +126,15 @@ var (
 	memRoot = "/"
 )
 
-// memLimit is the memory magpie's processes may use, in bytes, and where
-// that is said; 0 when not known.
-func memLimit(goos, root string) (int64, string) {
-	if goos != "linux" {
-		return 0, ""
-	}
-	var limit int64
-	var why string
-	least := func(n int64, from string) {
-		if n > 0 && (limit == 0 || n < limit) {
-			limit, why = n, from
-		}
-	}
-	if b, err := os.ReadFile(filepath.Join(root, "proc/meminfo")); err == nil {
-		for _, line := range strings.Split(string(b), "\n") {
-			if f := strings.Fields(line); len(f) >= 2 && f[0] == "MemTotal:" {
-				if kb, err := strconv.ParseInt(f[1], 10, 64); err == nil {
-					least(kb<<10, "MemTotal")
-				}
-			}
-		}
-	}
-	b, err := os.ReadFile(filepath.Join(root, "proc/self/cgroup"))
-	if err != nil {
-		return limit, why
-	}
-	cgroups := filepath.Join(root, "sys/fs/cgroup")
-	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
-		parts := strings.SplitN(line, ":", 3)
-		if len(parts) != 3 {
-			continue
-		}
-		switch {
-		case parts[0] == "0" && parts[1] == "":
-			// v2: this cgroup's limits and every one above it
-			for dir := filepath.Clean("/" + parts[2]); ; dir = filepath.Dir(dir) {
-				for _, name := range []string{"memory.max", "memory.high"} {
-					if n, ok := readLimit(filepath.Join(cgroups, dir, name)); ok {
-						least(n, "cgroup "+filepath.Join(dir, name))
-					}
-				}
-				if dir == "/" {
-					break
-				}
-			}
-		case slices.Contains(strings.Split(parts[1], ","), "memory"):
-			// v1: the memory controller's group, or the container's root
-			// where the host's path isn't mounted
-			for _, dir := range []string{filepath.Join(cgroups, "memory", parts[2]), filepath.Join(cgroups, "memory")} {
-				if n, ok := readLimit(filepath.Join(dir, "memory.limit_in_bytes")); ok {
-					least(n, "cgroup memory.limit_in_bytes")
-					break
-				}
-			}
-		}
-	}
-	return limit, why
-}
+// memOwn says memLimit reads this computer, so where it reads nothing
+// the computer's memory may stand in. A test's root is not this computer
+// even when it names this computer's system: such a root, holding
+// nothing, read the test machine's own memory as its own (#5118, on Linux
+// CI and WSL).
+func memOwn() bool { return memGOOS == runtime.GOOS && memRoot == "/" }
 
-// readLimit is a cgroup memory limit file's bytes; "max", a file not
-// there or not read, is none.
-func readLimit(path string) (int64, bool) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return 0, false
-	}
-	n, err := strconv.ParseInt(strings.TrimSpace(string(b)), 10, 64)
-	if err != nil || n <= 0 {
-		return 0, false
-	}
-	return n, true
-}
+// memLimit is the memory magpie's processes may use (proc.MemLimitAt).
+func memLimit(goos, root string) (int64, string) { return proc.MemLimitAt(goos, root) }
 
 // take waits for room for one Claude Code process, what naming it in the
 // log, and gives the func that frees it once the process has ended; left
@@ -251,7 +185,7 @@ func (c *claudeRoomT) take(ctx context.Context, what string) (func(left bool), e
 		select {
 		case <-freed:
 		case <-time.After(roomLook):
-			// a run parked since before comes to have waited parkLongest
+			// a run parked since before comes to have waited roomParkLongest
 		case <-deadline:
 			log.Printf("claude: %s found no room in %s", what, claudeRoomWait)
 			return nil, &claudeFull{live: live, most: most, why: why, waited: claudeRoomWait}
@@ -272,6 +206,19 @@ func (c *claudeRoomT) leave() {
 // roomLook is how often an ask waiting for room looks again for a run to
 // let go, unasked.
 var roomLook = 5 * time.Second
+
+// roomParkLongest is how long a run waiting on its caller's tool results
+// is kept while an ask waits for room: less than claudeRoomWait, so an ask
+// can have it. A lead conversation waits on its parallel subagents' Task
+// calls for as long as they work, and each subagent is a conversation of
+// its own that needs a Claude Code: kept until parkLongest (5 minutes),
+// the lead held a place while its subagents waited 2 minutes for one and
+// were answered 503 ("4 Claude Code processes are running … none ended
+// within 2m0s", Wing8Aqua on X, a 768 MiB magpie.service). Let go, the
+// lead's results go to a new run told the whole conversation, as past
+// parkLongest; a tool that answers within the minute (a read, a command)
+// keeps its run.
+var roomParkLongest = time.Minute
 
 // nudge has the asks waiting for room look again: a run has come to wait
 // for its next turn.
@@ -299,14 +246,16 @@ func (c *claudeRoomT) release(left bool) {
 // letGoForRoom lets go of one run for room, of any bridge: the one idle
 // longest, its session shelved for its conversation's next turn as when
 // more than idleMost wait, else the one waiting longest on tool results
-// past parkLongest. It says whether it found one. Busy runs, and those
-// waiting on tool calls made recently, are kept.
+// past roomParkLongest (parkLongest when that is shorter). It says whether
+// it found one. Busy runs, and those waiting on tool calls made recently,
+// are kept.
 func letGoForRoom(most int) bool {
 	var idle, parked *subscriptionRun
 	var parkedAt time.Time
 	var idleBridge *subscriptionBridge
 	var idleKey string
 	now := time.Now()
+	parkMost := min(parkLongest, roomParkLongest)
 	bridges.Range(func(k, _ any) bool {
 		b := k.(*subscriptionBridge)
 		b.mu.Lock()
@@ -319,7 +268,7 @@ func letGoForRoom(most int) bool {
 			run.mu.Lock()
 			at, closed, killed := run.parkedAt, run.closed, run.killed
 			run.mu.Unlock()
-			if !closed && !killed && !at.IsZero() && now.Sub(at) >= parkLongest && (parked == nil || at.Before(parkedAt)) {
+			if !closed && !killed && !at.IsZero() && now.Sub(at) >= parkMost && (parked == nil || at.Before(parkedAt)) {
 				parked, parkedAt = run, at
 			}
 		}
@@ -334,7 +283,7 @@ func letGoForRoom(most int) bool {
 			b.mu.Unlock()
 			return true // taken meanwhile: the room is looked at again
 		}
-		b.shelve(idle)
+		b.shelve(idle, false)
 		delete(b.idle, idleKey)
 		if idle.idleKey == idleKey {
 			idle.idleKey = ""

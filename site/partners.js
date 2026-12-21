@@ -25,6 +25,17 @@
 //   langs      the app languages it is listed in (["zh"]); none is all
 //   from, until  RFC 3339 times bounding when it is listed (the paid term)
 //
+// A partner whose product is a plugin, not a model endpoint, is listed at
+// the top of the Plugins page's Discover instead of in the add sheet:
+//
+//   plugin     its npm package's name ("@acme/magpie-notes"), with no
+//              version; it has no chat, responses, anthropic, regions or
+//              keysUrl. id, name, iconUrl, notes, langs, website, from and
+//              until are as above.
+//
+// At most 12 of each kind are listed. An app from before plugin partners
+// leaves them out, as entries with no endpoint.
+//
 // Every URL is https. An entry that breaks a rule is left out by the app.
 //
 // The app gets keysUrl and website (a region's too) as usemagpie.ai/go/…
@@ -48,10 +59,10 @@ export const PARTNERS = [
     website: "https://www.kimi.com/code?aff=magpie",
     iconUrl: "https://usemagpie.ai/img/partner-kimi.png",
     notes: {
-      en: "One subscription, one K3 quota shared by every agent",
+      en: "One plan, one K3 quota for every agent",
       zh: "一份订阅，所有 agent 共享 K3 额度",
       "zh-TW": "一份訂閱，所有 agent 共享 K3 額度",
-      ja: "1つのサブスクリプションで、すべての agent が K3 の枠を共有",
+      ja: "1つのプランで、全 agent が K3 枠を共有",
       de: "Ein Abo, ein K3-Kontingent für alle Agents",
     },
     from: "2026-10-23T00:00:00+08:00",
@@ -60,23 +71,23 @@ export const PARTNERS = [
     id: "apikeyfan",
     name: "APIKEY.FAN",
     regions: [
-      { id: "main", name: "Default", chat: "https://api.apikey.fan/v1", responses: "https://api.apikey.fan/v1", anthropic: "https://api.apikey.fan" },
-      { id: "slb", name: "Direct", chat: "https://slb.apikey.fan/v1", responses: "https://slb.apikey.fan/v1", anthropic: "https://slb.apikey.fan" },
+      { id: "main", name: "Default", chat: "https://ai.api.tm/v1", responses: "https://ai.api.tm/v1", anthropic: "https://ai.api.tm" },
+      { id: "slb", name: "Direct", chat: "https://slb.api.tm/v1", responses: "https://slb.api.tm/v1", anthropic: "https://slb.api.tm" },
     ],
-    chat: "https://api.apikey.fan/v1",
-    responses: "https://api.apikey.fan/v1",
-    anthropic: "https://api.apikey.fan",
+    chat: "https://ai.api.tm/v1",
+    responses: "https://ai.api.tm/v1",
+    anthropic: "https://ai.api.tm",
     keysUrl: "https://apikey.fan/?aff=magpie",
     website: "https://apikey.fan/?aff=magpie",
     iconUrl: "https://usemagpie.ai/img/partner-apikeyfan.png",
     notes: {
-      en: "Enterprise-grade AI API gateway to the world's leading models",
-      zh: "企业级 AI 中转站，连接全球主流大模型",
-      "zh-TW": "企業級 AI 中轉站，連接全球主流大模型",
+      en: "Enterprise AI relay to the top models",
+      zh: "企业级 AI 中转，直连全球主流模型",
+      "zh-TW": "企業級 AI 中轉，直連全球主流模型",
     },
     langs: ["zh", "en"],
     from: "2026-10-24T00:00:00+08:00",
-    until: "2026-11-24T00:00:00+08:00",
+    until: "2027-01-24T00:00:00+08:00",
   },
   {
     id: "wandapi",
@@ -88,61 +99,93 @@ export const PARTNERS = [
     website: "https://wandapi.ai",
     iconUrl: "https://usemagpie.ai/img/partner-wandapi.png",
     notes: {
-      en: "Enterprise-grade AI gateway, seamless access to global AI models",
-      zh: "企业级 AI 网关，畅连全球 AI 大模型",
-      "zh-TW": "企業級 AI 閘道，暢連全球 AI 大模型",
+      en: "Enterprise AI gateway to global models",
+      zh: "企业级 AI 网关，畅连全球大模型",
+      "zh-TW": "企業級 AI 閘道，暢連全球大模型",
     },
     from: "2026-10-25T00:00:00+08:00",
-    until: "2026-11-25T00:00:00+08:00",
+    until: "2026-12-25T00:00:00+08:00",
   },
   {
     id: "corecode",
     name: "CoreCode",
+    chat: "https://corecode.live/v1",
+    responses: "https://corecode.live/v1",
     anthropic: "https://corecode.live",
-    keysUrl: "https://corecode.live/keys",
-    website: "https://corecode.live/",
+    keysUrl: "https://corecode.live/keys?ref=magpie",
+    website: "https://corecode.live/?ref=magpie",
     iconUrl: "https://usemagpie.ai/img/partner-corecode.png",
+    searches: true,
     notes: {
-      en: "Full-strength Claude, undiluted",
-      zh: "纯血 Claude，一滴不掺",
-      "zh-TW": "純血 Claude，一滴不摻",
+      en: "High caching full-strength Claude. Get $3 free",
+      zh: "高缓存满血 Claude，可开票，注册送 $3",
+      "zh-TW": "高緩存滿血 Claude，可開票，註冊送 $3",
     },
     from: "2026-10-26T00:00:00+08:00",
-    until: "2026-11-26T00:00:00+08:00",
+    until: "2026-12-26T00:00:00+08:00",
   },
   {
     id: "sidrune",
     name: "Sidrune AI",
-    chat: "https://sidrune.ai/v1",
-    responses: "https://sidrune.ai/v1",
-    anthropic: "https://sidrune.ai",
-    keysUrl: "https://sidrune.ai/register",
-    website: "https://sidrune.ai/",
+    regions: [
+      { id: "cn", name: "China", chat: "https://cn.sidrune.ai/v1", responses: "https://cn.sidrune.ai/v1", anthropic: "https://cn.sidrune.ai", keysUrl: "https://cn.sidrune.ai/register?source=github&campaign=github_2612_magpie", website: "https://cn.sidrune.ai/register?source=github&campaign=github_2612_magpie" },
+      { id: "global", name: "Global", chat: "https://global.sidrune.ai/v1", responses: "https://global.sidrune.ai/v1", anthropic: "https://global.sidrune.ai", keysUrl: "https://global.sidrune.ai/register", website: "https://global.sidrune.ai/" },
+    ],
+    keysUrl: "https://cn.sidrune.ai/register?source=github&campaign=github_2612_magpie",
+    website: "https://cn.sidrune.ai/register?source=github&campaign=github_2612_magpie",
     iconUrl: "https://usemagpie.ai/img/partner-sidrune.png",
     notes: {
-      en: "Reliable full-power Cloud from 15% of list; invoicing.",
-      zh: "低至1.5折，稳定使用满血 Cloud，可开发票。",
-      "zh-TW": "低至1.5折，穩定使用滿血 Cloud，可開發票。",
+      en: "Claude at 85% off",
+      zh: "满血 Claude 低至 1.5 折，中国区注册送 $3",
+      "zh-TW": "滿血 Claude 低至 1.5 折，中國區註冊送 $3",
     },
     langs: ["zh", "en"],
     from: "2026-10-26T00:00:00+08:00",
-    until: "2026-11-26T00:00:00+08:00",
+    until: "2026-12-26T00:00:00+08:00",
   },
   {
     id: "fastai",
     name: "FastAIToken",
-    chat: "https://api.fastaitoken.com/v1",
-    responses: "https://api.fastaitoken.com/v1",
-    anthropic: "https://api.fastaitoken.com",
+    chat: "https://www.fastaitoken.com/v1",
+    responses: "https://www.fastaitoken.com/v1",
+    anthropic: "https://www.fastaitoken.com",
     keysUrl: "https://www.fastaitoken.com/register?aff=MAGPIE&utm=soft",
     website: "https://www.fastaitoken.com/register?aff=MAGPIE&utm=soft",
     iconUrl: "https://usemagpie.ai/img/partner-fastai.png",
     notes: {
-      en: "One-stop access to Claude, GPT and DeepSeek, from 6% of list price",
-      zh: "Claude / GPT / Deepseek 一站式接入方案，最低0.6折，支持对公",
-      "zh-TW": "Claude / GPT / Deepseek 一站式接入方案，最低0.6折，支援對公",
+      en: "Claude, GPT, DeepSeek from 6% of list",
+      zh: "低至 0.6 折，Claude/GPT/DeepSeek 全有",
+      "zh-TW": "低至 0.6 折，Claude/GPT/DeepSeek 全有",
     },
     from: "2026-10-26T00:00:00+08:00",
-    until: "2026-11-26T00:00:00+08:00",
+    until: "2026-12-26T00:00:00+08:00",
+  },
+  {
+    id: "gray",
+    name: "Gray",
+    plugin: "@gray-ai/magpie",
+    website: "https://gray.ai",
+    iconUrl: "https://usemagpie.ai/img/partner-gray.svg",
+    notes: {
+      en: "Lower-cost frontier models, verifiable privacy",
+      zh: "一站式保真、隐私、省钱的主流模型通道",
+      "zh-TW": "一站式保真、隱私、省錢的主流模型通道",
+    },
+    from: "2026-12-18T00:00:00+08:00",
+    until: "2027-03-19T00:00:00+08:00",
+  },
+  {
+    id: "simular",
+    name: "box by Simular",
+    plugin: "@simular-ai/tools-simular-box",
+    website: "https://box.simular.ai/?utm_source=magpie&utm_medium=plugin",
+    iconUrl: "https://usemagpie.ai/img/partner-simular.svg",
+    notes: {
+      en: "Give your agents a computer",
+      zh: "给你的智能体一台电脑",
+      "zh-TW": "給你的智能體一台電腦",
+    },
+    from: "2026-12-18T00:00:00+08:00",
+    until: "2027-01-19T00:00:00+08:00",
   },
 ];

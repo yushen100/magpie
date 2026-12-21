@@ -3,11 +3,16 @@ package plugin
 import (
 	"context"
 	"encoding/json"
-	"os"
+	"math"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/yetone/magpie/internal/gwmw"
+
+	"github.com/yetone/magpie/internal/filememo"
 )
 
 // Gateway is the asynchronous request-hook entry a package runs in Bun:
@@ -16,7 +21,7 @@ import (
 // I/O and observe the completed exchange; the names never overlap, so one
 // file is never loaded as both.
 func Gateway(target string) string {
-	st, err := os.Stat(target)
+	st, err := statAt(target, target)
 	if err != nil {
 		return ""
 	}
@@ -35,7 +40,7 @@ func Gateway(target string) string {
 			Hooks string `json:"hooks"`
 		} `json:"magpie"`
 	}
-	b, err := os.ReadFile(filepath.Join(target, "package.json"))
+	b, err := readAt(target, filepath.Join(target, "package.json"))
 	if err != nil || json.Unmarshal(b, &pkg) != nil || strings.TrimSpace(pkg.Magpie.Hooks) == "" {
 		return ""
 	}
@@ -48,7 +53,7 @@ func GatewayOnly(target string) bool {
 	if Gateway(target) == "" {
 		return false
 	}
-	st, err := os.Stat(target)
+	st, err := statAt(target, target)
 	if err != nil {
 		return false
 	}
@@ -59,15 +64,15 @@ func GatewayOnly(target string) bool {
 		Main    string
 		Exports json.RawMessage
 	}
-	b, err := os.ReadFile(filepath.Join(target, "package.json"))
-	if err != nil || json.Unmarshal(b, &pkg) != nil || pkg.Main != "" || len(pkg.Exports) != 0 {
+	b, err := readAt(target, filepath.Join(target, "package.json"))
+	if err != nil || json.Unmarshal(b, &pkg) != nil || hasHostEntry(pkg.Main, pkg.Exports) {
 		return false
 	}
 	if file, _ := Agent(target); file != "" {
 		return false
 	}
 	for _, name := range []string{"index.ts", "index.tsx", "index.js", "index.mjs", "index.cjs"} {
-		if _, err := os.Stat(filepath.Join(target, name)); err == nil {
+		if _, err := statAt(target, filepath.Join(target, name)); err == nil {
 			return false
 		}
 	}
@@ -77,7 +82,7 @@ func GatewayOnly(target string) bool {
 // GatewayContext contains only the request identity and text, never its
 // authorization headers. Empty fields mean the agent supplied no identity.
 type GatewayContext struct {
-	Origin   string `json:"origin"` // local, remote, or gateway-key; empty means unknown
+	Origin   string `json:"origin"` // local, remote, magpie-key or gateway-key; empty means unknown
 	Protocol string `json:"protocol"`
 	Model    string `json:"model"`
 	Stream   bool   `json:"stream"`
@@ -86,6 +91,27 @@ type GatewayContext struct {
 	Session  string `json:"session"`
 	Cwd      string `json:"cwd"`
 	Query    string `json:"query"`
+	// Kind is "subagent" for a request an agent's subagent made, as the
+	// client says it (Claude Code's x-claude-code-agent-id, Codex's
+	// x-openai-subagent), and "" for any other: the main conversation,
+	// and a client that doesn't say. Per request, never per session.
+	Kind string `json:"kind"`
+	// Caller is the agent the request came from, through any magpies that
+	// passed it on (gwmw.Caller, chat.headers' input.caller); nil, and
+	// absent from ctx, when no agent is known. Agent stays agentOf's.
+	Caller *gwmw.Caller `json:"caller,omitempty"`
+	// Key is the gateway key the request authenticated with, as Gateway
+	// keys lists it: its id and its name, never its secret. nil, and
+	// absent from ctx, for a request with no key (plugins#1772: a plugin
+	// that leaves one key's requests alone).
+	Key *GatewayKey `json:"key,omitempty"`
+}
+
+// GatewayKey names a gateway key to a hook: its id and its name, never its
+// secret.
+type GatewayKey struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
 }
 
 // GatewayState is aggregate diagnostics for this host's lifetime. Outcomes
@@ -122,19 +148,101 @@ func GatewayStates(ctx context.Context) map[string]GatewayState {
 }
 
 // HasGateway avoids starting Bun for users who have no asynchronous hooks.
+// Every request asks it, so the plugins are looked at once a second, and at
+// once after magpie wrote a file of its own (filememo.Gen): reading
+// plugins.json and each plugin's package.json took ~1ms a request with 12
+// plugins on Windows (#3725).
 func HasGateway() bool {
+	return gatewayLook().on
+}
+
+// gatewayLook is HasGateway's look at the plugins, with the hooks' budget.
+func gatewayLook() *gatewaySeen {
+	now, g, list := time.Now().UnixNano(), filememo.Gen(), listPath()
+	if c := hasGateway.Load(); c != nil && c.gen == g && c.list == list && now < c.until {
+		return c
+	}
+	var each []time.Duration
 	for _, e := range Load().Plugins {
 		if !e.Off && Gateway(Target(e.Spec)) != "" {
-			return true
+			each = append(each, gatewayTimeout(e.Options))
 		}
 	}
-	return false
+	c := &gatewaySeen{on: len(each) > 0, budget: gatewayBudget(each), gen: g, list: list, until: now + int64(time.Second)}
+	hasGateway.Store(c)
+	return c
 }
+
+// gatewaySeen is HasGateway's last look: for the plugins.json at list,
+// while filememo's generation is gen, until until (UnixNano). budget is
+// the hook chain's, as the host reckons it.
+type gatewaySeen struct {
+	on     bool
+	budget time.Duration
+	gen    uint64
+	list   string
+	until  int64
+}
+
+// gatewayTimeout is a hook's own timeout, as host.js's gatewayTimeout
+// reckons it: gatewayTimeoutMs, a whole number clamped to 100–30000 ms, or
+// one second when it isn't one.
+func gatewayTimeout(opts map[string]any) time.Duration {
+	var ms float64
+	switch v := opts["gatewayTimeoutMs"].(type) {
+	case float64:
+		ms = v
+	case int:
+		ms = float64(v)
+	case int64:
+		ms = float64(v)
+	case json.Number:
+		f, err := v.Float64()
+		if err != nil {
+			return time.Second
+		}
+		ms = f
+	default:
+		return time.Second
+	}
+	if math.IsNaN(ms) || ms != math.Trunc(ms) {
+		return time.Second
+	}
+	return time.Duration(min(30000, max(100, ms))) * time.Millisecond
+}
+
+// gatewayBudget is the hook chain's budget, as host.js's gatewayBudget
+// reckons it: the hooks' timeouts summed within 2–10 seconds, or the
+// longest one's when that is longer (#5890).
+func gatewayBudget(each []time.Duration) time.Duration {
+	var sum, most time.Duration
+	for _, d := range each {
+		sum += d
+		most = max(most, d)
+	}
+	return max(min(10*time.Second, max(2*time.Second, sum)), most)
+}
+
+// gatewayStart bounds starting the host (or waiting for one already
+// starting) before a hook RPC, whatever the hooks' budget.
+const gatewayStart = 11 * time.Second
+
+// gatewayWait bounds a hook RPC: the chain's budget and a second for the
+// host's answer, never less than the eleven seconds it always had.
+func gatewayWait() time.Duration {
+	return max(gatewayStart, gatewayLook().budget+time.Second)
+}
+
+var hasGateway atomic.Pointer[gatewaySeen]
 
 // GatewayRun belongs to the host that began it, even if the plugin list changes
 // before the response. Close releases its private state and cancels active I/O.
 type GatewayRun struct {
 	Body json.RawMessage
+	// Quiet: no hook of the run has an onResponse, so the reply is never
+	// sent to the host and the caller needn't keep it. Finish only closes
+	// the run.
+	Quiet bool
 
 	h        *host
 	id       string
@@ -150,42 +258,57 @@ func GatewayBegin(ctx context.Context, body []byte, info GatewayContext) *Gatewa
 	if !HasGateway() {
 		return nil
 	}
-	start, cancel := context.WithTimeout(ctx, 11*time.Second)
-	defer cancel()
+	// Starting the host (or waiting for one starting) is bounded by the
+	// eleven seconds it always had, and the hooks' RPC then by their budget
+	// and a second. The RPC's wait starts once the host has started: the
+	// host's chain counts its budget from when it has the request, so a
+	// wait that counted the start too gave up while the chain still had
+	// time, and a first request after a slow start lost every hook's
+	// change, the ones done in time too (#7379).
+	start, cancelStart := context.WithTimeout(ctx, gatewayStart)
+	defer cancelStart()
 	checkList()
 	// Provider discovery may already be starting the shared host. Wait within
 	// the same hook budget rather than skipping recall on the first request.
-	wait := time.NewTicker(10 * time.Millisecond)
-	defer wait.Stop()
-	for !hostMu.TryLock() {
-		select {
-		case <-start.Done():
-			return nil
-		case <-wait.C:
-		}
-	}
-	if start.Err() != nil {
-		hostMu.Unlock()
-		return nil
-	}
-	h, err := getLocked(start)
-	hostMu.Unlock()
-	if err != nil || start.Err() != nil {
-		return nil
-	}
 	var out struct {
-		ID    string          `json:"id"`
-		Token string          `json:"token"`
-		Body  json.RawMessage `json:"body"`
+		ID        string          `json:"id"`
+		Token     string          `json:"token"`
+		Unchanged bool            `json:"unchanged"`
+		Quiet     bool            `json:"quiet"`
+		Body      json.RawMessage `json:"body"`
 	}
-	err = h.call(start, "gatewayRequest", map[string]any{"operation": "begin", "body": json.RawMessage(body), "context": info}, &out)
-	if err != nil || out.ID == "" || out.Token == "" || len(out.Body) == 0 || out.Body[0] != '{' || !json.Valid(out.Body) {
+	params := newParams(len(body))
+	if !params.raw("body", body) {
+		return nil
+	}
+	line, err := params.with(map[string]any{"operation": "begin", "context": info})
+	if err != nil {
+		return nil
+	}
+	var h *host
+	err = onHost(func() (*host, error) { return gatewayHost(start) }, func(got *host) error {
+		h = got
+		total, cancel := context.WithTimeout(ctx, gatewayWait())
+		defer cancel()
+		return h.call(total, "gatewayRequest", line, &out)
+	})
+	if err != nil || out.ID == "" || out.Token == "" {
+		return nil
+	}
+	if out.Unchanged {
+		// every hook left the request as it came, so the host sent back the
+		// run's identity only (#5699): the body is the caller's own bytes, as
+		// with no hook at all, and a request too big for one line of the
+		// host's no longer kills the host every plugin shares
+		return &GatewayRun{Body: body, Quiet: out.Quiet, h: h, id: out.ID, token: out.Token}
+	}
+	if len(out.Body) == 0 || out.Body[0] != '{' || !json.Valid(out.Body) {
 		return nil
 	}
 	// the run ends when its owner finishes or closes it, never when the
 	// client goes: Codex hangs up on response.completed, and the reply it
 	// got is still the exchange to observe
-	return &GatewayRun{Body: out.Body, h: h, id: out.ID, token: out.Token}
+	return &GatewayRun{Body: out.Body, Quiet: out.Quiet, h: h, id: out.ID, token: out.Token}
 }
 
 // Finish schedules a bounded completion notification without waiting for it.
@@ -202,16 +325,38 @@ func (r *GatewayRun) Finish(ctx context.Context, reply json.RawMessage, success 
 	}
 	r.finished, r.closed = true, true
 	r.mu.Unlock()
-	if !json.Valid(reply) {
-		reply = json.RawMessage("null")
+	wait := gatewayWait()
+	if r.Quiet {
+		// no hook reads the reply: the run is only closed, without the
+		// reply and request compacted into a line the host would parse
+		// for nothing
+		go func() {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wait)
+			defer cancel()
+			_ = r.h.call(ctx, "gatewayRequest", map[string]any{"operation": "close", "id": r.id, "token": r.token}, nil)
+		}()
+		return
+	}
+	// the reply and request are compacted into the call's params here,
+	// which is the copy the call needs of the caller's bytes
+	size := len(reply)
+	if len(request) != 0 {
+		size += len(request[0])
+	}
+	b := newParams(size)
+	if len(reply) == 0 || !b.raw("reply", reply) {
+		b.raw("reply", []byte("null"))
 		success = false
 	}
-	params := map[string]any{"operation": "finish", "id": r.id, "token": r.token, "reply": append(json.RawMessage(nil), reply...), "success": success}
-	if len(request) != 0 && json.Valid(request[0]) {
-		params["request"] = append(json.RawMessage(nil), request[0]...)
+	if len(request) != 0 && len(request[0]) != 0 {
+		b.raw("request", request[0])
+	}
+	params, err := b.with(map[string]any{"operation": "finish", "id": r.id, "token": r.token, "success": success})
+	if err != nil {
+		return
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 11*time.Second)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wait)
 		defer cancel()
 		_ = r.h.call(ctx, "gatewayRequest", params, nil)
 	}()
@@ -232,4 +377,58 @@ func (r *GatewayRun) Close() {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	_ = r.h.call(ctx, "gatewayRequest", map[string]any{"operation": "close", "id": r.id, "token": r.token}, nil)
+}
+
+// SignInEvent is a subscription account that has to be signed in again
+// (State "signed-out"), or whose sign-in ends at EndsAt (State "ending",
+// Claude's), as magpie's own sign-in alert tells it. Account is the
+// account's label as the Providers page shows it; no token, mark or
+// vendor text is sent.
+type SignInEvent struct {
+	Provider     string     `json:"provider"`
+	ProviderName string     `json:"providerName"`
+	Account      string     `json:"account"`
+	State        string     `json:"state"`
+	EndsAt       *time.Time `json:"endsAt,omitempty"`
+}
+
+// GatewaySignIn hands ev to every request hook's onSignIn, without waiting
+// for them: the host is started if it isn't, within the request hooks'
+// eleven seconds, and the hooks then have their budget, as in GatewayBegin.
+// Nothing is done for a user with no hooks.
+func GatewaySignIn(ctx context.Context, ev SignInEvent) {
+	if !HasGateway() {
+		return
+	}
+	total := gatewayWait()
+	go func() {
+		ctx := context.WithoutCancel(ctx)
+		start, cancelStart := context.WithTimeout(ctx, gatewayStart)
+		defer cancelStart()
+		checkList()
+		_ = onHost(func() (*host, error) { return gatewayHost(start) }, func(h *host) error {
+			// the hooks' budget starts once the host has started (#7379)
+			ctx, cancel := context.WithTimeout(ctx, total)
+			defer cancel()
+			return h.call(ctx, "gatewayRequest", map[string]any{"operation": "signIn", "event": ev}, nil)
+		})
+	}()
+}
+
+// gatewayHost is the host a gateway hook goes to, started (or waited for,
+// when provider discovery is starting it) within start.
+func gatewayHost(start context.Context) (*host, error) {
+	if err := hostMu.LockCtx(start); err != nil {
+		return nil, err
+	}
+	if err := start.Err(); err != nil {
+		hostMu.Unlock()
+		return nil, err
+	}
+	h, err := getLocked(start)
+	hostMu.Unlock()
+	if err == nil {
+		err = start.Err()
+	}
+	return h, err
 }

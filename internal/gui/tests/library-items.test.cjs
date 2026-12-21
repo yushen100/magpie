@@ -1,7 +1,8 @@
 // Run with Node's test runner and Playwright on the module path; see README.md.
 // The Library's items, three reports: #257, a skill with a long name, link
-// and description kept inside its row ("linked from" on one line, the row's
-// name not pushed out of it), light and dark, wide and narrow; what the last
+// and description kept inside its row (the row's name not pushed out of
+// it) and its sheet ("linked from" on one line: the source line is there
+// since YujunT46308 on X, and a line of the row's tooltip), light and dark, wide and narrow; what the last
 // change couldn't write listed above the tabs' content — which agent, what,
 // why — Try again posting all/sync with nothing moved, and a chip's write
 // changing the list in place, the row clicked where it was; and an agent's
@@ -46,6 +47,7 @@ function server(lang, theme, posts, opts = {}) {
     if (url.pathname === "/wails/runtime.js") return route.fulfill({ contentType: "text/javascript", body: "export const Window = {};" });
     if (url.pathname === "/api/state") return route.fulfill({ json: { agents: [], profiles: [], settings: { lang, theme } } });
     if (url.pathname === "/api/library") return route.fulfill({ json: { ...base(), problems } });
+    if (url.pathname === "/api/library/skill") return route.fulfill({ json: { file: "SKILL.md", files: ["SKILL.md"], text: "# x\n", path: `${HOME}/.magpie/library/skills/x` } });
     if (url.pathname === "/api/library/all/sync") {
       posts.push(url.pathname);
       return route.fulfill({ json: { ...base(), result: { changed: ["claude"], problems: [] } } });
@@ -100,9 +102,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     });
     const open = async (lang, { theme = "light", width = 980, posts = [], flaky = false } = {}) => {
       const ctx = await browser.newContext({ viewport: { width, height: 700 }, colorScheme: theme });
-      await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); } catch {} });
+      await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); localStorage.setItem("magpie.skillPart", "library"); localStorage.setItem("magpie.mcpPart", "servers"); } catch {} });
       const page = await ctx.newPage();
       page.setDefaultTimeout(5000);
+      page.setDefaultNavigationTimeout(60000);
       page.on("pageerror", (e) => errors.push(e.message));
       // only the page's own address: a blob: URL (the grey copies) is left alone
       await page.route("http://magpie.test/**", server(lang, theme, posts, { flaky }));
@@ -137,11 +140,26 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await t.test(lang + ": long names, links and descriptions stay in their rows", async () => {
         for (const theme of ["light", "dark"]) for (const width of [980, 560]) {
           const page = await open(lang, { theme, width });
-          const long = page.locator("#view-library .lib-row").filter({ hasText: LONG });
+          const long = page.locator("#view-library .lib-row:not(.lib-hub)").filter({ hasText: LONG });
           await long.waitFor();
           assert.deepEqual(await fits(page), [], `${theme}, ${width}px`);
-          const label = long.locator(".lib-src > span");
-          assert.equal(await label.textContent(), lang === "zh" ? "链接自" : "linked from");
+          const from = lang === "zh" ? "链接自" : "linked from";
+          assert.equal((await long.getAttribute("title")).split("\n")[1], from + " " + skills[0].source);
+          // its sheet: the label on one line, the path inside the sheet
+          // it starts below the fold at 560px, and a click scrolled to it
+          // could land on another row while the list redrew (WebKit, under
+          // load); this is about the sheet, so the row gets its click as is
+          await long.locator(".name").dispatchEvent("click");
+          const sheet = page.locator("#modal .lib-skillfile");
+          await sheet.locator(".lib-mdview").waitFor();
+          const label = sheet.locator(".lib-skillsrc > span");
+          assert.equal(await label.textContent(), from);
+          assert.deepEqual(await sheet.evaluate((ed) => {
+            const bad = [], r = ed.getBoundingClientRect(), label = ed.querySelector(".lib-skillsrc > span");
+            for (const e of ed.querySelectorAll(".lib-skillsrc, .lib-skillsrc > *")) if (e.getBoundingClientRect().right > r.right + 0.5) bad.push(e.className + " outside the sheet");
+            if (label.getBoundingClientRect().height > parseFloat(getComputedStyle(label).lineHeight || "16") * 1.5 + 2) bad.push("its label wraps");
+            return bad;
+          }), [], `the sheet, ${theme}, ${width}px`);
           await page.close();
         }
       });
@@ -168,7 +186,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.deepEqual(await card.locator(".lib-problems-away button").allTextContents(), words[lang].instrAway);
         assert.equal(await page.locator("#view-library .lib-tabs .opt.on").textContent(), lang === "zh" ? "指令" : "Instructions");
         assert.equal(await page.evaluate(() => document.querySelector("#view-library").scrollTop), top0);
-        await page.locator(":is(#view-library .lib-tabs .opt, .nav-s):visible").nth(2).click();
+        await page.locator(":is(#view-library .lib-tabs .opt, .nav-s):visible").nth(3).click();
         await page.locator("#view-library .lib-body:not(.lib-skel) .lib-row").first().waitFor();
 
         const again = card.getByRole("button", { name: words[lang].again });
@@ -190,8 +208,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await page.mouse.wheel(0, 600);
         await page.waitForFunction(() => document.querySelector("#view-library").scrollTop > 400);
         await page.waitForTimeout(300);
-        const name = await page.evaluate(() => [...document.querySelectorAll("#view-library .lib-row")].find((r) => { const b = r.getBoundingClientRect(); return /^s\d\d$/.test(r.querySelector(".name").textContent) && b.top > 250 && b.bottom < 600; }).querySelector(".name").textContent);
-        const row = page.locator("#view-library .lib-row").filter({ has: page.locator(".name", { hasText: new RegExp("^" + name + "$") }) });
+        const name = await page.evaluate(() => [...document.querySelectorAll("#view-library .lib-row:not(.lib-hub)")].find((r) => { const b = r.getBoundingClientRect(); return /^s\d\d$/.test(r.querySelector(".name").textContent) && b.top > 250 && b.bottom < 600; }).querySelector(".name").textContent);
+        const row = page.locator("#view-library .lib-row:not(.lib-hub)").filter({ has: page.locator(".name", { hasText: new RegExp("^" + name + "$") }) });
         const had = skills.find((s) => s.name === name).agents;
         // the chips fan out under the pointer first, as a reader's hand does
         const b = await row.locator(".lib-agents").boundingBox();

@@ -4,7 +4,12 @@ import (
 	"bytes"
 	"encoding/json"
 	"regexp"
+	"sync"
+	"sync/atomic"
+	"unicode/utf8"
 
+	"github.com/yetone/magpie/internal/capre"
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -35,17 +40,87 @@ const historyToolsRefused = "tools[].history"
 const stubToolDescription = "Called earlier in this conversation; not available now."
 
 // anthropicToolName is a name Anthropic takes for a tool.
-var anthropicToolName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
+var anthropicToolName = capre.MustCompile(`^[a-zA-Z0-9_-]+$`, 128)
 
 // toolsMissing is an upstream refusing tool calls in a request with no
 // tools: Anthropic's "must define tools", Bedrock's "The toolConfig field
 // must be defined when using toolUse and toolResult content blocks", or
 // tools said required beside the calls.
-var toolsMissing = regexp.MustCompile("(?i)must define tools|toolconfig field must be defined|tools?\\W{1,4}(?:param(?:eter)?|field)?\\W{0,4}(?:is |are )?(?:required|must be (?:defined|provided|specified))[^\\n]{0,80}(?:tool_calls?|tool_use|tool_result|toolUse|toolResult|function_call)")
+var toolsMissing = lazyre.New("(?i)must define tools|toolconfig field must be defined|tools?\\W{1,4}(?:param(?:eter)?|field)?\\W{0,4}(?:is |are )?(?:required|must be (?:defined|provided|specified))[^\\n]{0,80}(?:tool_calls?|tool_use|tool_result|toolUse|toolResult|function_call)")
 
 // toolNotDeclared is what follows or leads a tool's name in a refusal of
 // a call to it: not found, not defined, unknown.
 const toolNotDeclared = `(?:not (?:found|defined|declared|provided|offered|available|present|exist|in (?:the )?(?:tools?|request|list))|unknown|undefined|undeclared|does ?n[o']t exist|no such|missing|invalid)`
+
+// historyToolRes keeps a compiled refusal per tool name, for the first
+// historyToolResMax names only: the names come from the client's request,
+// so a cache that kept every one grew for as long as the gateway ran.
+var (
+	historyToolRes  sync.Map // tool name -> *regexp.Regexp
+	historyToolResN atomic.Int32
+)
+
+const historyToolResMax = 256
+
+// containsFoldASCII reports whether b holds sub with ASCII case folding
+// (zero allocation). For non-ASCII sub it returns true so callers fall back
+// to regexp matching with full Unicode folding.
+func containsFoldASCII(b []byte, sub string) bool {
+	if len(sub) == 0 {
+		return true
+	}
+	if len(sub) > len(b) {
+		return false
+	}
+	for i := range len(sub) {
+		if sub[i] >= utf8.RuneSelf {
+			return true
+		}
+	}
+	first := sub[0]
+	if 'A' <= first && first <= 'Z' {
+		first += 'a' - 'A'
+	}
+	upper := first
+	if 'a' <= first && first <= 'z' {
+		upper = first - 'a' + 'A'
+	}
+	for len(b) >= len(sub) {
+		lim := b[:len(b)-len(sub)+1]
+		i := bytes.IndexByte(lim, first)
+		if upper != first {
+			ulim := lim
+			if i >= 0 {
+				ulim = lim[:i]
+			}
+			if k := bytes.IndexByte(ulim, upper); k >= 0 {
+				i = k
+			}
+		}
+		if i < 0 {
+			return false
+		}
+		match := true
+		for j := 1; j < len(sub); j++ {
+			cb, cs := b[i+j], sub[j]
+			if 'A' <= cb && cb <= 'Z' {
+				cb += 'a' - 'A'
+			}
+			if 'A' <= cs && cs <= 'Z' {
+				cs += 'a' - 'A'
+			}
+			if cb != cs {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+		b = b[i+1:]
+	}
+	return false
+}
 
 // refusesHistoryTools reports whether b, a 4xx body, refuses a history
 // call to one of names, the tools the history called that the request
@@ -55,10 +130,27 @@ func refusesHistoryTools(b []byte, names []string, toolless bool) bool {
 		return true
 	}
 	for _, n := range names {
-		q := regexp.QuoteMeta(n)
-		name := `(?:^|[^A-Za-z0-9_.-])` + q + `(?:$|[^A-Za-z0-9_-])`
-		re, err := regexp.Compile(`(?i)` + toolNotDeclared + `[^\n{}]{0,80}?` + name + `|` + name + `[^\n{}]{0,80}?` + toolNotDeclared)
-		if err == nil && re.Match(b) {
+		if !containsFoldASCII(b, n) {
+			continue
+		}
+		var re *regexp.Regexp
+		if v, ok := historyToolRes.Load(n); ok {
+			re = v.(*regexp.Regexp)
+		} else {
+			q := regexp.QuoteMeta(n)
+			name := `(?:^|[^A-Za-z0-9_.-])` + q + `(?:$|[^A-Za-z0-9_-])`
+			var err error
+			re, err = regexp.Compile(`(?i)` + toolNotDeclared + `[^\n{}]{0,80}?` + name + `|` + name + `[^\n{}]{0,80}?` + toolNotDeclared)
+			if err != nil {
+				continue
+			}
+			if historyToolResN.Load() < historyToolResMax {
+				if _, had := historyToolRes.LoadOrStore(n, re); !had {
+					historyToolResN.Add(1)
+				}
+			}
+		}
+		if re.Match(b) {
 			return true
 		}
 	}

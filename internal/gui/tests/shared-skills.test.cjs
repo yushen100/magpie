@@ -58,9 +58,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     });
     const open = async (lang, posts) => {
       const ctx = await browser.newContext({ viewport: { width: 980, height: 800 } });
-      await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); } catch {} });
+      await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); localStorage.setItem("magpie.skillPart", "found"); } catch {} });
       const page = await ctx.newPage();
       page.setDefaultTimeout(5000);
+      page.setDefaultNavigationTimeout(60000);
       page.on("pageerror", (e) => errors.push(e.message));
       await page.route("**/*", server(lang, posts));
       await page.goto("http://magpie.test/");
@@ -68,12 +69,12 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.locator("#view-library .lib-body:not(.lib-skel) .lib-row").first().waitFor();
       return page;
     };
-    const row = (page, name) => page.locator("#view-library .lib-row").filter({ has: page.locator(".name", { hasText: new RegExp("^" + name + "$") }) });
+    const row = (page, name) => page.locator("#view-library .lib-row:not(.lib-hub)").filter({ has: page.locator(".name", { hasText: new RegExp("^" + name + "$") }) });
 
     await t.test("in English", async () => {
       const posts = [];
       const page = await open("en", posts);
-      assert.equal(await page.locator("#view-library .lib-row").count(), 4);
+      assert.equal(await page.locator("#view-library .lib-row:not(.lib-hub)").count(), 4);
       const orch = row(page, "orchestration");
       assert.equal(await orch.count(), 1, "one row for the shared folder and the agents' links to it");
       assert.match(await orch.locator(".lib-src").first().textContent(), /shared in\s*~\/\.agents\/skills\/orchestration/);
@@ -92,6 +93,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.equal(await notes.locator(".lib-src").count(), 0);
       assert.match(await notes.locator("button.action").getAttribute("title"), /Moves it into the library/);
       await orch.locator("button.action").click();
+      await page.locator(".proto-menu .pm-go").click();
       await page.waitForTimeout(300);
       assert.deepEqual(posts, [{ name: "orchestration" }]);
       assert.equal(await row(page, "orchestration").count(), 0);

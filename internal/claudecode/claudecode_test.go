@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -11,8 +12,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/yetone/magpie/internal/stall"
 	"github.com/yetone/magpie/internal/testenv"
 )
 
@@ -210,5 +214,100 @@ func TestFindTakesTheMachinesOwnFirst(t *testing.T) {
 	t.Setenv("PATH", own)
 	if p := Find(); p == got || p == "" {
 		t.Errorf("with its own on PATH, Find() = %q, want that one", p)
+	}
+}
+
+// A build download has no bound on the whole (#5572); one whose server
+// goes silent part way is ended by the stall, said as one.
+func TestDownloadThatGoesSilentIsAStall(t *testing.T) {
+	old := downloadStall
+	downloadStall = 100 * time.Millisecond
+	t.Cleanup(func() { downloadStall = old })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "1000")
+		w.Write([]byte("#!/bin/sh\n"))
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	err := download(ctx, Release{URL: srv.URL, Size: 1000, Checksum: "00"}, filepath.Join(t.TempDir(), "claude"), nil)
+	if !errors.Is(err, stall.ErrStalled) || ctx.Err() != nil {
+		t.Fatalf("err = %v, want a stall", err)
+	}
+}
+
+// Two installs of one release at once (KeepCurrent's first look and the
+// download for a Claude account just added, Alex on Discord, in Docker)
+// download it once: they wrote one .part at once, and one rename failed
+// under the other. The second takes the build the first put in place.
+func TestInstallTwiceAtOnceDownloadsOnce(t *testing.T) {
+	const body = "#!/bin/sh\necho 2.1.287 '(Claude Code)'\n"
+	platform := thisPlatform(t)
+	var builds atomic.Int32
+	hit, release := make(chan struct{}, 2), make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/2.1.287/manifest.json":
+			fmt.Fprint(w, manifest(platform, body))
+		case "/2.1.287/" + platform + "/" + exeName(runtime.GOOS):
+			builds.Add(1)
+			hit <- struct{}{}
+			<-release
+			fmt.Fprint(w, body)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	old := Base
+	Base = srv.URL
+	t.Cleanup(func() { Base = old })
+	t.Cleanup(func() { _ = Remove() })
+	r, err := releaseOf(context.Background(), "2.1.287", platform, runtime.GOOS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type got struct {
+		path string
+		err  error
+	}
+	done := make(chan got, 2)
+	go func() { p, err := install(context.Background(), r, nil); done <- got{p, err} }()
+	<-hit
+	go func() { p, err := install(context.Background(), r, nil); done <- got{p, err} }()
+	close(release)
+	a, b := <-done, <-done
+	if a.err != nil || b.err != nil || a.path != b.path {
+		t.Fatalf("installs: %+v, %+v", a, b)
+	}
+	if n := builds.Load(); n != 1 {
+		t.Fatalf("%d downloads of the build, want 1", n)
+	}
+	if got, err := os.ReadFile(a.path); err != nil || string(got) != body {
+		t.Fatalf("kept %q (%v)", got, err)
+	}
+}
+
+// prune keeps a version a process is downloading, under either name.
+func TestPruneKeepsADownloadUnderWay(t *testing.T) {
+	t.Cleanup(func() { _ = Remove() })
+	for v, part := range map[string]string{"2.1.100": ".part", "2.1.101": partSuffix + "4242", "2.1.102": ""} {
+		dir := filepath.Join(Root(), v)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if part != "" {
+			if err := os.WriteFile(filepath.Join(dir, exeName(runtime.GOOS)+part), nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	prune("2.1.200")
+	for v, want := range map[string]bool{"2.1.100": true, "2.1.101": true, "2.1.102": false} {
+		if _, err := os.Stat(filepath.Join(Root(), v)); (err == nil) != want {
+			t.Errorf("%s there: %v, want %v", v, err == nil, want)
+		}
 	}
 }

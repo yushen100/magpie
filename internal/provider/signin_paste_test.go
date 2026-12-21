@@ -88,7 +88,10 @@ func TestCodexSignInFromPastedAddress(t *testing.T) {
 		callbackAddress(t, st, "cx", "not-ours"),
 		strings.Replace(good, "/auth/callback", "/elsewhere", 1),
 		strings.Replace(good, "localhost", "evil.example", 1),
-		"cx",
+		// the code on its own is taken (signin_paste_shapes_test.go), but
+		// not with another sign-in's state, or with words around it
+		"cx#not-ours",
+		"the code is cx",
 		"",
 	} {
 		if err := SubmitSignInCallback(st.ID, bad); err == nil {
@@ -177,6 +180,7 @@ func TestPastedAddressAndCallbackFinishOnce(t *testing.T) {
 // bar doesn't offer it. Claude's is Claude Code's own (signin_claude_test.go);
 // Command Code's, whose key is posted, is its plugin's (TestLoopbackPorts).
 func TestLoopbackSignInsTakePastedAddress(t *testing.T) {
+	t.Cleanup(AntigravityBuiltinForTest()) // the retired built-in route
 	claudeHome(t)
 	fakeCodexTokens(t, nil)
 	for _, agent := range []string{"codex", "gemini", "antigravity"} {

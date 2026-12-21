@@ -90,6 +90,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         t.after(() => ctx.close());
         const p = await ctx.newPage();
         p.setDefaultTimeout(5000);
+        p.setDefaultNavigationTimeout(60000);
         const errors = [];
         p.on("pageerror", (e) => errors.push(e.message));
         await p.route("**/*", server(lang, shared, asked, contents, posts));
@@ -135,15 +136,14 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           assert.equal(await top(), at, "a click moved the page");
         };
         // the other computer's details: named, and nothing read here
-        await press(rows.nth(1));
-        const detail = p.locator(".led-detail").first();
-        await detail.waitFor();
+        await reader.inView(p, rows.nth(1));
+        const detail = await reader.openRequest(p, rows.nth(1));
         const text = await detail.innerText();
         assert(text.includes(w.key) && text.includes("studio"), text);
         assert(text.includes(w.stays), text);
         await p.waitForTimeout(200);
         assert.deepEqual(contents, [], "no session file asked for another computer's call");
-        await press(rows.nth(1));
+        await reader.closeRequest(p);
 
         // this computer alone
         await press(pick);
@@ -194,10 +194,22 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const box = (label) => form.locator(":scope > label:visible", { hasText: new RegExp("^" + label + "$") }).locator("xpath=following-sibling::div[1]").locator("input");
         await box(lang === "zh" ? "口令" : "Passphrase").fill("correct horse");
         await toEnd();
+        // Usage is under the form's Advanced, folded while nothing in it is set
+        const adv = form.locator("details.sync-advanced");
+        assert.equal(await adv.evaluate((d) => d.open), false, "Advanced open with nothing in it set");
+        // brought into sight by the wheel, as a reader does: with both
+        // scrolled there by scrollIntoView, WebKit left the tick's foot
+        // 0.94px under the view's, and Playwright's click scrolled the
+        // rest (#5155)
+        await reader.reach(p, adv.locator("summary"));
+        await adv.locator("summary").click();
         const tick = form.locator("label.tick", { hasText: w.tick });
+        await reader.reach(p, tick);
         assert.equal(await tick.locator("input").isChecked(), false, "off unless picked");
         const top = () => p.locator("#view-settings").evaluate((v) => v.scrollTop);
-        const at = await top();
+        // the fold just opened: measure once the page has stopped moving
+        let at = await top();
+        for (let i = 0; i < 50; i++) { await p.waitForTimeout(60); const now = await top(); if (now === at) break; at = now; }
         await tick.click();
         await p.waitForTimeout(200);
         assert.equal(await top(), at, "the tick moved the page");

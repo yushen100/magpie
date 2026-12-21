@@ -5,17 +5,22 @@
 // again (no ?view=) and reloaded is on Routing, its tab picked, nothing
 // scrolled. A page asked for (?view=, the tray's links) wins over the one
 // kept, Agents too. A page kept that isn't one, or one gateway mode leaves
-// out (Agents, Library), gives way to the first page (Providers there).
+// out (Agents), gives way to the first page (Providers there). A plugin's
+// page, reloaded or kept, comes back once its tab is there, in gateway mode
+// too (chen on Discord: F5 on one in Docker landed on Providers).
 // Chromium and WebKit, 1100 (sidebar) and 420 (header's tabs) wide. No
 // backend: the API is faked.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
+const { recordNavigationErrors } = require("./reader.cjs");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
 
 const assets = path.resolve(__dirname, "../assets");
 const BASE = "http://magpie.test/";
+
+const PAGE = { spec: "/x/alpha", name: "alpha", key: "plugin-alpha", title: "Alpha", reads: [], url: `/_magpie/plugin/${"a".repeat(32)}/alpha.html` };
 
 function server({ web = false, gateway = false } = {}) {
   return async (route) => {
@@ -30,6 +35,9 @@ function server({ web = false, gateway = false } = {}) {
     if (url.pathname === "/api/usage/quotas") return json([]);
     if (url.pathname === "/api/groups") return json({ groups: [], models: [] });
     if (url.pathname === "/api/window/fit") return route.fulfill({ status: 204 });
+    if (url.pathname === "/api/plugin-pages") return json([PAGE]);
+    if (url.pathname === "/api/plugin-panels") return json([]);
+    if (url.pathname.startsWith("/_magpie/")) return route.fulfill({ contentType: "text/html", body: "<!doctype html><p>alpha</p>" });
     if (url.pathname.startsWith("/api/")) return json({});
     const file = path.join(assets, url.pathname === "/" ? "index.html" : url.pathname);
     const contentType = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png" }[path.extname(file)];
@@ -63,8 +71,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const context = await browser.newContext({ viewport: { width, height: 640 }, reducedMotion: "reduce" });
       const page = await context.newPage();
       page.setDefaultTimeout(5000);
+      page.setDefaultNavigationTimeout(60000);
       const errors = [];
-      page.on("pageerror", (e) => errors.push(e.message));
+      recordNavigationErrors(page, engine, errors);
       await page.route("**/*", server());
 
       // first time: Agents, the first page
@@ -99,20 +108,41 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.deepEqual(errors, [], where);
       await context.close();
 
-      // magpie web in gateway mode: Agents and Library aren't there
+      // magpie web in gateway mode: Agents isn't there (the Library is, for
+      // its MCP router)
       const gw = await browser.newContext({ viewport: { width, height: 640 }, reducedMotion: "reduce" });
       const gp = await gw.newPage();
       gp.setDefaultTimeout(5000);
+      gp.setDefaultNavigationTimeout(60000);
       const gerr = [];
-      gp.on("pageerror", (e) => gerr.push(e.message));
+      recordNavigationErrors(gp, engine, gerr);
       await gp.route("**/*", server({ web: true, gateway: true }));
       await open(gp, BASE, "providers", `${where} gateway: first open`);
-      for (const v of ["agents", "library"]) {
+      for (const v of ["agents"]) {
         await keep(gp, v);
         await open(gp, BASE, "providers", `${where} gateway: ${v} kept`);
       }
       await keep(gp, "routing");
       await open(gp, BASE, "routing", `${where} gateway: routing kept`);
+      // a plugin's page: opened, reloaded (F5) and opened again, it comes
+      // back, not Providers
+      const alpha = gp.locator('#nav button[data-view="plugin-alpha"]');
+      const onAlpha = (w) => gp.waitForFunction(() => document.querySelector('#nav button[data-view="plugin-alpha"]')?.classList.contains("on")).then(() => true, () => assert.fail(`${where} gateway: ${w} isn't on the plugin's page`));
+      // its tab sits in the sidebar's Plugins group, folded at 420 wide:
+      // opened as the tab's click opens it
+      await alpha.waitFor({ state: "attached" });
+      await gp.evaluate(() => show("plugin-alpha"));
+      await onAlpha("opened");
+      assert.match(new URL(gp.url()).search, /view=plugin-alpha/, `${where} gateway: the address keeps the plugin's page`);
+      await gp.reload();
+      await onAlpha("reloaded");
+      await gp.goto(BASE);
+      await onAlpha("opened again");
+      // a built-in page asked for wins over the plugin's page kept
+      await gp.goto(BASE + "?view=routing");
+      await gp.waitForSelector("#nav button.on");
+      await gp.waitForTimeout(300);
+      assert.equal(await gp.evaluate(() => document.querySelector("#nav button[data-view].on")?.dataset.view), "routing", `${where} gateway: ?view=routing`);
       assert.deepEqual(gerr, [], `${where} gateway`);
       await gw.close();
     }

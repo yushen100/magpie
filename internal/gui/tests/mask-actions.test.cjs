@@ -1,8 +1,8 @@
 // Run with Node's test runner and Playwright on the module path; see README.md.
-// Settings › Privacy says what is done with each kind of value found
+// Settings › Privacy & Security says what is done with each kind of value found
 // (#1977): Mask, Warn or Block, saved as the kind's choice, Mask saved as
 // no choice at all; personal kinds behind Show all kinds; a Never mask
-// list saved whole; and Try it, which shows text as the vendor would get
+// list saved whole, a value a row; and Try it, which shows text as the vendor would get
 // it, what was found and what would be done, says a block holds the
 // request back, keeps the text nowhere in the browser and shows no value
 // the preview didn't hand back. Every language, Chromium and WebKit,
@@ -69,6 +69,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         t.after(() => browser.close());
         const page = await (await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: "reduce" })).newPage();
         page.setDefaultTimeout(8000);
+        page.setDefaultNavigationTimeout(60000);
         const errors = [], posted = [];
         page.on("pageerror", (e) => errors.push(e.message));
         await page.route("**/*", serve(lang, posted));
@@ -84,7 +85,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await wheelTo(page, more, 300); // under the masking card, a long wheel down at 640px
         await more.click();
         await acts.locator('.mask-act[data-kind="EMAIL"]').waitFor();
-        assert.equal(await acts.locator(".mask-act").count(), 22, "every personal kind shown");
+        assert.equal(await acts.locator(".mask-act").count(), 23, "every personal kind shown");
 
         // Block on API_KEY is saved as its choice and said under it
         const key = acts.locator('.mask-act[data-kind="API_KEY"]');
@@ -104,14 +105,15 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await page.waitForFunction(() => !document.querySelector('#maskActList .mask-act[data-kind="EMAIL"] .sub.act-warn'));
         assert.deepEqual(posted.at(-1), ["actions", { actions: { API_KEY: "block" } }]);
 
-        // the allow list, split on commas and saved whole
-        const allow = acts.locator("input.mask-allow");
+        // the allow list, its add box split on commas, saved whole and
+        // drawn a value a row (wordList)
+        const allow = acts.locator('.word-list[data-list="allow"] input.word-add');
         await reach(page, allow);
         await allow.fill(" team@kelvarn.io，build-01 ,, ");
         await allow.press("Enter");
         for (let i = 0; i < 100 && !posted.some(([k]) => k === "allow"); i++) await page.waitForTimeout(40);
         assert.deepEqual(posted.filter(([k]) => k === "allow").at(-1), ["allow", { allow: ["team@kelvarn.io", "build-01"] }]);
-        await page.waitForFunction(() => document.querySelector("#maskActList input.mask-allow")?.value === "team@kelvarn.io, build-01");
+        await page.waitForFunction(() => [...document.querySelectorAll('#maskActList .word-list[data-list="allow"] input[data-word]')].map((i) => i.value).join("|") === "team@kelvarn.io|build-01");
 
         // Try it: the vendor's text, what was found, and that it is held back
         const box = page.locator("#maskTryList textarea.mask-try-in");
@@ -154,6 +156,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     t.after(() => browser.close());
     const page = await (await browser.newContext({ viewport: { width: 1100, height: 900 }, reducedMotion: "reduce" })).newPage();
     page.setDefaultTimeout(8000);
+    page.setDefaultNavigationTimeout(60000);
     const errors = [];
     page.on("pageerror", (e) => errors.push(e.message));
     await page.route("**/*", serve("en", [], { from: REAL, to: MADE }));

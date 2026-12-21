@@ -50,7 +50,7 @@ type disabledRead struct {
 
 // readDisabled is disabledList read from settings.json now.
 func readDisabled() (list []string, unknown bool) {
-	s, err := settings.LoadChecked()
+	s, err := settings.SharedChecked()
 	lastDisabled.Lock()
 	defer lastDisabled.Unlock()
 	if err == nil {
@@ -78,19 +78,93 @@ func DisabledUnknown() bool {
 	return unknown
 }
 
+func asciiFoldByte(c byte) byte {
+	if 'A' <= c && c <= 'Z' {
+		return c + ('a' - 'A')
+	}
+	return c
+}
+
+func isASCIIPlain(s string) bool {
+	for i := range len(s) {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
+func globMatchASCIIFold(pat, s string) bool {
+	if strings.IndexAny(pat, "*?") < 0 {
+		if len(pat) != len(s) {
+			return false
+		}
+		for i := range len(pat) {
+			if asciiFoldByte(pat[i]) != asciiFoldByte(s[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	star, mark := -1, 0
+	pi, si := 0, 0
+	for si < len(s) {
+		switch {
+		case pi < len(pat) && pat[pi] == '*':
+			star, mark = pi, si
+			pi++
+		case pi < len(pat) && (pat[pi] == '?' || asciiFoldByte(pat[pi]) == asciiFoldByte(s[si])):
+			pi++
+			si++
+		case star >= 0:
+			mark++
+			pi, si = star+1, mark
+		default:
+			return false
+		}
+	}
+	for pi < len(pat) && pat[pi] == '*' {
+		pi++
+	}
+	return pi == len(pat)
+}
+
 // matchDisabled is the pattern of list that disables a model, if any.
 // names are what the model answers to.
 func matchDisabled(list []string, names ...string) (string, bool) {
+	if len(list) == 0 || len(names) == 0 {
+		return "", false
+	}
+	var lowNames []string
 	for _, pat := range list {
-		lp := strings.ToLower(strings.TrimSpace(pat))
-		if lp == "" {
+		trimmed := strings.TrimSpace(pat)
+		if trimmed == "" {
 			continue
 		}
-		for _, n := range names {
+		patASCII := isASCIIPlain(trimmed)
+		lp := ""
+		for i, n := range names {
 			if n == "" {
 				continue
 			}
-			if globMatch(lp, strings.ToLower(n)) {
+			if patASCII && isASCIIPlain(n) {
+				if globMatchASCIIFold(trimmed, n) {
+					return pat, true
+				}
+				continue
+			}
+			if lp == "" {
+				lp = strings.ToLower(trimmed)
+			}
+			if lowNames == nil {
+				lowNames = make([]string, len(names))
+			}
+			ln := lowNames[i]
+			if ln == "" {
+				ln = strings.ToLower(n)
+				lowNames[i] = ln
+			}
+			if globMatch(lp, ln) {
 				return pat, true
 			}
 		}
@@ -133,8 +207,15 @@ func globMatch(pat, s string) bool {
 // its bare id, and the bare id's last segment (claude-fable-5 for
 // anthropic/claude-fable-5 at OpenRouter).
 func namesOf(pid, model string) []string {
+	return namesInto(new([3]string), pid, model)
+}
+
+// namesInto is namesOf in buf, so a caller that keeps none of the names
+// makes no slice for them (DisabledPattern runs once per model on every
+// Providers poll).
+func namesInto(buf *[3]string, pid, model string) []string {
 	model = strings.TrimSpace(model)
-	out := []string{model}
+	out := append(buf[:0], model)
 	if pid != "" {
 		out = append(out, pid+"/"+model)
 	}
@@ -152,7 +233,8 @@ func ModelDisabled(pid, model string) (string, bool) {
 	if len(list) == 0 {
 		return "", false
 	}
-	return matchDisabled(list, namesOf(pid, model)...)
+	var buf [3]string
+	return matchDisabled(list, namesInto(&buf, pid, model)...)
 }
 
 // disabledNow is ModelDisabled with the list read once, for a loop over
@@ -163,8 +245,23 @@ func disabledNow() func(pid, model string) bool {
 		return func(string, string) bool { return false }
 	}
 	return func(pid, model string) bool {
-		_, off := matchDisabled(list, namesOf(pid, model)...)
+		var buf [3]string
+		_, off := matchDisabled(list, namesInto(&buf, pid, model)...)
 		return off
+	}
+}
+
+// DisabledPattern is ModelDisabled's pattern with the list read once, for
+// a loop over many models: "" for a model that isn't disabled.
+func DisabledPattern() func(pid, model string) string {
+	list, _ := disabledList()
+	if len(list) == 0 {
+		return func(string, string) string { return "" }
+	}
+	return func(pid, model string) string {
+		var buf [3]string
+		pat, _ := matchDisabled(list, namesInto(&buf, pid, model)...)
+		return pat
 	}
 }
 

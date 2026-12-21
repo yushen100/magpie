@@ -6,6 +6,7 @@
 // the address says: the repository's name, an endpoint's URL. A search that
 // isn't an address is as it was. In English and Chinese. No backend: the API
 // is faked here.
+// The MCP tab opens on its Discover part (the Library's tabs are in parts).
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -61,10 +62,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const context = await browser.newContext({ viewport: { width: 1000, height: 760 }, reducedMotion: "reduce" });
       const page = await context.newPage();
       page.setDefaultTimeout(5000);
+      page.setDefaultNavigationTimeout(60000);
       const errors = [], asked = [];
       page.on("pageerror", (e) => errors.push(e.message));
       await page.route("**/*", serve(lang, asked));
-      await page.addInitScript(() => { localStorage.setItem("magpie.libTab", "mcp"); });
+      await page.addInitScript(() => { localStorage.setItem("magpie.libTab", "mcp"); localStorage.setItem("magpie.mcpPart", "discover"); });
       t.after(() => browser.close());
       await page.goto("http://magpie.test/?view=library");
       const view = page.locator("#view-library");
@@ -87,7 +89,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await msg.getByRole("button", { name: w.add, exact: true }).click();
         await ed.waitFor();
         assert.equal(await ed.locator('input[placeholder="e.g. github"], input[placeholder="例如 github"]').inputValue(), "postgres");
-        assert.equal(await ed.locator('input[placeholder="npx -y @modelcontextprotocol/server-github"]').inputValue(), "");
+        assert.equal(await ed.locator("textarea.lib-cmd").inputValue(), "");
         await ed.getByRole("button", { name: w.cancel, exact: true }).click();
         await ed.waitFor({ state: "detached" });
       });

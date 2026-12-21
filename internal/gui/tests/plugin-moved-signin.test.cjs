@@ -76,6 +76,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const w = L[lang];
         const page = await (await browser.newContext({ viewport: { width: 900, height: 800 } })).newPage();
         page.setDefaultTimeout(5000);
+        page.setDefaultNavigationTimeout(60000);
         const errors = [], asked = [];
         page.on("pageerror", (e) => errors.push(e.message));
         await page.route("**/*", server(lang, asked));
@@ -98,13 +99,20 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
         // Cursor keeps both its accounts, not "signed in" to one
         const cursor = sheet.locator('.tile[data-pick="Cursor"]');
-        assert.equal(await cursor.locator(".cnt").innerText(), "2");
+        const count = cursor.locator(".cnt");
+        await count.waitFor();
+        assert.equal(await count.textContent(), "2");
         assert.ok(!(await cursor.getAttribute("title")).includes(w.signedIn), "Cursor reads as keeping one account");
 
-        // ZCode: the site, then that site's way, no picker; tried again,
-        // the same way
+        // ZCode: warned (a Start Plan was suspended, 12-19), the site, then
+        // that site's way, no picker; tried again, the same way. A plugin
+        // before 0.1.76 has no Z.ai China way, so its site isn't offered
+        // (it would sign in to Z.ai's)
         const box = sheet.locator(".signing");
-        await sheet.locator('.tile[data-pick="ZCode"]').click();
+        await sheet.locator('.tile[data-pick="ZCode"] .n').click();
+        await box.locator("button", { hasText: w.anyway }).click();
+        await box.locator('button[data-site="bigmodel"]').waitFor();
+        assert.deepEqual(await box.locator("button[data-site]").evaluateAll((bs) => bs.map((b) => b.dataset.site)), ["zai", "bigmodel"]);
         await box.locator('button[data-site="bigmodel"]').click();
         const again = box.locator("button", { hasText: w.again });
         await again.waitFor();
@@ -115,7 +123,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
         // Factory: warned, its one way, the code to copy
         asked.length = 0;
-        await sheet.locator('.tile[data-pick="Factory"]').click();
+        await sheet.locator('.tile[data-pick="Factory"] .n').click();
         // and its API keys, which its plugin keeps (factory_key.go)
         await box.locator("button", { hasText: w.key }).waitFor();
         await box.locator("button", { hasText: w.anyway }).click();

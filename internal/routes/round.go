@@ -1,6 +1,9 @@
 package routes
 
-import "sync"
+import (
+	"maps"
+	"sync"
+)
 
 // Weighted rounds (#841), as NGINX's smooth weighted round robin: keys
 // weighing 3 and 1 go a, a, b, a, a, a, b, a…, the ratio held over a
@@ -21,14 +24,26 @@ type round struct {
 	last  string // the one the last pick was charged to
 }
 
+// curOf is r's current weights, none for a pool not routed yet.
+func (r *round) curOf() map[string]int {
+	if r == nil || r.cur == nil {
+		return map[string]int{}
+	}
+	return r.cur
+}
+
 // Round is which of keys pool's round picks now, each weighing its
 // weight, those resting left out of the round; -1 when every one rests.
-// The pick is charged the round's total.
+// The pick is charged the round's total. A pool given by Peek is picked
+// from a copy of its round, which stays as it was.
 func Round(pool string, keys []string, weights []int, rests []bool) int {
+	pool, peek := peeked(pool)
 	rounds.Lock()
 	defer rounds.Unlock()
 	r := rounds.m[pool]
-	if r == nil {
+	if peek {
+		r = &round{cur: maps.Clone(r.curOf())}
+	} else if r == nil {
 		r = &round{cur: map[string]int{}}
 		rounds.m[pool] = r
 	}
@@ -79,18 +94,24 @@ func MoveRound(pool, picked, kept string) {
 	r.last = kept
 }
 
-// Forget drops what pool's round and turn hold, every pool's with none
+// Forget drops what pool's round, turn and drain hold, every pool's with none
 // named: a test starts each anew.
 func Forget(pools ...string) {
 	rounds.Lock()
 	turns.Lock()
+	probes.Lock()
+	drains.Lock()
 	defer rounds.Unlock()
+	defer drains.Unlock()
 	defer turns.Unlock()
+	defer probes.Unlock()
 	if len(pools) == 0 {
-		rounds.m, turns.m = map[string]*round{}, map[string]int{}
+		rounds.m, turns.m, probes.m, drains.m = map[string]*round{}, map[string]int{}, map[string]probe{}, map[string]drainAt{}
 	}
 	for _, p := range pools {
 		delete(rounds.m, p)
 		delete(turns.m, p)
+		delete(probes.m, p)
+		delete(drains.m, p)
 	}
 }

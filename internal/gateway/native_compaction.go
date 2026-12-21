@@ -8,11 +8,18 @@ package gateway
 // magpie remembers who wrote each one (compactions.json, beside
 // affinity.json), and a later request carrying it goes only there — a
 // writer whose own list has since dropped the model included, tried as
-// the last resort an account whose list lacks the model is. When that one
-// can't be asked — switched off, removed, out of the group — the request
-// is refused, saying why: the compaction is never sent to another to be
-// refused, dropped (withoutCompaction), or summarised in its place, which
-// would lose the conversation's earlier context unasked.
+// the last resort an account whose list lacks the model is. A ChatGPT
+// account's compaction goes to the other ChatGPT accounts too (poolReader,
+// #7384): the backend reads one account's compaction on another, the
+// writer first while it can serve. One that refuses it as unreadable rests
+// for nothing, and isn't sent that writer's compactions again
+// (poolRefused). When none can be asked — switched off, removed, out of
+// the group, refused — the request is refused, saying why: the compaction
+// is never sent to another vendor to be refused, dropped
+// (withoutCompaction), or summarised in its place, which would lose the
+// conversation's earlier context unasked. A call beside the conversation
+// (compactionAside: Codex's auto-review and the like), which its writer
+// doesn't serve, goes without it instead.
 
 import (
 	"bytes"
@@ -32,6 +39,7 @@ import (
 	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/steady"
+	"github.com/yetone/magpie/internal/usage"
 )
 
 const (
@@ -45,10 +53,10 @@ const (
 // compactionTriggerIn says whether a Responses request's input holds
 // Codex's compaction_trigger.
 func compactionTriggerIn(body []byte) bool {
-	if !bytes.Contains(body, []byte(`"compaction_trigger"`)) {
+	if !bodyHas(body, `"compaction_trigger"`) {
 		return false
 	}
-	for _, it := range gjson.GetBytes(body, "input").Array() {
+	for _, it := range getIn(body, "input").Array() {
 		if it.Get("type").Str == "compaction_trigger" {
 			return true
 		}
@@ -58,13 +66,27 @@ func compactionTriggerIn(body []byte) bool {
 
 // sealedCompactions are the encrypted_content of the compaction items in
 // a Responses request's input that a vendor sealed: magpie's own
-// ("magpie1:") are text by the time a request is sent, and aren't.
+// ("magpie1:") are text by the time a request is sent, and aren't. The
+// items are read in place (gjsonList), each only to its type: gjson's
+// Array made a Result of every item of a long Codex conversation, and its
+// Get walked each to its type, twice a try (#8033).
 func sealedCompactions(body []byte) []string {
-	if !bytes.Contains(body, []byte(`"compaction`)) {
+	if !bodyHas(body, `"compaction`) {
 		return nil
 	}
 	var out []string
-	for _, it := range gjson.GetBytes(body, "input").Array() {
+	if gjsonList(body, "input", func(it []byte) bool {
+		if !slices.Contains(compactionKinds, gjsonStr(gjsonMember(it, "type"))) {
+			return true
+		}
+		if enc := gjsonStr(gjsonMember(it, "encrypted_content")); enc != "" && !strings.HasPrefix(enc, magpieCompaction) {
+			out = append(out, strings.Clone(enc))
+		}
+		return true
+	}) {
+		return out
+	}
+	for _, it := range getIn(body, "input").Array() {
 		if !slices.Contains(compactionKinds, it.Get("type").Str) {
 			continue
 		}
@@ -91,8 +113,11 @@ func (s *Server) compactsNatively(p provider.Provider, model string) bool {
 // nativeCompactionFor is whether Codex's compaction_trigger for the model
 // it asked (a provider's model, or a routing group) goes on as Codex sent
 // it: every member of a group compacting natively, as any of them may
-// answer it. A group with one that doesn't keeps magpie's summary, which
-// any member can read.
+// answer it, and a key or account the request would go over able to be
+// asked it (plannedCarrier, #2725). A group with one that doesn't keeps
+// magpie's summary, which any member can read; so does a provider whose
+// vendor lists the model only to keys that speak no Responses there, as
+// with native compaction off, where the trigger was refused before.
 func (s *Server) nativeCompactionFor(asked string) bool {
 	if _, ms, ok := provider.FindGroup(asked); ok {
 		if len(ms) == 0 {
@@ -103,10 +128,39 @@ func (s *Server) nativeCompactionFor(asked string) bool {
 				return false
 			}
 		}
-		return true
+		return slices.ContainsFunc(ms, func(m provider.Member) bool { return s.plannedCarrier(m.Provider, m.Model) })
 	}
 	p, model, ok := provider.Resolve(asked)
-	return ok && s.compactsNatively(p, model)
+	if !ok || !s.compactsNatively(p, model) {
+		return false
+	}
+	// the request goes over the provider's keys, then its fallbacks' (plan)
+	if s.plannedCarrier(p, model) {
+		return true
+	}
+	for _, m := range provider.FallbackModels(p) {
+		if (m.Provider.ID != p.ID || m.Model != model) && s.plannedCarrier(m.Provider, m.Model) {
+			return true
+		}
+	}
+	return false
+}
+
+// plannedCarrier is whether one of the keys or accounts plan would put in
+// a Responses request's candidates for model at p — those it goes over,
+// those made for another protocol, and the held and capped ones, not those
+// whose own list lacks the model — can be asked Codex's compaction, as
+// compactionCarriers keeps them. It reads perKeyBarred alone, not plan:
+// a plan weighs the keys, and a provider routed in turn would move its
+// turn along for a request that never went (every Codex turn is decided).
+func (s *Server) plannedCarrier(p provider.Provider, model string) bool {
+	cs, aside, _, barred := perKeyBarred(p, model, provider.Responses)
+	for _, l := range [][]candidate{cs, aside, creditsHeld(barred), capHeldOnly(barred)} {
+		if slices.ContainsFunc(l, func(c candidate) bool { return s.carriesCompaction(c.p, c.model) }) {
+			return true
+		}
+	}
+	return false
 }
 
 // keepsCompaction is whether body goes to p as it is for its compaction:
@@ -122,14 +176,62 @@ func (s *Server) keepsCompaction(from provider.Protocol, p provider.Provider, mo
 	if compactionTriggerIn(body) {
 		return true
 	}
-	if len(sealedCompactions(body)) == 0 {
+	encs := sealedCompactions(body)
+	if len(encs) == 0 {
 		return false
 	}
 	if p.CompactsOn(model) {
 		return true
 	}
-	cp, ok := checkpointOf(body)
+	cp, ok := checkpointOfSealed(encs)
 	return ok && cp.Provider == p.ID
+}
+
+// compactionAside is whether a call is one Codex makes beside the
+// conversation, on a model of its own choosing, with the conversation's
+// history in it: the auto-review of an approval (the guardian, asked on
+// codex-auto-review or the model set for it), a memory, a subagent, a
+// thread's title, description, summary, the next message's prediction or
+// a suggestion, each on the model set for it. A
+// compaction another provider sealed reaches it only because the history
+// does, and no model but its writer's reads it; such a call goes without
+// it rather than be refused, as each review was (echo_ts: Copilot's
+// compaction sent to OpenAI's codex-auto-review, 400
+// invalid_encrypted_content). What the call is about — the instructions,
+// the turns since and their tool calls — stays. The conversation's own
+// turns are held to the writer still (#1099).
+func compactionAside(kind, model string) bool {
+	switch usage.PurposeOf(kind) {
+	case "kind:guardian", "kind:memory_consolidation", "kind:collab_spawn",
+		"kind:thread_title", "kind:thread_description", "kind:composer_predictions", "kind:ambient_suggestions":
+		return true
+	}
+	if isSummaryKind(kind) {
+		return true
+	}
+	_, bare, _ := strings.Cut(model, "/")
+	if bare == "" {
+		bare = model
+	}
+	return bare == provider.CodexAutoReview
+}
+
+// foreignToSignin is the writer of a compaction body carries that
+// Codex's own ChatGPT sign-in can't read: one magpie recorded as sealed
+// by a provider in magpie other than the Codex subscription (Copilot, an
+// API key's). A seal of the Codex subscription's, one magpie has no
+// record of (OpenAI's own, compacted on the sign-in), and one whose
+// provider can't be read now are the sign-in's to judge, as before.
+func foreignToSignin(body []byte) (checkpointWriter, bool) {
+	cp, ok := checkpointOf(body)
+	if !ok || cp.Provider == "codex" {
+		return checkpointWriter{}, false
+	}
+	p, err := provider.Find(cp.Provider)
+	if err != nil || p.Account != nil && p.Account.Agent == "codex" {
+		return checkpointWriter{}, false
+	}
+	return cp, true
 }
 
 // checkpointWriter is who sealed a compaction: the key or account
@@ -204,7 +306,13 @@ func checkpointFor(enc string) (checkpointWriter, bool) {
 // checkpointOf is who sealed the latest compaction in a Responses
 // request's input that magpie knows the writer of.
 func checkpointOf(body []byte) (checkpointWriter, bool) {
-	encs := sealedCompactions(body)
+	return checkpointOfSealed(sealedCompactions(body))
+}
+
+// checkpointOfSealed is checkpointOf of the sealed compactions a caller
+// has read already (sealedCompactions), so keepsCompaction reads them
+// once.
+func checkpointOfSealed(encs []string) (checkpointWriter, bool) {
 	if len(encs) == 0 {
 		return checkpointWriter{}, false
 	}
@@ -279,31 +387,39 @@ func saveCheckpoints() {
 	}
 }
 
-// checkpointReaders keeps of cands those of the key or account who, pl's
-// order with them; left says one is left, if only held or capped. One
-// whose own list lacks the model now (planned.unlisted) is kept too: it
-// is tried as the last resort an account whose list lacks the model is,
-// and none other can read what it sealed. Its row goes from left to the
-// order with it, so the Routing page doesn't tell it both tried and
-// unlisted, skipped.
-func checkpointReaders(cands []candidate, pl planned, who string) (_ []candidate, _ planned, left bool) {
-	kept, pl, ok := keepCandidates(cands, pl, func(c candidate) bool { return c.who() == who })
-	if ok {
-		return kept, pl, true
-	}
+// checkpointReaders keeps of cands those that can read cp: the key or
+// account that sealed it (behind a remote magpie, of the provider there
+// too) and, for a ChatGPT account's, the other ChatGPT accounts
+// (poolReader), pl's order with them; left says one is left, if only held
+// or capped. The writer goes first while it can serve (not resting, nor
+// known to lack the model), else after them. A writer whose own list lacks
+// the model now (planned.unlisted) is kept too, last: it is tried as the
+// last resort an account whose list lacks the model is. Its row goes from
+// left to the order with it, so the Routing page doesn't tell it both
+// tried and unlisted, skipped.
+func checkpointReaders(cands []candidate, pl planned, cp checkpointWriter) (_ []candidate, _ planned, left bool) {
+	// behind a remote magpie, the provider there that sealed it too
+	writes := func(c candidate) bool { return c.sameVendor(cp.Who, cp.Model) }
+	now := time.Now()
+	reads := func(c candidate) bool { return writes(c) || poolReader(c, cp, now) }
+	kept, pl, ok := keepCandidates(cands, pl, reads)
+	kept, pl.order = writerFirst(kept, pl.order, writes, now)
 	var found []candidate
 	var ws []Weighed
 	for i, c := range pl.unlisted {
-		if c.who() != who {
+		if !writes(c) {
 			continue
 		}
 		found = append(found, c)
 		w := pl.unlistedW[i]
-		w.Unlisted = false // it is asked, as the conversation's only reader
+		w.Unlisted = false // it is asked, as the last of the conversation's readers
 		ws = append(ws, w)
 	}
 	if len(found) == 0 {
-		return nil, pl, false
+		if !ok {
+			return nil, pl, false
+		}
+		return kept, pl, true
 	}
 	// the rows it goes to order with: they leave left, or the Routing page
 	// would have it both tried and unlisted, skipped
@@ -312,13 +428,92 @@ func checkpointReaders(cands []candidate, pl planned, who string) (_ []candidate
 		asked[w.ID] = true
 	}
 	pl.left = slices.DeleteFunc(pl.left, func(w Weighed) bool { return asked[w.ID] })
-	pl.order = append(pl.order, ws...)
-	return found, pl, true
+	pl.order = append(slices.Clip(pl.order), ws...)
+	return append(slices.Clip(kept), found...), pl, true
 }
 
-// checkpointHeld is, of held, the key or account that sealed the native
-// compaction cp a request carries, when it is held there (in pl, which
-// checkpointReaders left only it in); nil when the request carries none.
+// poolReader says whether c may read the native compaction a ChatGPT
+// account sealed as cp, though another account sealed it: another ChatGPT
+// account, not refused it as unreadable before (poolRefused). #2582 and
+// #2517 continued one account's native compaction on another of the same
+// backend (chestnutLeeeee, b1ghawk119), where every other vendor, and a
+// key, reads only its own (#1099); never one behind a remote magpie,
+// whose upstream there is its own.
+func poolReader(c candidate, cp checkpointWriter, now time.Time) bool {
+	a := c.p.Account
+	if a == nil || a.Agent != "codex" || c.p.ID != cp.Provider || c.p.IsRemoteMagpie() || !pooled(cp) {
+		return false
+	}
+	who := c.who()
+	return who != cp.Who && !poolRefusedPair(cp.Who, who, now)
+}
+
+// writerFirst moves the writer of a native compaction ahead of the other
+// accounts that may read it when it can serve: not resting, nor spending
+// its credits last, nor known to lack the model. Else it stays where
+// restLast put it, behind those ready, for them to be asked first.
+func writerFirst(cands []candidate, order []Weighed, writes func(candidate) bool, now time.Time) ([]candidate, []Weighed) {
+	at := slices.IndexFunc(cands, writes)
+	if at <= 0 || at >= len(order) {
+		return cands, order
+	}
+	c := cands[at]
+	if _, resting := restingOf(c); resting || c.creditsLast(now) || lacksModel(c, now) {
+		return cands, order
+	}
+	cands = slices.Concat([]candidate{c}, cands[:at], cands[at+1:])
+	order = slices.Concat([]Weighed{order[at]}, order[:at], order[at+1:])
+	return cands, order
+}
+
+// poolRefused remembers, per pair, the ChatGPT account that refused as
+// unreadable a native compaction another sealed (poolReader): who wrote
+// it, then who refused it, to when. One that can't read an account's
+// compaction can't read the next one it seals either, so it isn't sent
+// them again for checkpointKeep; nor does it rest for it, as it can serve
+// everything else. Per pair, not for the whole pool: accounts that read
+// each other's (#2582) shouldn't be held apart by one that doesn't.
+var poolRefused = struct {
+	sync.Mutex
+	m map[string]time.Time
+}{m: map[string]time.Time{}}
+
+func poolPair(writer, reader string) string { return writer + "\x00" + reader }
+
+// notePoolRefused records that reader refused a compaction writer sealed.
+func notePoolRefused(writer, reader string, now time.Time) {
+	poolRefused.Lock()
+	defer poolRefused.Unlock()
+	poolRefused.m[poolPair(writer, reader)] = now
+	if len(poolRefused.m) <= checkpointsKept {
+		return
+	}
+	oldest, at := "", now
+	for k, t := range poolRefused.m {
+		if now.Sub(t) > checkpointKeep {
+			delete(poolRefused.m, k)
+		} else if t.Before(at) {
+			oldest, at = k, t
+		}
+	}
+	if len(poolRefused.m) > checkpointsKept {
+		delete(poolRefused.m, oldest)
+	}
+}
+
+// poolRefusedPair says whether reader refused a compaction writer sealed,
+// within checkpointKeep.
+func poolRefusedPair(writer, reader string, now time.Time) bool {
+	poolRefused.Lock()
+	defer poolRefused.Unlock()
+	t, ok := poolRefused.m[poolPair(writer, reader)]
+	return ok && now.Sub(t) <= checkpointKeep
+}
+
+// checkpointHeld is, of held, the keys or accounts that may read the
+// native compaction cp a request carries, when they are held there (in
+// pl, which checkpointReaders left only them in); nil when the request
+// carries none.
 func checkpointHeld(cp *checkpointWriter, held []Weighed, pl planned) []Weighed {
 	if cp == nil {
 		return nil
@@ -379,16 +574,45 @@ func checkpointError(model string, cp checkpointWriter) string {
 		what = "key"
 	}
 	why, fix := checkpointGone(model, what, cp)
-	msg := fmt.Sprintf("This conversation was compacted natively by %s: the compaction is sealed (encrypted) to that %s, and no other key or account can read it. The request for %s can't go to it now: %s. magpie doesn't send the compaction to another, which would refuse it, nor drop it or summarise it in its place, which would lose the conversation's earlier context. To go on with this conversation, %s; or start a new conversation.",
-		cp.Who, what, model, why, fix)
+	others := "and no other key or account can read it"
+	if pooled(cp) {
+		// another ChatGPT account may: none that can was left to ask
+		others = "which no other key or account can read but another of the same subscription's accounts, and none of those that serve it is left to ask"
+	}
+	msg := fmt.Sprintf("This conversation was compacted natively by %s: the compaction is sealed (encrypted) to that %s, %s. The request for %s can't go to it now: %s. magpie doesn't send the compaction to another, which would refuse it, nor drop it or summarise it in its place, which would lose the conversation's earlier context. To go on with this conversation, %s; or start a new conversation.",
+		provider.RestShown(cp.Who), what, others, model, why, fix)
 	if p, err := provider.Find(cp.Provider); err == nil {
 		if p.NativeCompaction {
-			msg += fmt.Sprintf(" Native compaction is on for %s, so each conversation it compacts is held to the %s that compacted it; turned off (the provider's Compaction row), magpie summarises instead, which any of them can read.", p.ID, what)
+			held := "the " + what + " that compacted it"
+			if pooled(cp) {
+				// a ChatGPT account's goes on on the others (#7384, #10669)
+				held = "the subscription's ChatGPT accounts, the one that compacted it first"
+			}
+			msg += fmt.Sprintf(" Native compaction is on for %s, so each conversation it compacts is held to %s; turned off (the provider's Compaction row), magpie summarises instead, which any of them can read.", p.ID, held)
 		} else {
 			msg += fmt.Sprintf(" Native compaction is off for %s now, so a compaction magpie routes among its %ss is magpie's summary, which any of them can read.", p.ID, what)
 		}
 	}
 	return msg
+}
+
+// pooled says whether the compaction cp seals may be read by accounts
+// other than its writer: a ChatGPT account's (poolReader), whose
+// accounts are all the codex provider's.
+func pooled(cp checkpointWriter) bool {
+	return cp.Provider == "codex" && strings.HasPrefix(cp.Who, cp.Provider+"@")
+}
+
+// poolRefusedSaid is what checkpointError, or the writer's own failure, is
+// followed by when the other accounts asked in the writer's place refused
+// its compaction as unreadable (#7384): who, in the vendor's words, and
+// that they aren't sent that writer's compactions again.
+func poolRefusedSaid(readers []string, said string) string {
+	said = strings.TrimSpace(said)
+	if len(said) > 300 {
+		said = said[:300] + "…"
+	}
+	return fmt.Sprintf(" %s, of the same subscription, was asked in its place and couldn't read the compaction (%s), so magpie doesn't send it compactions that account sealed again.", strings.Join(readers, ", "), said)
 }
 
 // checkpointGone is why the key or account that sealed cp can't be asked
@@ -418,7 +642,7 @@ func checkpointGone(model, what string, cp checkpointWriter) (why, fix string) {
 			case !k.On:
 				return fmt.Sprintf("that key of %s is switched off", p.ID), "switch it on again in the provider's keys"
 			case !p.AccountServes(kid, served):
-				return fmt.Sprintf("that key is set not to serve %s (Names & levels)", served), fmt.Sprintf("let it serve %s again", served)
+				return fmt.Sprintf("that key is set not to serve %s: its own list of models leaves it out", served), fmt.Sprintf("in Providers, click the model count on that key's row, tick %s and Save, or choose All models", served)
 			}
 			return checkpointNotRouted(model, served)
 		}
@@ -433,19 +657,21 @@ func checkpointGone(model, what string, cp checkpointWriter) (why, fix string) {
 		if !strings.EqualFold(l.User, user) {
 			continue
 		}
+		shown := p.AccountShown(l.User) // as the user named it
 		switch {
 		case l.Lapsed != "":
-			return "its sign-in has lapsed", fmt.Sprintf("sign in to %s again in magpie", l.User)
+			return "its sign-in has lapsed", fmt.Sprintf("sign in to %s again in magpie", shown)
 		case l.Paused:
-			return "it is paused, passed over while magpie's other accounts are on", fmt.Sprintf("turn %s on again: the others can stay on beside it, and only this conversation is held to it", l.User)
+			return "it is paused, passed over while magpie's other accounts are on", fmt.Sprintf("turn %s on again: the others can stay on beside it, and only this conversation is held to it", shown)
 		case !l.On:
-			return "it is switched off in magpie", fmt.Sprintf("switch %s on again: the others can stay on beside it, and only this conversation is held to it", l.User)
+			return "it is switched off in magpie", fmt.Sprintf("switch %s on again: the others can stay on beside it, and only this conversation is held to it", shown)
 		case !p.AccountServes(l.User, served):
-			return fmt.Sprintf("it is set not to serve %s (Names & levels)", served), fmt.Sprintf("let %s serve %s again", l.User, served)
+			return fmt.Sprintf("it is set not to serve %s: its own list of models leaves it out", served), fmt.Sprintf("in Providers, click the model count on %s's row, tick %s and Save, or choose All models", shown, served)
 		}
 		return checkpointNotRouted(model, served)
 	}
-	return fmt.Sprintf("%s is no longer signed in to magpie", user), fmt.Sprintf("sign in to %s again in magpie", user)
+	shown := p.AccountShown(user)
+	return fmt.Sprintf("%s is no longer signed in to magpie", shown), fmt.Sprintf("sign in to %s again in magpie", shown)
 }
 
 // checkpointNotRouted is checkpointGone for a writer that is on and may
@@ -512,12 +738,12 @@ func (c *compactionWatch) sealed() string {
 		}
 	}
 	if b[0] == '{' {
-		fromItems(gjson.GetBytes(b, "output").Array())
+		fromItems(topGet(b, "output").Array())
 		return found
 	}
 	for line := range bytes.SplitSeq(b, []byte("\n")) {
 		data, ok := bytes.CutPrefix(bytes.TrimSpace(line), []byte("data:"))
-		if !ok || !bytes.Contains(data, []byte(`"compaction`)) {
+		if !ok || !bodyHas(data, `"compaction`) {
 			continue
 		}
 		ev := gjson.ParseBytes(bytes.TrimSpace(data))

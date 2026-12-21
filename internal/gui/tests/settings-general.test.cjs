@@ -7,32 +7,35 @@
 // rows show only there), with the API faked:
 // - the rows whose names say enough have no line under them, and the lines
 //   kept are never cut short, one line each on a wide window (narrower,
-//   they wrap whole beside the control: arculongus on Discord);
+//   they wrap whole beside the control: arculongus on Discord); a line
+//   that explains its row rests out of sight and shows whole in the
+//   hover card instead (the owner, 11-02; settings-hints.test.cjs);
 // - Codex's and Claude Code's own settings aren't here: they are on the
 //   agents' rows (the owner, 10-20);
 // - Language is a button (never a native <select>) showing the language;
 //   its menu, the app's own, lists all six, and a pick saves lang and
 //   draws the page in it, the button staying under the pointer;
 // - no row has a coloured stripe down its left;
-// - every row past the first has its line, the one after the agents' empty
-//   link box too, and as much room above and below its words as any other:
-//   the window's 7px left a row with a line under its name cramped, and the
-//   one-line rows of one height (the owner, 10-22).
+// - every row past the first of its group (the look, the rest) has its
+//   line, the one after the agents' empty link box too, and as much room
+//   above and below its words as any other: the window's 7px left a row
+//   with a line under its name cramped, and the one-line rows of one
+//   height (the owner, 10-22).
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
-const { watchSettingsReads, settingsDrawn } = require("./reader.cjs");
+const { watchSettingsReads, settingsDrawn, reach } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const names = { en: "English", zh: "简体中文", "zh-TW": "繁體中文", ja: "日本語", de: "Deutsch" };
 const appearance = { en: "Appearance", zh: "外观", "zh-TW": "外觀", ja: "外観", de: "Darstellung" };
 const system = { en: "System", zh: "跟随系统", "zh-TW": "跟隨系統", ja: "システム", de: "System" };
 // the rows whose name says enough, found by the control they hold
-const bare = ["#themeSegs", "#colorblindSegs", "#langPick", "#textSizeSegs", "#traySegs", "#plainNamesSegs", "#loginSegs", "#dockSegs"];
+const bare = ["#themeSegs", "#colorblindSegs", "#reduceMotionSegs", "#birdSegs", "#savingsSegs", "#langPick", "#textSizeSegs", "#traySegs", "#plainNamesSegs", "#loginSegs", "#dockSegs"];
 // the rows that keep a line, one each
-const kept = ["#lightweightSegs", "#keepAwakeSegs", "#sessionTerminalRow .sess-pick"];
+const kept = ["#lightweightSegs", "#keepAwakeSegs", "#gatewayPauseSegs", "#quitAskSegs", "#sessionTerminalRow .sess-pick"];
 
 function serve(lang, posted, st) {
   const settings = () => ({ lang, theme: "light", searchVendors: [], searchAPIs: [], ...st });
@@ -68,6 +71,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       t.after(() => browser.close());
       const page = await (await browser.newContext({ viewport: { width, height: 760 } })).newPage();
       page.setDefaultTimeout(5000);
+      page.setDefaultNavigationTimeout(60000);
       const errors = [];
       page.on("pageerror", (e) => errors.push(e.message));
       await page.addInitScript(() => Object.defineProperty(navigator, "platform", { get: () => "MacIntel" }));
@@ -80,28 +84,34 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
       const rows = await page.evaluate(([bare, kept]) => {
         const row = (sel) => document.querySelector(sel)?.closest(".row");
+        // an explanation rests out of sight, its words in the hover card
+        // (settingshints.js); the row reads as its name alone
+        const hint = (s) => getComputedStyle(s).getPropertyValue("--hint").trim() === "1";
         return {
           bare: bare.map((sel) => { const r = row(sel); return [sel, !r ? "missing" : r.hidden ? "hidden" : [...r.querySelectorAll(".sub")].filter((s) => s.getClientRects().length && s.textContent.trim()).map((s) => s.textContent)]; }),
           kept: kept.map((sel) => {
             const r = row(sel), s = r?.querySelector(".sub");
-            return [sel, !r || r.hidden ? "missing" : !s ? "no line" : { text: s.textContent, lines: Math.round(s.getBoundingClientRect().height / parseFloat(getComputedStyle(s).lineHeight || 16)), cut: s.scrollWidth > s.clientWidth + 1 }];
+            return [sel, !r || r.hidden ? "missing" : !s ? "no line" : hint(s) ? { text: s.textContent, hint: true } : { text: s.textContent, lines: Math.round(s.getBoundingClientRect().height / parseFloat(getComputedStyle(s).lineHeight || 16)), cut: s.scrollWidth > s.clientWidth + 1 }];
           }),
           stripes: [...document.querySelectorAll("#setPage-general .row")].filter((r) => parseFloat(getComputedStyle(r).borderLeftWidth) > 1).length,
           sideways: document.documentElement.scrollWidth > innerWidth,
-          rule: [...document.querySelectorAll("#setPage-general .row.pref")].filter((r) => r.getClientRects().length).map((r, i) => {
+          rule: [...document.querySelectorAll("#setPage-general .row.pref")].filter((r) => r.getClientRects().length).map((r) => {
             const b = r.getBoundingClientRect(), w = r.querySelector(".who").getBoundingClientRect(), line = parseFloat(getComputedStyle(r).borderTopWidth);
-            const oneLine = ![...r.querySelectorAll(".who .sub")].some((s) => s.getClientRects().length && s.textContent.trim());
-            return { id: r.id || r.querySelector(".name").textContent, lined: i === 0 || line >= 1, above: w.top - b.top - line, below: b.bottom - w.bottom, height: Math.round(b.height - line), oneLine };
+            const oneLine = ![...r.querySelectorAll(".who .sub")].some((s) => s.getClientRects().length && s.textContent.trim() && !hint(s));
+            // the first row of each group (the look, the rest) has the card's edge above it
+            const first = [...r.closest(".list").querySelectorAll(".row.pref")].find((x) => x.getClientRects().length) === r;
+            return { id: r.id || r.querySelector(".name").textContent, lined: first || line >= 1, above: w.top - b.top - line, below: b.bottom - w.bottom, height: Math.round(b.height - line), oneLine };
           }),
         };
       }, [bare, kept]);
       for (const [sel, subs] of rows.bare) assert.deepEqual(subs, [], `${sel}'s row says its name alone`);
       // Long conversations stays here with no Codex or Claude Code, as in
       // this fixture (agent-prefs.test.cjs)
-      assert.equal(await page.locator("#view-settings :is(#codexAgentsV1Row, #codexAsyncRow, #codexTitlesRow, #codexDescriptionsRow, #codexPredictionsRow, #codexAutoReviewRow, #codexMemoriesRow)").count(), 0, "an agent's own settings are on its row");
+      assert.equal(await page.locator("#view-settings :is(#codexAgentsV1Row, #codexAsyncRow, #codexTitlesRow, #codexDescriptionsRow, #codexPredictionsRow, #codexSuggestionsRow, #codexAutoReviewRow, #codexMemoriesRow, #codexImagesRow)").count(), 0, "an agent's own settings are on its row");
       for (const [sel, sub] of rows.kept) {
         assert.equal(typeof sub, "object", `${sel}: ${sub}`);
         assert.ok(sub.text.trim(), `${sel}: ${JSON.stringify(sub)}`);
+        if (sub.hint) continue; // shown whole in the hover card (settings-hints.test.cjs)
         if (width === 1000) assert.ok(sub.lines <= 1, `${sel} takes more than one line: ${JSON.stringify(sub)}`);
         assert.equal(sub.cut, false, `${sel}'s line is cut short: ${sub.text}`);
       }
@@ -113,7 +123,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       }
       if (width === 1000) assert.equal(new Set(rows.rule.filter((r) => r.oneLine).map((r) => r.height)).size, 1, `one-line rows of more than one height: ${JSON.stringify(rows.rule)}`);
 
-      // Language: one button showing the language, the app's menu listing all six
+      // Language: one button showing the language, the app's menu listing all seven
       const pick = page.locator("#langPick");
       assert.equal(await pick.evaluate((b) => b.tagName), "BUTTON");
       assert.equal(await page.locator("#setPage-general select").count(), 0, "no native <select>");
@@ -127,6 +137,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       // the page comes in animated: a place read mid-way isn't where it rests
       const rest = () => page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished.catch(() => {}))));
       await rest();
+      // Language heads the second group, under the look's (Guanran928 on X):
+      // in a short window it is wheeled to, clear of the tabs held at the
+      // top, as a reader would
+      await reach(page, pick);
+      await rest();
       const before = await where();
       const b = await pick.boundingBox();
       await page.mouse.click(b.x + b.width / 2, b.y + b.height / 2);
@@ -134,7 +149,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await items.first().waitFor();
       assert.equal(await pick.getAttribute("aria-expanded"), "true");
       const menu = await items.evaluateAll((bs) => bs.map((b) => ({ name: b.querySelector(".pm-name").textContent, on: b.classList.contains("on"), inside: b.getBoundingClientRect().right <= innerWidth && b.getBoundingClientRect().left >= 0 })));
-      assert.deepEqual(menu.map((m) => m.name), [system[lang], "English", "简体中文", "繁體中文", "日本語", "Deutsch"]);
+      assert.deepEqual(menu.map((m) => m.name), [system[lang], "English", "简体中文", "繁體中文", "日本語", "Deutsch", "한국어"]);
       assert.deepEqual(menu.filter((m) => m.on).map((m) => m.name), [names[lang]]);
       assert.ok(menu.every((m) => m.inside), `the menu runs off the window: ${JSON.stringify(menu)}`);
       // pick another language: saved, and the page drawn in it

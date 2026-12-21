@@ -1,8 +1,8 @@
 // Run with Node's test runner and Playwright on the module path; see README.md.
 // An agent's own sign-in (kiro-cli's here) can be removed in magpie, even
 // while it is first: Remove says magpie only hides it, its files left as
-// they are, and posts login/forget; one of magpie's in use first still has
-// no Remove. In English and Chinese.
+// they are, and posts login/forget. The active managed Kiro account has
+// its own removal notice. In English and Chinese.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -43,6 +43,10 @@ const title = {
   zh: "不再显示和使用 Kiro 自己的登录；文件保持原样，Kiro 重新登录后再次出现",
 };
 const remove = { en: "Remove", zh: "移除" };
+const managedTitle = {
+  en: "magpie forgets this account's sign-in; the account itself is untouched",
+  zh: "magpie 移除这个账号的登录信息；账号本身不受影响",
+};
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
   for (const lang of ["en", "zh"]) {
@@ -51,6 +55,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       t.after(() => browser.close());
       const page = await (await browser.newContext({ viewport: { width: 900, height: 760 }, reducedMotion: "reduce" })).newPage();
       page.setDefaultTimeout(5000);
+      page.setDefaultNavigationTimeout(60000);
       const errors = [];
       page.on("pageerror", (e) => errors.push(e.message));
       await page.route("**/*", serve(lang, logins, posts));
@@ -60,6 +65,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       return { page, errors };
     };
 
+    // an account's Remove waits under its ⋯
+    const more = async (row) => { await row.hover(); if (await row.locator(".acc-more").count()) await row.locator(".acc-more").click(); };
+
     test(`${engine} ${lang}: kiro-cli's own sign-in behind another can be removed, hidden`, async (t) => {
       const posts = [];
       const { page, errors } = await open(t, [
@@ -67,7 +75,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         { user: "Kiro account", plan: "KIRO FREE", on: true, own: true },
       ], posts);
       const mine = page.locator(".accts .acc", { hasText: "me@example.com" });
-      assert.equal(await mine.getByRole("button", { name: remove[lang], exact: true }).count(), 0, "the first of magpie's has no Remove");
+      await more(mine);
+      const managed = mine.getByRole("button", { name: remove[lang], exact: true });
+      assert.equal(await managed.getAttribute("title"), managedTitle[lang]);
+      await more(page.locator(`.accts .acc[data-account-id="Kiro account"]`));
       const own = page.locator(".accts .acc", { hasText: "Kiro account" }).getByRole("button", { name: remove[lang], exact: true });
       assert.equal(await own.getAttribute("title"), title[lang]);
       await own.click();
@@ -81,6 +92,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     test(`${engine} ${lang}: kiro-cli's own sign-in in use first can be removed too`, async (t) => {
       const posts = [];
       const { page, errors } = await open(t, [{ user: "Kiro account", plan: "KIRO FREE", active: true, on: true, own: true }], posts);
+      await more(page.locator(`.accts .acc[data-account-id="Kiro account"]`));
       const own = page.locator(".accts .acc", { hasText: "Kiro account" }).getByRole("button", { name: remove[lang], exact: true });
       assert.equal(await own.getAttribute("title"), title[lang]);
       await own.click();

@@ -1,7 +1,7 @@
 // Run with Node's test runner and Playwright on the module path; see README.md.
 // A plugin's account beside a built-in subscription (cursor-plugin, the
 // account's builtin "cursor") reads its plan as the built-in's does:
-// "Cursor Pro", "SuperGrok" with no plan told, not "Pro" or "signed in".
+// "Cursor Pro", "Grok" with no plan told, not an invented "SuperGrok" tier.
 // A plugin of its own keeps its plan as told. English and Chinese; no
 // backend, the API is faked here.
 const assert = require("node:assert/strict");
@@ -51,7 +51,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         accountPlan({ agent: "copilot", plan: "Pro+" }),
         accountPlan({ agent: "copilot" }),
       ]);
-      assert.deepEqual(plans.slice(0, 4), ["Cursor Pro", "Cursor Pro", "SuperGrok", "SuperGrok"]);
+      assert.deepEqual(plans.slice(0, 4), ["Cursor Pro", "Cursor Pro", "Grok", "Grok"]);
       assert.equal(plans[4], "Max");
       assert.deepEqual(plans.slice(5), ["GitHub Education", "GitHub Pro+", "GitHub"]);
       assert.equal(await page.evaluate(() => quotaText({ unlimited: true, display: "Unlimited", used: 0 })), lang === "zh" ? "无限" : "Unlimited");
@@ -66,15 +66,15 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.equal(metrics.rings, 1);
       assert.equal(metrics.full, 1);
       assert.equal(metrics.tracks, 1);
-      // windows past the row's two still read on one tooltip line, " · "
-      // between them, when no family joins them (#510 split them by line)
-      const tip = await page.evaluate(() => {
+      // every window is drawn on the row, the fourth too, and none is left
+      // to the line's tooltip (e2a6fe042: past the third it was there only)
+      const four = await page.evaluate(() => {
         const windows = ["A", "B", "C", "D"].map((name, i) => ({ name, used: 10 * i, display: String(i) }));
         const line = accountQuota({ test: { windows, name: "Copilot", user: "test" } }, "test");
-        return line.title;
+        return { names: [...line.querySelectorAll(".aq-w .aq-n")].map((n) => n.textContent), tip: line.title };
       });
-      assert.equal(tip.split("\n").length, 1);
-      assert.match(tip, /^C .* · D /);
+      assert.deepEqual(four.names, ["A", "B", "C", "D"]);
+      assert.equal(four.tip, "");
       assert.deepEqual(errors, []);
     });
   }

@@ -109,7 +109,7 @@ func TestWithReasoningTextLedStepsUnchanged(t *testing.T) {
 		`{"model":"deepseek-flash","input":[{"type":"message","role":"user","content":"hi"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Hello!"}]},{"type":"message","role":"user","content":"ls"}]}`,
 		`{"model":"deepseek-flash",  "input":[{"type":"message","role":"user","content":"ls"},{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"x"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Looking."}]},{"type":"function_call","call_id":"c1","name":"sh","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":"ok"},{"type":"reasoning","summary":[],"content":[{"type":"reasoning_text","text":"y"}]},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done."}]}]}`,
 	} {
-		if got := string(withReasoningText([]byte(b))); got != b {
+		if got, _ := withReasoningText([]byte(b), true); string(got) != b {
 			t.Errorf("%s\nbecame %s", b, got)
 		}
 	}
@@ -193,6 +193,6 @@ func TestAnthropicReplyAfterToolGetsThinking(t *testing.T) {
 		t.Fatalf("%d %s", code, msg)
 	}
 	ms := sentAnthropicMessages(t, withThinkingOnToolTurns([]byte(b)))
-	sameJSON(t, ms[3], `{"role":"assistant","content":[{"type":"thinking","thinking":" "},{"type":"text","text":"Done."}]}`)
+	sameJSON(t, ms[3], `{"role":"assistant","content":[{"type":"thinking","thinking":" ","signature":""},{"type":"text","text":"Done."}]}`)
 	sameJSON(t, ms[5], `{"role":"assistant","content":[{"type":"text","text":"You're welcome."}]}`)
 }

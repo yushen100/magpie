@@ -64,9 +64,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     });
     const open = async (lang, posts, fail) => {
       const ctx = await browser.newContext({ viewport: { width: 980, height: 800 } });
-      await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); } catch {} });
+      await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); localStorage.setItem("magpie.skillPart", "found"); } catch {} });
       const page = await ctx.newPage();
       page.setDefaultTimeout(5000);
+      page.setDefaultNavigationTimeout(60000);
       page.on("pageerror", (e) => errors.push(e.message));
       await page.route("**/*", server(lang, posts, fail));
       await page.goto("http://magpie.test/");
@@ -78,15 +79,17 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     await t.test("in English", async () => {
       const posts = [];
       const page = await open("en", posts);
-      assert.equal(await page.locator("#view-library .lib-row").count(), 3);
+      assert.equal(await page.locator("#view-library .lib-row:not(.lib-hub)").count(), 3);
       const all = page.locator("#view-library .row-head button.lib-importall");
       assert.equal((await all.textContent()).trim(), "Bring in all");
       assert.match(await all.getAttribute("title"), /Brings the 3 skills into the library/);
       const before = await scrolled(page);
       await all.click();
+      // the agents to give them to are ticked in its menu, Bring in at its foot
+      await page.locator(".proto-menu .pm-go").click();
       await page.waitForTimeout(300);
       assert.deepEqual(posts, [["grilling", "orca-cli", "notes"]]);
-      assert.equal(await page.locator("#view-library .lib-row").count(), 0, "the rows found are gone");
+      assert.equal(await page.locator("#view-library .lib-row:not(.lib-hub)").count(), 0, "the rows found are gone");
       assert.equal(await page.locator("#view-library button.lib-importall").count(), 0);
       assert.equal((await page.locator("#status").textContent()).trim(), "3 skills are in the library now");
       assert.equal(await scrolled(page), before, "the click scrolls nothing");
@@ -100,11 +103,14 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert.match(await all.getAttribute("title"), /将这 3 个技能导入资源库/);
       const before = await scrolled(page);
       await all.click();
+      // the agents to give them to are ticked in its menu, Bring in at its foot
+      await page.locator(".proto-menu .pm-go").click();
       await page.waitForTimeout(300);
       assert.deepEqual(posts, [["grilling", "orca-cli", "notes"]]);
-      assert.equal(await page.locator("#view-library .lib-row").count(), 1, "the one not brought in is still listed");
+      assert.equal(await page.locator("#view-library .lib-row:not(.lib-hub)").count(), 1, "the one not brought in is still listed");
       assert.equal(await page.locator("#view-library button.lib-importall").count(), 0, "no Bring in all for a single row");
-      assert.equal((await page.locator("#status").textContent()).trim(), "notes 未能导入：no skill called notes in the agents");
+      // how many came, beside the one that didn't
+      assert.equal((await page.locator("#status").textContent()).trim(), "2 个技能已加入资源库 · notes 未能导入：no skill called notes in the agents");
       assert.equal(await scrolled(page), before, "the click scrolls nothing");
     });
 

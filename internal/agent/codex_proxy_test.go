@@ -2,8 +2,10 @@ package agent
 
 import (
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -95,6 +97,11 @@ func TestCodexProxyFor(t *testing.T) {
 		// the system says direct, and the environment isn't asked (codex-cli
 		// 0.162.1 with HTTP_PROXY set sent nothing to it)
 		{"respect: no system proxy, env not read", respect, map[string]string{"HTTP_PROXY": clash}, netproxy.Proxy{}, "darwin", ""},
+		// #4147: magpie reads GNOME's proxy on Linux, which Codex's reqwest
+		// never does; only the environment counts there
+		{"Linux desktop proxy not read", plain, nil, netproxy.Proxy{URL: clash, HTTP: clash}, "linux", ""},
+		{"Linux desktop proxy, HTTP_PROXY", plain, map[string]string{"HTTP_PROXY": socks}, netproxy.Proxy{URL: clash, HTTP: clash}, "linux", socks},
+		{"respect: Linux desktop proxy not read", respect, nil, netproxy.Proxy{URL: clash, HTTP: clash}, "linux", ""},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -171,9 +178,7 @@ func TestCodexEnvTakesLoginShell(t *testing.T) {
 
 // A proxy's own 502 isn't magpie; a proxy that passes the request on is.
 func TestRealProxyProbe(t *testing.T) {
-	gw := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		io.WriteString(w, `{"name":"magpie"}`)
-	}))
+	gw := httptest.NewServer(gateway.New().Handler())
 	defer gw.Close()
 	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "upstream", http.StatusBadGateway)
@@ -256,53 +261,6 @@ func socksOnly(t *testing.T) string {
 	return ln.Addr().String()
 }
 
-// Muma102kMichael on X: Codex 502 on every project and every new chat once
-// magpie took it over, its requests for 127.0.0.1 sent through a proxy that
-// didn't pass them on. Failover, which magpie writes uninvited, is never
-// written then, and one written before goes again; once the proxy passes
-// them on, it is.
-func TestCodexFailoverHeldWhileProxyDoesNotPassOn(t *testing.T) {
-	claims := func(m map[string]any) string {
-		b, _ := json.Marshal(m)
-		return "h." + base64.RawURLEncoding.EncodeToString(b) + ".s"
-	}
-	auth := func(email, acct string) map[string]any {
-		return map[string]any{"auth_mode": "chatgpt", "tokens": map[string]any{
-			"id_token":      claims(map[string]any{"email": email}),
-			"access_token":  claims(map[string]any{"exp": time.Now().Add(time.Hour).Unix()}),
-			"refresh_token": "r-" + acct, "account_id": acct}}
-	}
-	me, _ := json.Marshal(auth("me@example.com", "acct-1"))
-	home, read := codexHome(t, string(me), "model = \"gpt-5.5\"\n")
-	b, _ := json.Marshal([]map[string]any{{"agent": "codex", "user": "spare@example.com", "on": true,
-		"seen": time.Now(), "auth": auth("spare@example.com", "acct-2")}})
-	os.MkdirAll(filepath.Dir(provider.Path()), 0o755)
-	os.WriteFile(filepath.Join(filepath.Dir(provider.Path()), "logins.json"), b, 0o600)
-
-	works := false
-	proxyAs(t, nil, netproxy.Proxy{URL: "http://127.0.0.1:7890", HTTP: "http://127.0.0.1:7890", Bypass: []string{"localhost", "127.*"}}, "windows", &works)
-	cx := codex(home)
-	sync := func() string {
-		t.Helper()
-		reachForget()
-		if err := cx.Sync(); err != nil {
-			t.Fatal(err)
-		}
-		return read()
-	}
-	if cfg := sync(); strings.Contains(cfg, "openai_base_url") {
-		t.Fatalf("written while the proxy doesn't pass it on:\n%s", cfg)
-	}
-	works = true
-	if cfg := sync(); !strings.Contains(cfg, `openai_base_url = "`+gateway.URL()) {
-		t.Fatalf("not written once the proxy passes it on:\n%s", cfg)
-	}
-	works = false
-	if cfg := sync(); strings.Contains(cfg, "openai_base_url") || !strings.Contains(cfg, `model = "gpt-5.5"`) {
-		t.Fatalf("kept once the proxy stopped passing it on:\n%s", cfg)
-	}
-}
-
 // Connected to magpie, with the gateway up but Codex's way to it through a
 // proxy that answers 502: the row says so, which proxy and where it is set,
 // rather than connected (kind "proxied"); once the proxy passes it on, or
@@ -370,10 +328,12 @@ func TestCodexProxiedDriftShowsNoCredentials(t *testing.T) {
 }
 
 // Leon920717 on X: with magpie quit, Codex CLI kept retrying the gateway
-// till magpie was open again. The failover base URL magpie wrote goes as
-// the magpie serving the gateway quits (EndCodexFailover), and the next
-// start's Sync writes it again; a base URL the user wrote stays.
+// till magpie was open again. The failover base URL a magpie from before
+// wrote goes as the magpie serving the gateway quits (EndCodexFailover),
+// and the next start's Sync doesn't write it again (TylerBai_loveai on X);
+// a base URL the user wrote stays.
 func TestCodexFailoverEndsWithMagpie(t *testing.T) {
+	relay := fakeRelayQuitProcesses(t)
 	claims := func(m map[string]any) string {
 		b, _ := json.Marshal(m)
 		return "h." + base64.RawURLEncoding.EncodeToString(b) + ".s"
@@ -396,12 +356,10 @@ func TestCodexFailoverEndsWithMagpie(t *testing.T) {
 	}
 	logins(true)
 	cx := codex(home)
-	if err := cx.Sync(); err != nil {
+	if err := edit.SetTOMLTop(cx.Path, edit.KV{Path: "openai_base_url", Value: here(home).codexURL()}); err != nil {
 		t.Fatal(err)
 	}
-	if cfg := read(); !strings.Contains(cfg, "openai_base_url") {
-		t.Fatalf("failover not written:\n%s", cfg)
-	}
+	stash(map[string]string{"codex.failover": "1"})
 	wasKeep := keepCodexDaemon
 	t.Cleanup(func() { keepCodexDaemon = wasKeep })
 	var asked []string
@@ -409,8 +367,8 @@ func TestCodexFailoverEndsWithMagpie(t *testing.T) {
 		asked = append(asked, h)
 		return provider.CodexDaemonCheck{}
 	}
-	if err := EndCodexFailover(); err != nil {
-		t.Fatal(err)
+	if ended, err := EndCodexFailover(); err != nil || !ended {
+		t.Fatalf("failover not said ended (%v): the open threads get no relay", err)
 	}
 	if cfg := read(); strings.Contains(cfg, "openai_base_url") || !strings.Contains(cfg, `model = "gpt-5.5"`) {
 		t.Fatalf("magpie quit, Codex still pointed at it:\n%s", cfg)
@@ -419,12 +377,15 @@ func TestCodexFailoverEndsWithMagpie(t *testing.T) {
 	if len(asked) != 1 || asked[0] != filepath.Dir(cx.Path) {
 		t.Fatalf("app-server not brought up to date on quit: %q", asked)
 	}
+	if err := RelayOpenCodex(); err != nil || len(relay.relays) != 1 {
+		t.Fatalf("legacy failover left no relay for the old Codex: %v, %+v", err, relay.relays)
+	}
 	asked = nil
 	if err := cx.Sync(); err != nil {
 		t.Fatal(err)
 	}
-	if cfg := read(); !strings.Contains(cfg, "openai_base_url") {
-		t.Fatalf("not written again on the next start:\n%s", cfg)
+	if cfg := read(); strings.Contains(cfg, "openai_base_url") {
+		t.Fatalf("written again on the next start:\n%s", cfg)
 	}
 
 	// the user's own base URL, with no failover on, stays
@@ -436,8 +397,8 @@ func TestCodexFailoverEndsWithMagpie(t *testing.T) {
 	if err := edit.SetTOMLTop(cx.Path, edit.KV{Path: "openai_base_url", Value: base}); err != nil {
 		t.Fatal(err)
 	}
-	if err := EndCodexFailover(); err != nil {
-		t.Fatal(err)
+	if ended, err := EndCodexFailover(); err != nil || ended {
+		t.Fatalf("the user's own base URL said ended (%v): a relay would take the port for nothing", err)
 	}
 	if cfg := read(); !strings.Contains(cfg, `openai_base_url = "`+base+`"`) {
 		t.Fatalf("the user's base URL was taken:\n%s", cfg)
@@ -448,10 +409,11 @@ func TestCodexFailoverEndsWithMagpie(t *testing.T) {
 }
 
 // CC Switch with "unify Codex session history" on (xuxing0727 on X) runs
-// the official sign-in as its "custom" mirror, so failover goes on that
-// table's base_url rather than openai_base_url: it too waits for the proxy
-// to pass Codex on, and goes as the magpie serving the gateway quits.
-func TestCodexMirrorFailoverHeldAndEndsWithMagpie(t *testing.T) {
+// the official sign-in as its "custom" mirror, so failover went on that
+// table's base_url rather than openai_base_url: one a magpie from before
+// wrote goes as the magpie serving the gateway quits.
+func TestCodexMirrorFailoverEndsWithMagpie(t *testing.T) {
+	relay := fakeRelayQuitProcesses(t)
 	// CC Switch's own bytes (src-tauri services/provider/mod.rs)
 	const unified = "model_provider = \"custom\"\nmodel = \"gpt-5.5\"\n\n" +
 		"[model_providers.custom]\nname = \"OpenAI\"\nrequires_openai_auth = true\nsupports_websockets = true\nwire_api = \"responses\"\n"
@@ -477,28 +439,136 @@ func TestCodexMirrorFailoverHeldAndEndsWithMagpie(t *testing.T) {
 	t.Cleanup(func() { keepCodexDaemon = wasKeep })
 	keepCodexDaemon = func(context.Context, string, time.Time) provider.CodexDaemonCheck { return provider.CodexDaemonCheck{} }
 
-	works := false
-	proxyAs(t, map[string]string{"HTTP_PROXY": "http://127.0.0.1:7890"}, netproxy.Proxy{}, "darwin", &works)
 	cx := codex(home)
-	sync := func() string {
-		t.Helper()
-		reachForget()
-		if err := cx.Sync(); err != nil {
-			t.Fatal(err)
-		}
-		return read()
+	if err := edit.SetTOMLKey(cx.Path, "model_providers.custom", "base_url", here(home).codexURL()); err != nil {
+		t.Fatal(err)
 	}
-	if cfg := sync(); strings.Contains(cfg, "base_url") {
-		t.Fatalf("written while the proxy doesn't pass it on:\n%s", cfg)
-	}
-	works = true
-	if cfg := sync(); !strings.Contains(cfg, `base_url = "`+gateway.URL()) {
-		t.Fatalf("not written once the proxy passes it on:\n%s", cfg)
-	}
-	if err := EndCodexFailover(); err != nil {
+	stash(map[string]string{"codex.mirror_failover": "custom"})
+	if _, err := EndCodexFailover(); err != nil {
 		t.Fatal(err)
 	}
 	if cfg := read(); strings.Contains(cfg, "base_url") || !strings.Contains(cfg, `model_provider = "custom"`) || !strings.Contains(cfg, "supports_websockets = true") {
 		t.Fatalf("magpie quit, CC Switch's mirror still pointed at it:\n%s", cfg)
+	}
+	if err := RelayOpenCodex(); err != nil || len(relay.relays) != 1 {
+		t.Fatalf("mirror failover left no relay for the old Codex: %v, %+v", err, relay.relays)
+	}
+}
+
+// At quit, a relay is left at the gateway's own address for the Codex
+// processes running then (idkatbro on X: an open thread got 503 until
+// magpie was opened again); none when no Codex runs, and none for a
+// gateway on another computer's address, which a relay here can't take.
+func TestRelayOpenCodexLeftForRunningCodex(t *testing.T) {
+	stashHome(t)
+	wasStart, wasPIDs, wasStarted := startRelay, codexPIDs, codexProcessStarted
+	t.Cleanup(func() { startRelay, codexPIDs, codexProcessStarted = wasStart, wasPIDs, wasStarted })
+	type call struct {
+		addr string
+		pids []int
+	}
+	var started []call
+	startRelay = func(addr string, pids []int) error {
+		started = append(started, call{addr, pids})
+		return nil
+	}
+	running := []int{41, 42}
+	codexPIDs = func(context.Context) ([]int, error) { return running, nil }
+	codexProcessStarted = func(int) (time.Time, error) { return time.Now().Add(-time.Hour), nil }
+	remember := func() {
+		t.Helper()
+		home, _ := os.UserHomeDir()
+		if err := rememberCodexRelay(here(home), gateway.URL()+gateway.CodexPath); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Setenv("MAGPIE_ADDR", "127.0.0.1:3499")
+	remember()
+	if err := RelayOpenCodex(); err != nil {
+		t.Fatal(err)
+	}
+	if len(started) != 1 || started[0].addr != "127.0.0.1:3499" || len(started[0].pids) != 2 {
+		t.Fatalf("no relay for the open Codex: %+v", started)
+	}
+	// a gateway on every interface is reached on loopback, and relayed
+	t.Setenv("MAGPIE_ADDR", "0.0.0.0:3498")
+	remember()
+	if err := RelayOpenCodex(); err != nil || len(started) != 2 || started[1].addr != "127.0.0.1:3498" {
+		t.Fatalf("%v %+v", err, started)
+	}
+	running = nil
+	if err := RelayOpenCodex(); err != nil || len(started) != 2 {
+		t.Fatalf("a relay with no Codex running: %v %+v", err, started)
+	}
+	running = []int{41}
+	t.Setenv("MAGPIE_ADDR", "192.0.2.7:3425")
+	if err := RelayOpenCodex(); err != nil || len(started) != 2 {
+		t.Fatalf("a relay for another computer's address: %v %+v", err, started)
+	}
+}
+
+// linrongbin16 on Discord: Codex on Windows, every turn "502 Bad Gateway:
+// Unknown error, url: http://127.0.0.1:3425/v1/responses" and its own
+// codex_tui MCP server on 127.0.0.1 failing with 502, through a proxy set
+// where Codex runs, which magpie doesn't see. The row said "bypassed,
+// restart it", and Reconnect and a restart changed nothing. A model
+// request Codex logged as answered at magpie's address, which magpie
+// never got, is "proxied", told how to fix it; one magpie saw is not.
+func TestCodexAnsweredUnseenIsProxied(t *testing.T) {
+	fakeReach(t, map[string]bool{gateway.URL(): true})
+	home, _ := codexAt(t, gateway.URL())
+	proxyAs(t, map[string]string{}, netproxy.Proxy{}, "windows", nil)
+	defer func(s time.Time) { started = s }(started)
+	started = time.Now().Add(-time.Hour)
+	var saw time.Time
+	defer func(f func(string) time.Time) { lastSeen = f }(lastSeen)
+	lastSeen = func(string) time.Time { return saw }
+	m := appliedLoad()
+	rec := m["codex"]
+	rec.At = time.Now().Add(-10 * time.Minute)
+	m["codex"] = rec
+	appliedSave(m)
+	used := time.Now().Add(-5 * time.Minute)
+	os.WriteFile(filepath.Join(home, ".codex", "history.jsonl"), []byte(fmt.Sprintf(`{"session_id":"s","ts":%d,"text":"hi"}`+"\n", used.Unix())), 0o600)
+
+	db, err := sql.Open("sqlite", filepath.Join(home, ".codex", "logs_2.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE logs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, ts_nanos INTEGER NOT NULL,
+		level TEXT NOT NULL, target TEXT NOT NULL, feedback_log_body TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	// as Codex 0.177.1 logged it on Windows, through a proxy that answers
+	// 502 with no body
+	at := used.Add(time.Second)
+	answered := func(at time.Time, url string) {
+		db.Exec(`INSERT INTO logs (ts, ts_nanos, level, target, feedback_log_body) VALUES (?, 0, 'DEBUG', 'codex_http_client::client', ?)`, at.Unix(),
+			`session_loop{thread_id=01a2687e-e1bc-7211-977d-4cf0b83a844f}:turn{otel.name="session_task.turn" model=lingqu-gpt/gpt-6.2-sol}:model_client.stream_responses_api{wire_api=responses transport="responses_http"}: `+
+				`Request completed method=POST url=`+url+` status=502 Bad Gateway headers={"date": "Sat, 12 Dec 2026 04:24:45 GMT", "connection": "keep-alive", "keep-alive": "timeout=5", "transfer-encoding": "chunked"} version=HTTP/1.1`)
+		forgetReached()
+	}
+	answered(at, gateway.URL()+"/v1/responses")
+	d := driftSettled(t, codex(home))
+	if d == nil || d.Kind != "proxied" || d.Addr != "" {
+		t.Fatalf("answered at magpie's address, never seen: %+v", d)
+	}
+	for _, s := range []string{"502 Bad Gateway", "never got it", "won't help", "NO_PROXY", "Don't use the proxy server", "DIRECT", "Disconnect"} {
+		if !strings.Contains(d.Detail, s) {
+			t.Fatalf("detail without %q: %s", s, d.Detail)
+		}
+	}
+	// a request magpie got, answered 502 by magpie itself, is magpie's
+	saw = at.Add(-time.Second)
+	if d := driftSettled(t, codex(home)); d != nil {
+		t.Fatalf("a request magpie saw: %+v", d)
+	}
+	// one answered elsewhere says nothing of magpie
+	saw = time.Time{}
+	answered(at.Add(time.Second), "https://api.openai.com/v1/responses")
+	if d := driftSettled(t, codex(home)); d != nil && d.Kind == "proxied" {
+		t.Fatalf("answered elsewhere: %+v", d)
 	}
 }

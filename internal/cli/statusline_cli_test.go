@@ -1,13 +1,19 @@
 package cli
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/provider"
 )
 
@@ -47,6 +53,11 @@ func statuslineGateway(t *testing.T, now time.Time) *httptest.Server {
 			t.Errorf("statusline asked %s: that reads the vendors, not what magpie kept", r.URL)
 			http.Error(w, "vendor read", 500)
 			return
+		}
+		// each window's whole is a pass over the usage log the line never
+		// shows, and a Codex status line asks every 5 s (EKvan)
+		if r.URL.Query().Get("holds") != "0" {
+			t.Errorf("statusline asked %s: without holds=0 the gateway reckons windows' wholes it never shows", r.URL)
 		}
 		json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": quotas})
 	})
@@ -94,5 +105,103 @@ func TestStatuslineGatewayOff(t *testing.T) {
 	}
 	if d := time.Since(start); d > 30*time.Second {
 		t.Fatalf("statusline took %s with the gateway off", d)
+	}
+}
+
+// A Claude Code on another computer than the gateway asks the gateway for
+// the line (curl, steven_4422's Docker): the real gateway's answer is the
+// line `magpie statusline` prints from the same gateway, every account and
+// with one named.
+func TestStatuslineEndpointIsTheCLIsLine(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	t.Setenv("MAGPIE_ADDR", "")
+	// plan cards are the keys of a provider with a plan source (Ollama
+	// Cloud's base); nothing here is called
+	for _, p := range []provider.Provider{
+		{ID: "alpha", Name: "Alpha", Key: "alpha-one", Chat: "http://127.0.0.1:1/v1", Anthropic: "https://ollama.com", Models: []string{"m1"}},
+		{ID: "beta", Name: "Beta", Key: "beta-one", Chat: "http://127.0.0.1:1/v1", Anthropic: "https://ollama.com", Models: []string{"m1"}},
+	} {
+		if err := provider.Save(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	kept := map[string]any{}
+	for i, k := range []struct{ id, key string }{{"alpha", "alpha-one"}, {"beta", "beta-one"}} {
+		sum := sha256.Sum256([]byte(k.key))
+		reset := time.Now().Add(2 * time.Hour)
+		kept[k.id+"/plan "+hex.EncodeToString(sum[:8])] = map[string]any{"at": time.Now().Add(-time.Minute), "quota": provider.SubscriptionQuota{
+			Provider: k.id, Windows: []provider.QuotaWindow{{Name: "5 hours", Used: float64(62 - 20*i), ResetsAt: &reset}, {Name: "7 days", Used: float64(41 + i), ResetsAt: &reset}}}}
+	}
+	b, _ := json.Marshal(kept)
+	if err := os.WriteFile(filepath.Join(filepath.Dir(provider.Path()), "quotas.json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	provider.ForgetKeptCardsForTest()
+	provider.ForgetBalances()
+	provider.ForgetPlanQuotas()
+	t.Cleanup(func() {
+		provider.ForgetKeptCardsForTest()
+		provider.ForgetBalances()
+		provider.ForgetPlanQuotas()
+	})
+
+	gw := httptest.NewServer(gateway.New().Handler())
+	t.Cleanup(gw.Close)
+	for _, only := range [][]string{nil, {"beta"}} {
+		want := statusline(strings.NewReader(""), only, gw.URL, time.Now())
+		if want == "" || (only == nil && !strings.Contains(want, "alpha") && !strings.Contains(want, "beta")) {
+			t.Fatalf("magpie statusline %v printed %q: the fixture shows no account", only, want)
+		}
+		target := gw.URL + gateway.StatuslinePath
+		if len(only) > 0 {
+			target += "?only=" + strings.Join(only, ",")
+		}
+		res, err := http.Post(target, "application/json", strings.NewReader(""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		if res.StatusCode != 200 || strings.TrimSuffix(string(got), "\n") != want {
+			t.Errorf("%s: %d %q, `magpie statusline %v` prints %q", target, res.StatusCode, got, only, want)
+		}
+	}
+}
+
+// What Kimi Code 2.10 hands its [status_line] command on stdin
+// (statusLinePayload in src/tui): the session in camelCase, the model by
+// the name its footer shows.
+const kimiStatusJSON = `{"model":"magpie/claude/claude-opus-5-5","cwd":"/Users/me/work","gitBranch":"main","permissionMode":"auto","planMode":true,"contextUsage":0.12,"contextTokens":24000,"maxContextTokens":200000,"sessionId":"session_01JX","version":"2.10.0"}`
+
+// makaba on Discord: Kimi Code's /usage shows no quota on magpie. Its
+// footer's first line, which magpie's line takes the place of, leads with
+// Kimi's modes and model as Kimi showed them, then the accounts' windows;
+// Kimi names no session to magpie, so no route is asked for it.
+func TestStatuslineKimiCode(t *testing.T) {
+	now := time.Now()
+	s := statuslineGateway(t, now)
+	got := statusline(strings.NewReader(kimiStatusJSON), nil, s.URL, now)
+	want := "Never Ask plan magpie/claude/claude-opus-5-5 | claude a@example.com* 5h 62% 7d 41% | claude B 5h 0% 7d 30%"
+	if got != want {
+		t.Fatalf("Kimi Code's line =\n  %q\nwant\n  %q", got, want)
+	}
+	// manual mode, no plan: the model alone leads
+	manual := strings.NewReplacer(`"auto"`, `"manual"`, `"planMode":true`, `"planMode":false`).Replace(kimiStatusJSON)
+	if got := statusline(strings.NewReader(manual), []string{"codex"}, s.URL, now); got != "magpie/claude/claude-opus-5-5 | codex c@example.com 5h 10%" {
+		t.Fatalf("Kimi Code's line, manual = %q", got)
+	}
+	// no account to show: nothing, and Kimi draws its own line (its
+	// folder and branch with it) instead of a line of modes alone
+	if got := statusline(strings.NewReader(kimiStatusJSON), []string{"nobody"}, s.URL, now); got != "" {
+		t.Fatalf("Kimi Code's line with no account = %q, want nothing", got)
+	}
+	// a model name is printed into Kimi's terminal: no control characters
+	esc := strings.Replace(kimiStatusJSON, `magpie/claude/claude-opus-5-5`, `evil\u001b[2Jmodel`, 1)
+	if got := statusline(strings.NewReader(esc), nil, s.URL, now); strings.ContainsRune(got, 0x1b) {
+		t.Fatalf("an escape reached the line: %q", got)
 	}
 }

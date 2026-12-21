@@ -89,3 +89,71 @@ func TestGroupTakeOutKeepsARulesOtherModels(t *testing.T) {
 		t.Fatalf("members %v rules %+v", g.Members, g.Rules)
 	}
 }
+
+// A member sent Ultrafast reads "· Ultrafast" in the group's list, not
+// "· fast", as the CLI and the GUI say it (OoopsHh on X).
+func TestGroupMemberUltrafastShown(t *testing.T) {
+	home(t)
+	if err := provider.Save(provider.Provider{ID: "oa", Name: "OpenAI", Key: "k", Responses: "https://api.openai.com/v1", Models: []string{"gpt-6.2-sol", "gpt-6.1-sol"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := provider.SaveGroup(provider.Group{ID: "sol", Name: "Sol", Members: []string{"oa/gpt-6.2-sol", "oa/gpt-6.1-sol"},
+		Fast: []string{"oa/gpt-6.2-sol", "oa/gpt-6.1-sol"}, Ultra: []string{"oa/gpt-6.2-sol"}}); err != nil {
+		t.Fatal(err)
+	}
+	m := press(t, model{w: 120, h: 40}, "3", "enter")
+	v := m.View()
+	if !strings.Contains(v, "gpt-6.2-sol · Ultrafast") || strings.Contains(v, "gpt-6.2-sol · fast") {
+		t.Fatalf("Ultrafast not shown:\n%s", v)
+	}
+	if !strings.Contains(v, "gpt-6.1-sol · fast") {
+		t.Fatalf("fast not shown:\n%s", v)
+	}
+}
+
+// E on a group in the group sets it at a level of its own (tmr11235 on
+// X), kept beside it (GroupEfforts) and shown after it; F leaves it be.
+func TestGroupInGroupEffort(t *testing.T) {
+	home(t)
+	for _, g := range []provider.Group{
+		{ID: "inner", Name: "Inner", Members: []string{"a/m"}},
+		{ID: "top", Name: "Top", Members: []string{"group/inner"}},
+	} {
+		if err := provider.SaveGroup(g); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := press(t, model{w: 120, h: 40}, "3")
+	at := slices.IndexFunc(m.groups, func(g provider.Group) bool { return g.ID == "top" })
+	if at < 0 {
+		t.Fatalf("no top in %v", m.groups)
+	}
+	for range at {
+		m = press(t, m, "down")
+	}
+	m = press(t, m, "enter")
+	if m.mode != modeGroup || m.gsel != 0 {
+		t.Fatalf("mode %d, picked %d", m.mode, m.gsel)
+	}
+	m = press(t, m, "E")
+	wantFlash(t, m, true, "group/inner:low set")
+	if g := group(t, "top"); !slices.Equal(g.Members, []string{"group/inner"}) || g.GroupEffort("group/inner") != "low" {
+		t.Fatalf("members %v levels %v", g.Members, g.GroupEfforts)
+	}
+	if v := m.View(); !strings.Contains(v, "group/inner:low") {
+		t.Fatalf("level not shown:\n%s", v)
+	}
+	m = press(t, m, "F")
+	if g := group(t, "top"); len(g.Fast) != 0 {
+		t.Fatalf("fast %v", g.Fast)
+	}
+	for range 5 { // medium, high, xhigh, max, and back to following it
+		m = press(t, m, "E")
+	}
+	if g := group(t, "top"); g.GroupEfforts != nil {
+		t.Fatalf("still set %v", g.GroupEfforts)
+	}
+	if g := group(t, "inner"); len(g.GroupEfforts) != 0 || !slices.Equal(g.Members, []string{"a/m"}) {
+		t.Fatalf("inner changed: %+v", g)
+	}
+}

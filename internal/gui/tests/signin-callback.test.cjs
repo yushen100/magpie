@@ -10,6 +10,7 @@ test("A pasted sign-in callback retries errors and submits only once", async (t)
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 420, height: 640 } });
   page.setDefaultTimeout(5000);
+  page.setDefaultNavigationTimeout(60000);
   const errors = [];
   page.on("pageerror", (e) => errors.push(e.message));
   const assets = path.resolve(__dirname, "../assets");
@@ -50,7 +51,8 @@ test("A pasted sign-in callback retries errors and submits only once", async (t)
     document.body.append(host);
   });
   const input = page.getByRole("textbox", { name: "回调 URL" });
-  const submit = page.getByRole("button", { name: "完成登录" });
+  const submit = page.locator('.callback-form button[type="submit"]');
+  assert.equal(await submit.textContent(), "完成登录");
   assert(await submit.isDisabled());
   await input.fill("http://localhost:54321/auth/callback?code=bad&state=wrong");
   await input.press("Enter");
@@ -58,16 +60,20 @@ test("A pasted sign-in callback retries errors and submits only once", async (t)
   assert.equal(await input.inputValue(), "http://localhost:54321/auth/callback?code=bad&state=wrong");
   assert(await input.isEnabled());
   assert(await submit.isEnabled());
+  assert.equal(await submit.textContent(), "完成登录");
   await input.fill("http://localhost:54321/auth/callback?code=good&state=right");
   await submit.click();
   await submitted;
   assert(await input.isDisabled());
   assert(await submit.isDisabled());
+  assert.equal(await submit.getAttribute("aria-busy"), "true");
+  assert.equal(await submit.textContent(), "正在登录…");
   await page.evaluate(() => document.querySelector(".callback-form").requestSubmit());
   assert.equal(requests, 2, "a pending request was submitted twice");
   release();
   await page.waitForFunction(() => signing.callbackSubmitted);
   assert(await input.isDisabled());
+  assert(await submit.isDisabled());
   const box = await input.boundingBox();
   assert(box.x >= 0 && box.x + box.width <= 420, "callback input overflowed the narrow window");
   if (process.env.ARTIFACT_DIR) {

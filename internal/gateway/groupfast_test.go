@@ -353,3 +353,147 @@ func TestWithFastWire(t *testing.T) {
 		}
 	}
 }
+
+// The tier a member on a provider the user added goes at (KoiLx0 on X: a
+// relay that serves Ultrafast), for each of the group's speeds and the
+// provider's extra body, whichever API the agent spoke. The extra body's
+// service_tier fills in a member not sent fast; sent fast, the member is
+// never sent slower than the extra body asks (its Ultrafast stays), and
+// sent Ultrafast it is asked for it; a forced "!service_tier" goes over
+// all of them as it says.
+func TestFastMemberOwnProviderExtraTier(t *testing.T) {
+	cases := []struct {
+		name  string
+		extra provider.ExtraBody
+		fast  bool
+		ultra bool
+		want  any
+	}{
+		{"usual, no extra", nil, false, false, nil},
+		{"usual, extra ultrafast", provider.ExtraBody{"service_tier": json.RawMessage(`"ultrafast"`)}, false, false, "ultrafast"},
+		{"fast, extra ultrafast", provider.ExtraBody{"service_tier": json.RawMessage(`"ultrafast"`)}, true, false, "ultrafast"},
+		{"ultrafast, no extra", nil, true, true, "ultrafast"},
+		{"ultrafast, extra ultrafast", provider.ExtraBody{"service_tier": json.RawMessage(`"ultrafast"`)}, true, true, "ultrafast"},
+		{"fast, extra flex", provider.ExtraBody{"service_tier": json.RawMessage(`"flex"`)}, true, false, "priority"},
+		{"fast, forced flex", provider.ExtraBody{"!service_tier": json.RawMessage(`"flex"`)}, true, false, "flex"},
+		{"ultrafast, forced priority", provider.ExtraBody{"!service_tier": json.RawMessage(`"priority"`)}, true, true, "priority"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s, up := fasted(t)
+			p, _ := provider.Find("rl")
+			p.ExtraBody = c.extra
+			if err := provider.Save(*p); err != nil {
+				t.Fatal(err)
+			}
+			g := provider.Group{ID: "f", Name: "F", Members: []string{"rl/gpt-6.1-sol"}, Routing: provider.Ordered}
+			if c.fast {
+				g.Fast = []string{"rl/gpt-6.1-sol"}
+			}
+			if c.ultra {
+				g.Ultra = []string{"rl/gpt-6.1-sol"}
+			}
+			if err := provider.SaveGroup(g); err != nil {
+				t.Fatal(err)
+			}
+			for _, a := range fastAsks {
+				postProto(t, s, a.path, a.body)
+				host, path, _, body := up.last(t)
+				if host != "relay.example" || body["service_tier"] != c.want {
+					t.Errorf("%s: sent to %s%s service_tier %v, want %v: %v", a.name, host, path, body["service_tier"], c.want, body)
+				}
+			}
+		})
+	}
+}
+
+// A group's own speed (connor_yang on Discord: a group of GPT models from
+// several providers had its speed set one member at a time) sends each
+// member with a fast mode, and none of its own, at it: priority on an
+// OpenAI key, Claude's speed "fast" on an Anthropic one, Ultrafast where
+// the key offers it and priority where not. A member with no fast mode, one
+// held at the usual speed (Standard) and a group with no speed are sent as
+// the agent asked; a member's own speed wins over the group's.
+func TestGroupSpeed(t *testing.T) {
+	s, up := fasted(t)
+	save := func(speed string, members, fast, standard []string) {
+		t.Helper()
+		if err := provider.SaveGroup(provider.Group{ID: "f", Name: "F", Members: members, Fast: fast, Speed: speed, Standard: standard, Routing: provider.Ordered}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sent := func(what string, a struct{ name, path, body string }) (tier, speed any, fast bool) {
+		t.Helper()
+		r := postProto(t, s, a.path, a.body)
+		_, _, beta, body := up.last(t)
+		if _, ok := body["speed"]; ok != strings.Contains(beta, claudeFastBeta) {
+			t.Errorf("%s %s: speed %v with beta %q", what, a.name, body["speed"], beta)
+		}
+		return body["service_tier"], body["speed"], r.Tries[0].Fast
+	}
+	usual := func(what string) {
+		t.Helper()
+		for _, a := range fastAsks {
+			if tier, speed, fast := sent(what, a); tier != nil || speed != nil || fast {
+				t.Errorf("%s %s: sent tier %v speed %v fast %v", what, a.name, tier, speed, fast)
+			}
+		}
+	}
+
+	save("fast", []string{"oa/gpt-6.1-sol", "an/claude-opus-5-5"}, nil, nil)
+	if g, _, _ := provider.FindGroup("group/f"); g.Speed != provider.SpeedFast || len(g.Fast) != 0 {
+		t.Fatalf("saved speed %q fast %v", g.Speed, g.Fast)
+	}
+	for _, a := range fastAsks {
+		if tier, _, fast := sent("openai", a); tier != "priority" || !fast {
+			t.Errorf("openai %s: tier %v fast %v", a.name, tier, fast)
+		}
+	}
+	save("fast", []string{"an/claude-opus-5-5", "oa/gpt-6.1-sol"}, nil, nil)
+	for _, a := range fastAsks {
+		if tier, speed, fast := sent("anthropic", a); speed != "fast" || tier != nil || !fast {
+			t.Errorf("anthropic %s: tier %v speed %v fast %v", a.name, tier, speed, fast)
+		}
+	}
+
+	// no fast mode magpie can ask for: saved, and sent as asked
+	save("fast", []string{"rl/glm-5", "oa/gpt-6.1-sol"}, nil, nil)
+	usual("relay glm")
+	save("fast", []string{"an/claude-sonnet-5"}, nil, nil)
+	usual("sonnet")
+	// held at the usual speed whatever the group's says
+	save("fast", []string{"oa/gpt-6.1-sol", "an/claude-opus-5-5"}, nil, []string{"oa/gpt-6.1-sol"})
+	usual("standard")
+	// no speed: as the agent asks, the member held kept for when it has one
+	save("", []string{"oa/gpt-6.1-sol", "an/claude-opus-5-5"}, nil, []string{"oa/gpt-6.1-sol"})
+	if g, _, _ := provider.FindGroup("group/f"); g.Speed != "" || len(g.Standard) != 1 {
+		t.Fatalf("saved speed %q standard %v", g.Speed, g.Standard)
+	}
+	usual("no speed")
+
+	// Ultrafast where OpenAI's key offers it, on its Responses; priority
+	// on a model it doesn't name, and Claude's fast mode on Opus
+	responses := fastAsks[1]
+	save("ultrafast", []string{"oa/gpt-6.1-sol"}, nil, nil)
+	if tier, _, _ := sent("ultra sol", responses); tier != "ultrafast" {
+		t.Errorf("ultra sol: tier %v", tier)
+	}
+	save("ultra", []string{"oa/gpt-6.1-mini"}, nil, nil)
+	if tier, _, _ := sent("ultra mini", responses); tier != "priority" {
+		t.Errorf("ultra mini: tier %v", tier)
+	}
+	save("ultrafast", []string{"an/claude-opus-5-5"}, nil, nil)
+	if tier, speed, _ := sent("ultra opus", responses); speed != "fast" || tier != nil {
+		t.Errorf("ultra opus: tier %v speed %v", tier, speed)
+	}
+	// a member's own speed wins: fast of its own under the group's
+	// Ultrafast is priority
+	save("ultrafast", []string{"oa/gpt-6.1-sol"}, []string{"oa/gpt-6.1-sol"}, nil)
+	if tier, _, _ := sent("own fast", responses); tier != "priority" {
+		t.Errorf("own fast: tier %v", tier)
+	}
+
+	if err := provider.SaveGroup(provider.Group{ID: "f", Members: []string{"oa/gpt-6.1-sol"}, Speed: "warp"}); err == nil || !strings.Contains(err.Error(), "speed") {
+		t.Errorf("speed warp saved: %v", err)
+	}
+}

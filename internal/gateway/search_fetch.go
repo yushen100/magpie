@@ -10,16 +10,19 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/tidwall/gjson"
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/charset"
 
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/budget"
 	"github.com/yetone/magpie/internal/netproxy"
+	"github.com/yetone/magpie/internal/provider"
 )
 
 // The web search MCP server's second tool, web_fetch (#2286, blackrion):
@@ -31,7 +34,8 @@ import (
 // read for at most webFetchTimeout and webFetchRead bytes; an HTML page is
 // given as Markdown-like text, other text as it is, anything else refused.
 // A long page comes in parts of max_chars characters, offset naming where
-// the next starts.
+// the next starts. A search API a plugin gives may read the page in
+// magpie's place, when the user picked it (page_reader.go).
 
 const fetchMCPTool = "web_fetch"
 
@@ -61,9 +65,56 @@ type fetchArgs struct {
 	Offset   int    `json:"offset"`
 }
 
-// fetchMCPRun reads the page a web_fetch names, held to the calling gateway
-// key's limit as a search is.
-func (s *Server) fetchMCPRun(r *http.Request, a fetchArgs) (string, error) {
+func bridgeFetchTool(tools []Tool) Tool {
+	name := fetchMCPTool
+	for n := 2; slices.ContainsFunc(tools, func(t Tool) bool { return t.Name == name }); n++ {
+		name = fmt.Sprintf("%s_%d", fetchMCPTool, n)
+	}
+	t := fetchTool()
+	return Tool{
+		Name:        name,
+		Description: t["description"].(string),
+		Schema:      t["inputSchema"].(json.RawMessage),
+	}
+}
+
+func isClientFetchToolName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "webfetch", "web_fetch", "fetch_url", "read_url":
+		return true
+	}
+	return false
+}
+
+// clientOffersFetch reports whether the client offered a URL-fetching tool of
+// its own (declared on tools, including defer_loading, or carried inline in
+// Anthropic's deferred tool_addition / tool_definition blocks). Anthropic's
+// hosted server-side web_fetch_* tools carry no input_schema and are not
+// client-executed, so they leave magpie's web_fetch available.
+func clientOffersFetch(req *Request, from provider.Protocol, body []byte) bool {
+	for _, t := range req.Tools {
+		if isClientFetchToolName(t.Name) {
+			return true
+		}
+	}
+	if from == provider.Anthropic && hasDeferredTools(body) {
+		for _, t := range gjson.GetBytes(withoutDeferredTools(body), "tools").Array() {
+			typ := t.Get("type").String()
+			if typ != "" && typ != "custom" && !t.Get("input_schema").Exists() {
+				continue
+			}
+			if isClientFetchToolName(t.Get("name").String()) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// runWebFetch reads the page a web_fetch call names, held to who's gateway key
+// limit (budget.Reserve) and attributed to callFor when a PageReader plugin is
+// configured. Neither readPage nor the chat page's read_url is altered.
+func (s *Server) runWebFetch(ctx context.Context, who access.Identity, callFor *CallFor, a fetchArgs) (string, error) {
 	raw := strings.TrimSpace(a.URL)
 	if raw == "" {
 		return "", searchMCPError("web_fetch needs a url")
@@ -80,18 +131,25 @@ func (s *Server) fetchMCPRun(r *http.Request, a fetchArgs) (string, error) {
 		limit = webFetchChars
 	}
 	limit = min(limit, webFetchMaxChars)
-	release, refused := budget.Reserve(access.Caller(r.Context()), int64(len(raw)), "", limitClock())
+	release, refused := budget.Reserve(who, int64(len(raw)), "", limitClock())
 	if refused != nil {
 		return "", refused
 	}
 	defer release()
-	ctx, cancel := context.WithTimeout(netproxy.With(r.Context(), ""), webFetchTimeout)
-	defer cancel()
-	title, text, final, err := fetchPage(ctx, u)
+	// read by the reader Settings names when there is one (readPage), each
+	// row of it attributed to callFor
+	ctx = context.WithValue(netproxy.With(ctx, ""), searchForKey{}, callFor)
+	title, text, final, err := s.readPage(ctx, u)
 	if err != nil {
 		return "", searchMCPError("couldn't fetch " + u.Redacted() + ": " + err.Error())
 	}
 	return fetchPart(final, title, text, a.Offset, limit), nil
+}
+
+// fetchMCPRun reads the page a web_fetch names, held to the calling gateway
+// key's limit as a search is.
+func (s *Server) fetchMCPRun(r *http.Request, a fetchArgs) (string, error) {
+	return s.runWebFetch(r.Context(), access.Caller(r.Context()), &CallFor{Agent: callerOf(r).agent, MCP: true}, a)
 }
 
 // fetchPart is what web_fetch answers: where the page was read from, its

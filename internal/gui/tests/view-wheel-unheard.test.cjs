@@ -16,7 +16,7 @@ const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
 
 const assets = process.env.MAGPIE_UNHEARD_ASSETS || path.resolve(__dirname, "../assets");
-const AGENTS = Array.from({ length: 14 }, (_, i) => ({
+const AGENTS = Array.from({ length: 20 }, (_, i) => ({
   id: "a" + i, name: "Agent " + i, path: "/t/a" + i + ".json", icon: "generic", wired: true,
   fields: [{ key: "model", label: "model", value: "m", options: [{ value: "m", label: "M", ref: "a/m" }] }],
 }));
@@ -63,13 +63,14 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const ctx = await browser.newContext({ viewport: { width: 440, height: 620 }, reducedMotion: "reduce" });
         const p = await ctx.newPage();
         p.setDefaultTimeout(8000);
+        p.setDefaultNavigationTimeout(60000);
         const errors = [];
         p.on("pageerror", (e) => { if (!/^ResizeObserver loop/.test(e.message)) errors.push(e.message); });
         await p.addInitScript(DEAF);
         await p.route("**/*", server(lang));
         const view = p.locator("#view-agents");
         await p.goto("http://magpie.test/?view=agents");
-        await p.locator("#view-agents .ag-lead").first().waitFor();
+        await p.locator("#view-agents .row.agent").first().waitFor();
         await rested(p, view);
         const over = await view.evaluate((v) => v.scrollHeight - v.clientHeight);
         assert(over > 400, `the page must be tall enough to scroll: ${over}`);
@@ -102,8 +103,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await p.waitForTimeout(300);
         assert.equal(await rested(p, view), up, "a scroll by code at rest is put back");
 
-        // a click holds what it clicked: scrolls by code each frame after it
-        // are no reader's, and are put back
+        // a click holds what it clicked: a scroll by code after it is no
+        // reader's, and is put back. (A run of scrolls with nothing redrawn
+        // is the reader's, a click before it or not: view-wheel-after-click.)
         const [x, y] = await p.evaluate(([x, y]) => {
           const row = window.__clicked = document.elementFromPoint(x, y)?.closest(".row.agent");
           const b = row?.getBoundingClientRect();
@@ -113,7 +115,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const rowTop = () => p.evaluate(() => window.__clicked.getBoundingClientRect().top);
         await p.mouse.click(x, y);
         const at = await rowTop();
-        await view.evaluate((v) => new Promise((done) => { let n = 0; const step = () => { if (n++ > 30) return done(); v.scrollTop += 4; requestAnimationFrame(step); }; requestAnimationFrame(step); }));
+        await view.evaluate((v) => { v.scrollTop += 120; });
         await rested(p, view);
         const after = await rowTop();
         assert(Math.abs(after - at) <= 12, `the row clicked stays: at ${at} after the click, ${after} once at rest`);

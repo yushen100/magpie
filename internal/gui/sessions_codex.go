@@ -2,9 +2,74 @@ package gui
 
 import (
 	"slices"
+	"sync"
+	"time"
 
 	"github.com/yetone/magpie/internal/sessions"
+	"github.com/yetone/magpie/internal/usage"
 )
+
+// codexEffortOf and codexEffortHas are usage's, held by tests.
+var (
+	codexEffortOf  = usage.CodexModelEffort
+	codexEffortHas = usage.CodexModelEffortHas
+)
+
+// effortFirstWait is how long a Sessions answer waits for a period's first
+// Codex effort before it goes without it.
+var effortFirstWait = 2 * time.Second
+
+// effortFirsts are the periods whose first effort is being built for a page.
+var effortFirsts struct {
+	sync.Mutex
+	m map[usage.Period]chan struct{}
+}
+
+// codexEffortNow is p's Codex effort for a page's answer, or nil while
+// its first is built. That first is the ledger of all history: after an
+// update that re-keys the request index (rowSource), every call file is
+// read again for it, and a first Sessions open on a long history waited
+// minutes for it (Norethcy on X). The page is answered without the
+// effort meanwhile, and a later ask has it (listTag.effort).
+//
+// While the warm-up isn't over its last step builds All's (warmSteps),
+// in turn with the pages' reads (coldTurns); another period's is begun
+// here once it is, and waited for at most effortFirstWait.
+func codexEffortNow(p usage.Period) map[string][]sessions.ModelEffort {
+	if codexEffortHas(p) {
+		return codexEffortOf(p)
+	}
+	if coldTurnsTaken && !coldTurns.over.Load() {
+		return nil
+	}
+	effortFirsts.Lock()
+	done := effortFirsts.m[p]
+	if done == nil {
+		done = make(chan struct{})
+		if effortFirsts.m == nil {
+			effortFirsts.m = map[usage.Period]chan struct{}{}
+		}
+		effortFirsts.m[p] = done
+		go func() {
+			defer func() {
+				effortFirsts.Lock()
+				delete(effortFirsts.m, p)
+				effortFirsts.Unlock()
+				close(done)
+			}()
+			underTightGC(func() { codexEffortOf(p) })
+		}()
+	}
+	effortFirsts.Unlock()
+	t := time.NewTimer(effortFirstWait)
+	defer t.Stop()
+	select {
+	case <-done:
+		return codexEffortOf(p)
+	case <-t.C:
+		return nil
+	}
+}
 
 func addCodexModelEffort(s *sessions.Session, byThread map[string][]sessions.ModelEffort) {
 	if s.Agent != "codex" {
@@ -16,6 +81,9 @@ func addCodexModelEffort(s *sessions.Session, byThread map[string][]sessions.Mod
 	s.ModelEffort = slices.Clone(byThread[s.ID])
 }
 
+// addCodexSummaryModelEffort gives a top row its conversation's models
+// and efforts: its subagent threads are summed into it (Threads), as
+// their tokens are.
 func addCodexSummaryModelEffort(s *sessions.Summary, byThread map[string][]sessions.ModelEffort) {
 	if s.Agent != "codex" {
 		return
@@ -23,5 +91,14 @@ func addCodexSummaryModelEffort(s *sessions.Summary, byThread map[string][]sessi
 	if s.Role == "" {
 		s.Role = "unknown"
 	}
-	s.ModelEffort = slices.Clone(byThread[s.ID])
+	ids := s.Threads()
+	if len(ids) == 1 {
+		s.ModelEffort = slices.Clone(byThread[s.ID])
+		return
+	}
+	rows := make([][]sessions.ModelEffort, len(ids))
+	for i, id := range ids {
+		rows[i] = byThread[id]
+	}
+	s.ModelEffort = sessions.SumModelEffort(rows...)
 }

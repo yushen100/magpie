@@ -58,6 +58,7 @@ func pluginRecordIDs(spec string) ([]string, bool) {
 // installedSpec is the spec of the installed plugin named (by its spec or
 // its name, as plugin.Remove takes it), "" for none.
 func installedSpec(name string) string {
+	name = plugin.WithoutUser(name)
 	es := plugin.Load().Plugins
 	if i := slices.IndexFunc(es, func(e plugin.Entry) bool { return e.Spec == name }); i >= 0 {
 		return es[i].Spec
@@ -131,7 +132,14 @@ func takeBackLeft(spec string) error {
 // AddPlugin installs the plugin spec, as plugin.Add does, and puts back
 // what was set aside of it when it was last removed.
 func AddPlugin(ctx context.Context, spec string) (plugin.Entry, error) {
-	return addPluginWith(ctx, spec, addPlugin)
+	e, err := addPluginWith(ctx, spec, addPlugin)
+	if err == nil {
+		// a partner's plugin installed counts for it, as a provider added
+		// from a partner does (partner_events.go); one carried over from a
+		// backup (AddPlugins) is no new install
+		countPluginPartner(plugin.Name(e.Spec))
+	}
+	return e, err
 }
 
 // addPluginWith is AddPlugin, installing with add: plugin.Add for a name

@@ -7,7 +7,9 @@
 // as its row's trash takes it. Cancel posts nothing; one that can't be taken
 // out stays, still picked, its row saying why, and only those gone are said
 // to be removed; one alone that the change refuses keeps the sheet open.
-// The library's own Select and this one are never on together. Chromium and
+// The library's own Select and this one are never on together: each is in
+// its own part of the tab (In the library, In your agents), and opening
+// the other part ends the Select. Chromium and
 // WebKit, 1100px and 420px, en, zh, zh-TW, ja and de; no click moves the
 // page, nothing runs off it sideways. No backend: the API is faked here.
 const assert = require("node:assert/strict");
@@ -85,12 +87,27 @@ function server(lang, state, posts) {
 const reach = async (page, loc) => {
   for (let i = 0; i < 20; i++) {
     const b = await loc.boundingBox();
-    if (b && await loc.evaluate((e, [x, y]) => e.contains(document.elementFromPoint(x, y)), [b.x + b.width / 2, b.y + b.height / 2])) return;
-    await page.mouse.move(b.x + b.width / 2, Math.max(b.y - 40, 10));
-    await page.mouse.wheel(0, 120);
+    if (b && await loc.evaluate((e, [x, y]) => e.contains(document.elementFromPoint(x, y)), [b.x + b.width / 2, b.y + b.height / 2])) {
+      // the wheel's scroll has come to rest before the reader clicks
+      await page.evaluate(() => new Promise((done) => {
+        const at = () => [...document.querySelectorAll("*")].filter((e) => e.scrollTop).map((e) => e.scrollTop).join(" ");
+        let last = at(), still = 0;
+        const tick = () => { const now = at(); still = now === last ? still + 1 : 0; last = now; still >= 5 ? done() : requestAnimationFrame(tick); };
+        requestAnimationFrame(tick);
+      }));
+      return;
+    }
+    // the wheel over the list beside the thing, inside the window: up to
+    // one under the tabs at the top, down to one below the fold or under
+    // the bar or a note at the foot
+    const vh = page.viewportSize().height, up = b.y + b.height / 2 < vh / 2;
+    await page.mouse.move(b.x + b.width / 2, Math.min(Math.max(up ? b.y + b.height + 20 : b.y - 40, 10), vh - 10));
+    await page.mouse.wheel(0, up ? -120 : 120);
     await page.waitForTimeout(80);
   }
-  assert.fail(`${loc} is never out from under the bar`);
+  const b = await loc.boundingBox();
+  const over = b && await page.evaluate(([x, y]) => { const e = document.elementFromPoint(x, y); return e ? e.outerHTML.slice(0, 160) : "nothing"; }, [b.x + b.width / 2, b.y + b.height / 2]);
+  assert.fail(`${loc} is never out from under the bar: ${JSON.stringify(b)} ${over}`);
 };
 // a click where the thing is; nothing scrolls, and what was clicked stays put
 const press = async (page, loc) => {
@@ -131,9 +148,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const state = { found: FOUND.map((f) => ({ ...f })) };
         const posts = [], errors = [];
         const ctx = await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: "reduce" });
-        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); } catch {} });
+        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); localStorage.setItem("magpie.skillPart", "found"); } catch {} });
         const page = await ctx.newPage();
         page.setDefaultTimeout(5000);
+        page.setDefaultNavigationTimeout(60000);
         page.on("pageerror", (e) => errors.push(e.message));
         page.on("dialog", (d) => { errors.push("a browser dialog: " + d.message()); d.dismiss(); });
         await page.route("**/*", server(lang, state, posts));
@@ -151,24 +169,31 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         // Select: each row a box, its own buttons gone; the bar says to pick
         await press(page, select);
         await bar.locator(".lib-pickn.none").waitFor();
-        assert.equal((await bar.locator(".lib-pickn").textContent()).trim(), w("Pick skills to take them out of your agents together"));
+        assert.equal((await bar.locator(".lib-pickn").textContent()).trim(), w("Pick skills to bring them in or take them out of your agents together"));
         assert.equal(await rm.count(), 0, "Remove with nothing picked");
         assert.equal(await v.locator(".lib-found button.lib-icon.danger, .lib-found button.action").count(), 0, "a row kept its own buttons");
         assert.equal(await v.locator(".lib-found .lib-pickbox").count(), 4);
-        // one Select at a time: while either is on the other is dimmed,
-        // saying why, so neither click takes the other's bar away
+        // one Select at a time: the library's is in its own part, and
+        // opening a part ends the other's Select
         const libSelect = v.locator(".lib-skillshead .lib-select");
-        assert.equal(await libSelect.isDisabled(), true, "the library's Select while this one is on");
-        assert.equal(await libSelect.getAttribute("title"), w("Done picking the skills in your agents first"));
-        await press(page, bar.locator(".lib-pickdone"));
-        assert.equal(await bar.count(), 0);
+        const part = (k) => v.locator(`.lib-skillparts .opt[data-seg="${k}"]`);
+        assert.equal(await libSelect.count(), 0, "the library's Select in the agents' part");
+        await press(page, part("library"));
+        await libSelect.waitFor();
+        assert.equal(await bar.count(), 0, "the agents' Select outlived its part");
         assert.equal(await libSelect.isDisabled(), false);
         await press(page, libSelect);
         await v.locator(".lib-pickbar").waitFor();
-        assert.equal(await select.isDisabled(), true, "the found Select while the library's is on");
-        assert.equal(await select.getAttribute("title"), w("Done picking the library's skills first"));
-        await press(page, libSelect); // the head's Done: the bar's is library-pick-remove's
-        assert.equal(await v.locator(".lib-pickbar").count(), 0);
+        assert.equal(await v.locator(".lib-found").count(), 0, "the agents' rows in the library's part");
+        await press(page, part("found"));
+        await row("stuck").waitFor();
+        assert.equal(await v.locator(".lib-pickbar").count(), 0, "the library's Select outlived its part");
+        await press(page, part("library"));
+        await libSelect.waitFor();
+        assert.equal(await v.locator(".lib-pickbar").count(), 0, "the library's Select came back with its part");
+        await press(page, part("found"));
+        await row("stuck").waitFor();
+        assert.equal(await select.isDisabled(), false);
         await press(page, select);
         await bar.waitFor();
         assert.equal(await v.locator(".lib-skill .lib-pickbox").count(), 0);

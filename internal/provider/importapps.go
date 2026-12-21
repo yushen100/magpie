@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/tidwall/jsonc"
@@ -83,6 +84,7 @@ var appReaders = []struct {
 	asked    bool
 }{
 	{"alma", "Alma", almaPath, readAlma, false},
+	{"agy", "Antigravity CLI", agySettingsPath, readAgySettings, false},
 	{"cc-switch", "CC Switch", ccSwitchPath, readCCSwitch, false},
 	{"claude-code", "Claude Code", claudeSettingsPath, readClaudeSettings, false},
 	{"codex", "Codex", codexConfigPath, readCodexConfig, false},
@@ -123,13 +125,21 @@ func importSources(asked bool) []AppSource {
 }
 
 // ImportFromApps adds what the user picked, reading the sources again so
-// keys never pass through the window. It answers the names added.
-func ImportFromApps(picks []AppPick) ([]string, error) {
+// keys never pass through the window. It answers the names added. The
+// providers it adds alike but for their keys — an app that keeps an entry
+// a key, as CC Switch does, gives hundreds — are one provider with those
+// keys (see foldAdded).
+func ImportFromApps(picks []AppPick) (added []string, err error) {
 	sources := map[string]AppSource{}
 	for _, s := range ImportSources() {
 		sources[s.ID] = s
 	}
-	var added []string
+	var ids []string
+	defer func() {
+		if _, ferr := foldAdded(ids); ferr != nil && err == nil {
+			err = ferr
+		}
+	}()
 	for _, pk := range picks {
 		var it *AppImport
 		for i, x := range sources[pk.Source].Items {
@@ -204,6 +214,7 @@ func ImportFromApps(picks []AppPick) ([]string, error) {
 		if err := Save(p); err != nil {
 			return added, errorf("%s: %v", p.Name, err)
 		}
+		ids = append(ids, p.ID)
 		added = append(added, p.Name)
 	}
 	return added, nil
@@ -351,13 +362,7 @@ func sameProvider(a, b Provider) bool {
 	return false
 }
 
-func hostOf(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return ""
-	}
-	return strings.ToLower(u.Host)
-}
+func hostOf(raw string) string { return hostParts(raw).host }
 
 // endpoints are the base URLs an entry names, by protocol.
 type endpoints struct{ chat, responses, anthropic, gemini string }
@@ -368,12 +373,20 @@ type endpoints struct{ chat, responses, anthropic, gemini string }
 // host, like a coding plan), a custom one otherwise.
 func imported(name, key string, e endpoints, models []string) (Provider, string) {
 	e.chat, e.responses, e.anthropic, e.gemini = cleanBase(e.chat), cleanBase(e.responses), cleanBase(e.anthropic), cleanBase(e.gemini)
+	// an app still set up at an endpoint its vendor has moved since
+	// (Tencent's OpenClaw page still gives the Token Plan's old host) is
+	// imported at where it is now
+	for _, u := range []*string{&e.chat, &e.responses, &e.anthropic} {
+		if m, ok := movedEndpoints[strings.ToLower(*u)]; ok {
+			*u = cmp.Or(m.chat, m.responses, m.anthropic)
+		}
+	}
 	for _, u := range []string{e.chat, e.responses, e.anthropic, e.gemini} {
 		if u == "" {
 			continue
 		}
 		pu, err := url.Parse(u)
-		if err != nil || (pu.Scheme != "http" && pu.Scheme != "https") || pu.Host == "" || !strings.Contains(pu.Host, ".") && !strings.HasPrefix(pu.Host, "localhost") {
+		if err != nil || (pu.Scheme != "http" && pu.Scheme != "https") || !validImportHost(pu) {
 			return Provider{}, "its base URL isn't valid"
 		}
 		if gatewayURL(pu) {
@@ -412,6 +425,30 @@ func imported(name, key string, e endpoints, models []string) (Provider, string)
 	return p, ""
 }
 
+// validImportHost says u's host can be a relay's: a name with a dot,
+// localhost, an IP address (IPv6 in brackets), or a single-label name
+// with a port, as a LAN machine's is (http://codex-relay:8080, #4028).
+// A port is 1 through 65535; a colon with none after it is no port.
+func validImportHost(u *url.URL) bool {
+	host, port := u.Hostname(), u.Port()
+	if host == "" {
+		return false
+	}
+	bracketed := strings.HasPrefix(u.Host, "[")
+	if bracketed != strings.Contains(host, ":") || bracketed && net.ParseIP(host) == nil {
+		return false // brackets hold an IPv6 address, and one goes in them
+	}
+	if port == "" && strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	if port != "" {
+		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+			return false
+		}
+	}
+	return strings.Contains(host, ".") || strings.EqualFold(host, "localhost") || net.ParseIP(host) != nil || port != ""
+}
+
 func cleanBase(u string) string {
 	u = strings.TrimRight(strings.TrimSpace(u), "/")
 	if u != "" && !strings.Contains(u, "://") {
@@ -423,9 +460,12 @@ func cleanBase(u string) string {
 // gatewayURL is magpie's own address, on the port it listens on now or
 // the one Settings has: importing it would loop.
 func gatewayURL(u *url.URL) bool {
-	h := u.Hostname()
-	if h != "127.0.0.1" && h != "localhost" {
-		return false
+	h := strings.ToLower(u.Hostname())
+	if h != "localhost" {
+		ip := net.ParseIP(h)
+		if ip == nil || !ip.IsLoopback() {
+			return false
+		}
 	}
 	for _, a := range []string{settings.GatewayAddr(), settings.SavedAddr()} {
 		if _, p, err := net.SplitHostPort(a); err == nil && u.Port() == p {
@@ -492,6 +532,18 @@ func presetAt(e endpoints) (*PresetDef, *Region, bool) {
 }
 
 // ---- CC Switch -------------------------------------------------------------
+
+// CCSwitchDB is CC Switch's database, ~/.cc-switch/cc-switch.db on every
+// system (cc-switch src-tauri/src/config.rs, database/mod.rs), whose
+// usage history the Usage page counts (usage.ReadCCSwitch).
+func CCSwitchDB() string {
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".cc-switch", "cc-switch.db")
+}
+
+// CCSwitchUsage is the provider the calls read from CC Switch's history are
+// counted under, which magpie didn't send.
+const CCSwitchUsage = "cc-switch-usage"
 
 func ccSwitchPath() string {
 	home, _ := os.UserHomeDir()
@@ -769,6 +821,10 @@ func ccSwitchEntry(e ccEntry) (name, key string, eps endpoints, models []string,
 		switch api := strings.ToLower(str(s, "api", "npm", "type")); {
 		case strings.Contains(api, "anthropic"):
 			eps.anthropic = base
+		case strings.Contains(api, "google"), strings.Contains(api, "gemini"):
+			// OpenCode's @ai-sdk/google, Pi's google-generative-ai: Gemini's
+			// own API, at a base that holds its version (…/v1beta)
+			eps.gemini = base
 		case strings.Contains(api, "responses"):
 			eps.responses = base
 		default:

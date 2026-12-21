@@ -3,7 +3,9 @@
 // Detect APIs and per-model detection, and a model list's refresh (neiko
 // and gys619 on Discord: a test left no trace in the request log). Each
 // such request is one row of the request log, marked as magpie's own test
-// (usage.SourceProbe) and never counted in a usage or cost total.
+// (usage.SourceProbe) and never counted in a usage or cost total; a model
+// list that was answered is left out there (usage's quietProbe), as magpie
+// asks for lists by itself all day.
 //
 // The provider package marks a context with the kind of test (With); every
 // request sent under it is written down once, by the provider's Do or by
@@ -14,7 +16,9 @@ package probelog
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -125,7 +129,7 @@ func Note(ctx context.Context, u, method string, start time.Time, status int, er
 	if r.Provider == "" {
 		r.Provider = "magpie" // never "": the log reads that as turned away
 	}
-	Sink(r)
+	write(r)
 }
 
 // NoteResult writes down one request that isn't sent through an HTTP
@@ -140,6 +144,47 @@ func NoteResult(ctx context.Context, endpoint string, start time.Time, status in
 		Endpoint: endpoint, Status: status, Millis: time.Since(start).Milliseconds(), Error: errText}
 	if r.Provider == "" {
 		r.Provider = "magpie"
+	}
+	write(r)
+}
+
+// repeatEvery is how long a model list that failed as the one before it
+// did, at the same place, isn't written down again. A list magpie asks for
+// by itself (KeepNewListed, every minute while one has none) of a server
+// that isn't there, Ollama on a computer it isn't running on, wrote a row
+// a minute to usage.jsonl for as long as magpie ran, and every reader of
+// the log read it again (#8752). The first failure is written, and the
+// same one again once repeatEvery has gone by, so the Requests page still
+// says why the models are missing; a list that answered forgets it, so
+// the next failure is written at once.
+const repeatEvery = time.Hour
+
+var repeats = struct {
+	sync.Mutex
+	last map[string]repeat // by where the list was asked
+}{last: map[string]repeat{}}
+
+type repeat struct {
+	how string // the outcome: status and error
+	at  time.Time
+}
+
+// write hands r to Sink, unless it is a failed model list repeating the
+// one written before it.
+func write(r Row) {
+	if r.Kind == KindList {
+		where := r.Provider + "\x00" + r.Account + "\x00" + r.Host + "\x00" + r.Endpoint
+		how := strconv.Itoa(r.Status) + "\x00" + r.Error
+		repeats.Lock()
+		if r.Status >= 200 && r.Status < 400 && r.Error == "" {
+			delete(repeats.last, where)
+		} else if last, ok := repeats.last[where]; ok && last.how == how && r.Time.Sub(last.at) < repeatEvery && !r.Time.Before(last.at) {
+			repeats.Unlock()
+			return
+		} else {
+			repeats.last[where] = repeat{how, r.Time}
+		}
+		repeats.Unlock()
 	}
 	Sink(r)
 }

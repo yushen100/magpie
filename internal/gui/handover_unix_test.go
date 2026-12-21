@@ -52,6 +52,8 @@ func TestHandoverSuccessor(t *testing.T) {
 // as the app does, to restart; what it set is put back after.
 func handoverSandbox(t *testing.T, up string) *gateway.Server {
 	t.Helper()
+	resetReaching()
+	t.Cleanup(resetReaching)
 	if err := provider.Save(provider.Provider{ID: "plan", Name: "Plan", Key: "upstream", Chat: up + "/v1", Models: []string{"m1"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -65,13 +67,20 @@ func handoverSandbox(t *testing.T, up string) *gateway.Server {
 	}
 	startExe = exe
 	handoverHost.Store(true)
+	oldExit := exitNow
+	exitNow = func(int) { t.Error("the magpie that handed over was made to exit before its deadline") }
 	t.Cleanup(func() {
+		if d := quitDeadline.Swap(nil); d != nil {
+			d.Stop()
+		}
+		exitNow = oldExit
 		endBackend()
 		serving.Wait()
 		backendCtx, endBackend = context.WithCancel(context.Background())
 		served.Store(nil)
 		pending.Store(nil)
 		handedOver.Store(false)
+		restartArranged.Store(false)
 		handoverHost.Store(false)
 		startExe, helloWait, ackWait = oldExe, oldHello, oldAck
 		startBeside, relaunchBinary = oldStart, oldRelaunch
@@ -110,19 +119,29 @@ func slowUpstream(t *testing.T, release <-chan struct{}) *httptest.Server {
 	return up
 }
 
-// servedByPid is the pid of the magpie answering at addr, 0 when none.
+// servedByPid is the pid of the magpie answering at addr within 2s, 0
+// when none: for a poll. A check that something answers uses answeredBy.
 func servedByPid(addr string) int {
-	c := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{DisableKeepAlives: true}}
+	pid, _ := answeredBy(addr, 2*time.Second)
+	return pid
+}
+
+// answeredBy is the pid that answers GET / on addr, or why none did within
+// wait.
+func answeredBy(addr string, wait time.Duration) (int, error) {
+	c := &http.Client{Timeout: wait, Transport: &http.Transport{DisableKeepAlives: true}}
 	r, err := c.Get("http://" + addr + "/")
 	if err != nil {
-		return 0
+		return 0, err
 	}
 	defer r.Body.Close()
 	var info struct {
 		Pid int `json:"pid"`
 	}
-	json.NewDecoder(r.Body).Decode(&info)
-	return info.Pid
+	if err := json.NewDecoder(r.Body).Decode(&info); err != nil {
+		return 0, err
+	}
+	return info.Pid, nil
 }
 
 // xuanwo on X: a restart to update on a Mac or Linux hands the gateway to
@@ -203,8 +222,18 @@ func TestRestartHandsTheGatewayOver(t *testing.T) {
 		}
 	}()
 
-	if !beginHandover("", startExe, false, "") {
+	// a loop that reaches other computers (#8280)
+	var loop aLoop
+	keepReaching(loop.run)
+	waitFor(t, "the loop never ran", func() bool { return loop.running.Load() == 1 })
+
+	if !beginHandover("", startExe, false, "", false) {
 		t.Fatal("the restart didn't hand over")
+	}
+	// ended as the handover begins, from the copy the update moved aside,
+	// not once the new one has taken the gateway
+	if ctx := *loop.ctx.Load(); ctx.Err() == nil {
+		t.Fatal("a loop reaching other computers runs on into the handover")
 	}
 	quit := make(chan struct{})
 	leave(func() { close(quit) })
@@ -215,6 +244,10 @@ func TestRestartHandsTheGatewayOver(t *testing.T) {
 	if !handedOver.Load() {
 		t.Fatal("the new one serves, and this one doesn't know it handed over")
 	}
+	// and is gone by the end of its drain, whatever holds its quit up (#4938)
+	if quitDeadline.Load() == nil {
+		t.Fatal("the magpie that handed over has no deadline to quit by")
+	}
 	// the old one keeps its stream past the 2s an ordinary end gives
 	// requests (gateway.shortDrain), and so doesn't quit yet
 	select {
@@ -222,9 +255,15 @@ func TestRestartHandsTheGatewayOver(t *testing.T) {
 		t.Fatal("quit with a reply streaming")
 	case <-time.After(3 * time.Second):
 	}
+	// an answer is waited for: a busy CI runner kept one past the 2s the
+	// polls above give, and that read as "reached pid 0" (#8419)
 	for range 5 {
-		if pid := servedByPid(addr); pid != child.Process.Pid {
-			t.Fatalf("a request after the handover reached pid %d", pid)
+		pid, err := answeredBy(addr, 30*time.Second)
+		if err != nil {
+			t.Fatalf("a request after the handover got no answer: %v", err)
+		}
+		if pid != child.Process.Pid {
+			t.Fatalf("a request after the handover reached pid %d, not the new magpie's %d", pid, child.Process.Pid)
 		}
 	}
 	stop()
@@ -279,7 +318,7 @@ func TestHandoverNotMadeRestartsAsBeforeOnceIdle(t *testing.T) {
 			if line, err := stream.ReadString('\n'); err != nil || !strings.Contains(line, "first") {
 				t.Fatalf("the stream's first chunk: %q %v", line, err)
 			}
-			if !beginHandover("", startExe, false, "") {
+			if !beginHandover("", startExe, false, "", false) {
 				t.Fatal("the restart didn't try to hand over")
 			}
 			quit := make(chan struct{})
@@ -292,8 +331,8 @@ func TestHandoverNotMadeRestartsAsBeforeOnceIdle(t *testing.T) {
 			if relaunched.Load() {
 				t.Fatal("restarted with a reply streaming")
 			}
-			if servedByPid(gw.Addr()) != os.Getpid() {
-				t.Fatal("the gateway isn't this one's while the restart waits")
+			if pid, err := answeredBy(gw.Addr(), 30*time.Second); pid != os.Getpid() {
+				t.Fatalf("the gateway isn't this one's while the restart waits: pid %d, %v", pid, err)
 			}
 			release <- struct{}{}
 			rest, err := io.ReadAll(stream)
@@ -323,4 +362,127 @@ func eventually2(t *testing.T, most time.Duration, what string, ok func() bool) 
 		}
 	}
 	t.Fatal(what)
+}
+
+// #4938: the copy an update left, hidden, lived on for three hours
+// beside the new version, its loops writing and fetching, because its
+// quit waited on something that never came. Past its drain and a little
+// more it exits, whatever holds the quit up.
+func TestHandedOverQuitsByItsDeadline(t *testing.T) {
+	oldExit := exitNow
+	exited := make(chan int, 1)
+	exitNow = func(code int) { exited <- code }
+	t.Cleanup(func() {
+		if d := quitDeadline.Swap(nil); d != nil {
+			d.Stop()
+		}
+		exitNow = oldExit
+	})
+	quitBy(20 * time.Millisecond)
+	select {
+	case code := <-exited:
+		if code != 0 {
+			t.Fatalf("exited %d, want 0", code)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the magpie that handed over never exited")
+	}
+}
+
+// #4983: on macOS 13 neither the new version beside this one nor the
+// relaunch after it could be started (every program a magpie whose app
+// was deleted starts is ended before it runs), and magpie quit with
+// nothing to bring it back. When neither starts, this one stays up and
+// says why, as a restart without a handover does.
+func TestHandoverNeitherStartsStaysUpAndSaysSo(t *testing.T) {
+	// the caller's leave as it comes: at once, or after the handover has
+	// given up, since a restart leaves on a goroutine of its own
+	for _, late := range []bool{false, true} {
+		t.Run(map[bool]string{false: "leave at once", true: "leave after it gave up"}[late], func(t *testing.T) {
+			gw := handoverSandbox(t, "http://127.0.0.1:1")
+			o := updates
+			updates = &updater{state: "ready"}
+			defer func() { updates = o }()
+			startBeside = func(string, bool, string) error { return errors.New("the shell that opens the new version didn't run") }
+			relaunchBinary = func(string, string, bool, string) error {
+				return errors.New("the shell that opens the new version didn't run")
+			}
+			var loop aLoop
+			keepReaching(loop.run)
+			waitFor(t, "the loop never ran", func() bool { return loop.running.Load() == 1 })
+			if !beginHandover("", startExe, false, "", false) {
+				t.Fatal("the restart didn't try to hand over")
+			}
+			quit := make(chan struct{})
+			if late {
+				eventually2(t, 10*time.Second, "the restart never gave up", func() bool {
+					return strings.Contains(updates.json().Error, "couldn't be started")
+				})
+				// past the give-up: without stay's wait, nothing is pending
+				// by now (the pause only makes the old order likelier; the
+				// fix passes in either)
+				time.Sleep(100 * time.Millisecond)
+			}
+			leave(func() { close(quit) })
+			eventually2(t, 10*time.Second, "the restart never gave up", func() bool { return pending.Load() == nil })
+			select {
+			case <-quit:
+				t.Fatal("quit with nothing started to come back")
+			case <-time.After(200 * time.Millisecond):
+			}
+			if pid, err := answeredBy(gw.Addr(), 30*time.Second); pid != os.Getpid() {
+				t.Errorf("the gateway isn't this one's any more: pid %d, %v", pid, err)
+			}
+			if j := updates.json(); !strings.Contains(j.Error, "couldn't be started") {
+				t.Errorf("nothing says why: %+v", j)
+			}
+			// it runs on as the app: its loops too (#8280)
+			waitFor(t, "the loops didn't run again once it stayed", func() bool {
+				return loop.starts.Load() == 2 && loop.running.Load() == 1
+			})
+		})
+	}
+}
+
+// #8280: the copy the magpie before ran from was removed up to 30 minutes
+// after it quit (KeepRetiredClear), so two versions of magpie stayed on
+// the disk that long after each update. The new one removes it as soon as
+// the one before has exited, and not while it runs.
+func TestRetiredCopyGoesOnceTheOneBeforeQuits(t *testing.T) {
+	before := exec.Command("sleep", "60")
+	if err := before.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var reaped atomic.Bool
+	defer func() {
+		if !reaped.Load() {
+			before.Process.Kill()
+			before.Wait()
+		}
+	}()
+	was := removeRetired
+	t.Cleanup(func() { removeRetired = was })
+	var removed atomic.Value
+	removeRetired = func(bundle string) { removed.Store(bundle) }
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		clearOnceGone(before.Process.Pid, "/Applications/magpie.app")
+	}()
+
+	time.Sleep(time.Second) // five of awaitExit's looks
+	if removed.Load() != nil {
+		t.Fatal("the copy was removed while the magpie before still ran from it")
+	}
+	before.Process.Kill()
+	before.Wait()
+	reaped.Store(true)
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("not removed once the magpie before had quit")
+	}
+	if got, _ := removed.Load().(string); got != "/Applications/magpie.app" {
+		t.Errorf("removed the copies of %q", got)
+	}
 }

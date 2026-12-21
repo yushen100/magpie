@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -19,7 +20,7 @@ func TestCapHeld(t *testing.T) {
 		{Used: 40, Resets: week, Span: 7 * 24 * time.Hour},
 		{Used: 95, Resets: week, Span: 7 * 24 * time.Hour, Model: "opus"},
 	}
-	all := func(n int) WindowCaps { return WindowCaps{All: n} }
+	all := func(n float64) WindowCaps { return WindowCaps{All: n} }
 	if h := a.CapHeld("gpt-6", all(70), now); h == nil || h.Used != 75 || h.Cap != 70 || !h.Back.Equal(five) || h.Credits {
 		t.Fatalf("at 75%% of 70%%: %+v", h)
 	}
@@ -94,8 +95,8 @@ func TestWithCappedMarksPerModelWindows(t *testing.T) {
 	if w[0].CapsSome || !w[1].CapsSome {
 		t.Error("the window one model's own is not told from the account's")
 	}
-	if w[2].Capped {
-		t.Error("on-demand spending is marked")
+	if w[2].Capped && !w[2].OwnCap {
+		t.Error("on-demand spending is marked for the account's cap, not only a cap of its own")
 	}
 	if w[3].Capped {
 		t.Error("an unlimited window is marked")
@@ -152,7 +153,7 @@ func TestWindowCapHeld(t *testing.T) {
 	}
 	// the window's name is matched in any case
 	if c, _ := (WindowCaps{Windows: map[string]int{"weekly": 40}}).Of(" WEEKLY "); c != 40 {
-		t.Fatalf("named in another case: %d", c)
+		t.Fatalf("named in another case: %v", c)
 	}
 	// capReached, for the agent signed in, goes by each window's own too
 	ws := []QuotaWindow{{Name: "5 hours", Used: 60, ResetsAt: &five}, {Name: "Weekly", Used: 30, ResetsAt: &week}}
@@ -178,7 +179,7 @@ func TestSetWindowCap(t *testing.T) {
 		t.Fatalf("an old cap read as %+v", c)
 	}
 	if s, _ := c.Of("Weekly"); s != 70 {
-		t.Fatalf("the week with the account's cap: %d", s)
+		t.Fatalf("the week with the account's cap: %v", s)
 	}
 	if err := SetWindowCap("codex", "ME@example.com", "Weekly", 40); err != nil {
 		t.Fatal(err)
@@ -188,11 +189,11 @@ func TestSetWindowCap(t *testing.T) {
 		t.Fatalf("the week's own: %+v", c)
 	}
 	if s, _ := c.Of("5 hours"); s != 70 {
-		t.Fatalf("the five hours not following the account's cap: %d", s)
+		t.Fatalf("the five hours not following the account's cap: %v", s)
 	}
-	for _, bad := range []int{-1, 101} {
+	for _, bad := range []float64{-1, 101, 0.05, 99.95, 100.5} {
 		if err := SetWindowCap("codex", "me@example.com", "Weekly", bad); err == nil {
-			t.Errorf("%d taken", bad)
+			t.Errorf("%v taken", bad)
 		}
 	}
 	if err := SetWindowCap("codex", "me@example.com", "", 40); err == nil {
@@ -210,12 +211,13 @@ func TestSetWindowCap(t *testing.T) {
 }
 
 func TestParseCap(t *testing.T) {
-	for in, want := range map[string]int{"70": 70, "70%": 70, " 5 % ": 5, "off": 0, "none": 0, "0": 0, "100": 0, "-": 0} {
+	for in, want := range map[string]float64{"70": 70, "70%": 70, " 5 % ": 5, "off": 0, "none": 0, "0": 0, "100": 0, "-": 0,
+		"99.9": 99.9, "99.9%": 99.9, "99,5": 99.5, "0.1": 0.1, ".5": 0.5, "70.0": 70} {
 		if got, err := ParseCap(in); err != nil || got != want {
-			t.Errorf("%q: %d %v", in, got, err)
+			t.Errorf("%q: %v %v", in, got, err)
 		}
 	}
-	for _, in := range []string{"", "abc", "150", "-5", "0.5"} {
+	for _, in := range []string{"", "abc", "150", "-5", "0.05", "99.95", "99.99", "100.0", "1e1", "0.0", "1.", "99.9.9"} {
 		if _, err := ParseCap(in); err == nil {
 			t.Errorf("%q taken", in)
 		}
@@ -243,7 +245,7 @@ func TestCapNeverSpendsACodexReset(t *testing.T) {
 	if usedUp(q, now) || !BackAt(q, now).IsZero() {
 		t.Fatal("80% read as used up")
 	}
-	if spendExpiringNow(ws, &ResetCredits{Count: 1, Until: &until}, now) {
+	if _, ok := spendExpiringNow(ws, &ResetCredits{Count: 1, Until: &until}, now); ok {
 		t.Fatal("a reset with 20 days to run is spent at 80%")
 	}
 	if h := allowanceOf(ws, now).CapHeld("gpt-6", WindowCaps{All: 70}, now); h == nil {
@@ -291,7 +293,7 @@ func TestCodexSwitchedAtCap(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c := AccountCapOf("codex", "new@example.com"); c != 70 {
-		t.Fatalf("cap kept as %d", c)
+		t.Fatalf("cap kept as %v", c)
 	}
 	if to := switched(); to != "me@example.com" {
 		t.Fatalf("at its cap, switched to %q", to)
@@ -305,7 +307,7 @@ func TestCodexSwitchedAtCap(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c := AccountCapOf("codex", "new@example.com"); c != 0 {
-		t.Fatalf("cap lifted, kept as %d", c)
+		t.Fatalf("cap lifted, kept as %v", c)
 	}
 	if to := switched(); to != "new@example.com" {
 		t.Fatalf("cap lifted, switched to %q", to)
@@ -316,5 +318,241 @@ func TestCodexSwitchedAtCap(t *testing.T) {
 	}
 	if err := SetAccountCap("codex", "nobody@example.com", 50); err == nil {
 		t.Fatal("a cap set on an account it hasn't")
+	}
+}
+
+// An Antigravity account's pools each have a 5-hour and a 7-day window
+// of their own, set aside for routing, which reads the models' windows
+// (pluviophile714 on Discord: the Gemini 7 days' meter, clicked, did
+// nothing, though the cap's pill said a window can have its own). Each is
+// marked capped, by its pool's name and its own, as both pools have a "7
+// days"; a cap on it holds the pool's models only, and the account's cap
+// counts it like any window.
+func TestPoolWindowCapHeld(t *testing.T) {
+	now := time.Now()
+	five, week := now.Add(2*time.Hour), now.Add(4*24*time.Hour)
+	ws := []QuotaWindow{
+		{Name: "Gemini 3.1 Pro (High)", Model: "gemini-3.1-pro-high", Family: "Gemini", Pool: "Gemini", Used: 10, ResetsAt: &five},
+		{Name: "Gemini 3.1 Pro (Low)", Model: "gemini-3.1-pro-low", Family: "Gemini", Pool: "Gemini", Used: 10, ResetsAt: &five},
+		{Name: "Claude Sonnet 4.6", Model: "claude-sonnet-4-6", Family: "Claude", Pool: "Claude & GPT", Used: 5, ResetsAt: &five},
+		{Name: "7 days", Pool: "Gemini", Used: 60, ResetsAt: &week, Aside: true, Span: 7 * 24 * time.Hour},
+		{Name: "5 hours", Pool: "Gemini", Used: 10, ResetsAt: &five, Aside: true, Span: 5 * time.Hour},
+		{Name: "7 days", Pool: "Claude & GPT", Used: 2, ResetsAt: &week, Aside: true, Span: 7 * 24 * time.Hour},
+	}
+	got := WithCapped(map[string]SubscriptionQuota{"me@example.com": {Windows: ws}})["me@example.com"].Windows
+	if w := got[3]; !w.Capped || !w.CapsSome || w.CapID != "gemini · 7 days" {
+		t.Fatalf("the Gemini pool's week: capped %v, some %v, id %q", w.Capped, w.CapsSome, w.CapID)
+	}
+	if got[5].CapID != "claude & gpt · 7 days" {
+		t.Fatalf("the other pool's week: %q", got[5].CapID)
+	}
+	if got[0].CapID != "gemini 3.1 pro (high)" {
+		t.Fatalf("a model's own window's id changed: %q", got[0].CapID)
+	}
+	a := allowanceOf(ws, now)
+	if used, _ := a.For("gemini-3.1-pro-high", now); used != 10 {
+		t.Fatalf("routing went by the pool's window, set aside for it: %v", used)
+	}
+	gem := WindowCaps{Windows: map[string]int{"gemini · 7 days": 50}}
+	if h := a.CapHeld("gemini-3.1-pro-high", gem, now); h == nil || h.Used != 60 || h.Cap != 50 || !h.Back.Equal(week) {
+		t.Fatalf("the Gemini week at 60%% of 50%%: %+v", h)
+	}
+	if h := a.CapHeld("claude-sonnet-4-6", gem, now); h != nil {
+		t.Fatalf("the Gemini pool's cap held Claude: %+v", h)
+	}
+	if h := a.CapHeld("gemini-3.1-pro-high", WindowCaps{Windows: map[string]int{"gemini · 7 days": 70}}, now); h != nil {
+		t.Fatalf("held under its own 70%%: %+v", h)
+	}
+	if !a.NearCap("gemini-3.1-pro-high", gem, 15, now) {
+		t.Fatal("the Gemini week is not near its cap")
+	}
+	if h := a.CapHeld("gemini-3.1-pro-low", WindowCaps{All: 55}, now); h == nil || h.Cap != 55 {
+		t.Fatalf("the account's 55%% left the pool's week out: %+v", h)
+	}
+}
+
+// A family's meter (Antigravity's Gemini 3.1 Pro, High and Low) sets each
+// of its models' windows at once.
+func TestSetWindowCaps(t *testing.T) {
+	signIn(t) // me@example.com on codex
+	if err := SetWindowCaps("codex", "me@example.com", []string{"Gemini 3.1 Pro (High)", "gemini 3.1 pro (low)"}, 60); err != nil {
+		t.Fatal(err)
+	}
+	c := AccountCapsOf("codex", "me@example.com")
+	if a, _ := c.Of("gemini 3.1 pro (high)"); a != 60 {
+		t.Fatalf("high: %+v", c)
+	}
+	if b, _ := c.Of("Gemini 3.1 Pro (Low)"); b != 60 {
+		t.Fatalf("low: %+v", c)
+	}
+	for _, bad := range [][]string{nil, {"x", " "}} {
+		if err := SetWindowCaps("codex", "me@example.com", bad, 60); err == nil {
+			t.Errorf("%q taken", bad)
+		}
+	}
+	if err := SetWindowCaps("codex", "me@example.com", []string{"gemini 3.1 pro (high)", "gemini 3.1 pro (low)"}, 0); err != nil {
+		t.Fatal(err)
+	}
+	if c := AccountCapsOf("codex", "me@example.com"); c.Windows != nil {
+		t.Fatalf("cleared, still %+v", c)
+	}
+}
+
+// A cap the user set on a window that a plugin later sets aside still
+// holds the account (ferock on Discord): WorkBuddy 0.2.24 sets "Credits"
+// aside and stops the account by "Total credits", plan and extra
+// together. Only the window's own cap does: the account's never reaches a
+// window set aside.
+func TestAsideWindowKeepsItsOwnCap(t *testing.T) {
+	now := time.Now()
+	month := now.Add(25 * 24 * time.Hour)
+	ws := []QuotaWindow{
+		{Name: "Credits", Used: 60, Amount: 300, Limit: 500, ResetsAt: &month, Aside: true},
+		{Name: "Extra credits", Used: 0, Amount: 0, Limit: 1300, Aside: true},
+		{Name: "Total credits", Used: 300.0 / 1800 * 100, Amount: 300, Limit: 1800, ResetsAt: &month},
+	}
+	a := allowanceOf(ws, now)
+	if used, _ := a.For("glm-5.1", now); used > 17 {
+		t.Fatalf("routing went by a window set aside: %v", used)
+	}
+	plan := WindowCaps{Windows: map[string]int{"credits": 50}}
+	if h := a.CapHeld("glm-5.1", plan, now); h == nil || h.Used != 60 || h.Cap != 50 || !h.Back.Equal(month) || h.Credits {
+		t.Fatalf("the user's 50%% cap on Credits, at 60%%, no longer held: %+v", h)
+	}
+	if !a.NearCap("glm-5.1", WindowCaps{Windows: map[string]int{"credits": 70}}, 15, now) {
+		t.Fatal("Credits at 60% is not near its own 70% cap")
+	}
+	if h := a.CapHeld("glm-5.1", WindowCaps{Windows: map[string]int{"credits": 70}}, now); h != nil {
+		t.Fatalf("held under its own 70%%: %+v", h)
+	}
+	if h := a.CapHeld("glm-5.1", WindowCaps{All: 50}, now); h != nil {
+		t.Fatalf("the account's 50%% held by a window set aside: %+v", h)
+	}
+	if h := a.CapHeld("glm-5.1", WindowCaps{Credits: true}, now); h != nil {
+		t.Fatalf("a Codex credits hold reached a window set aside: %+v", h)
+	}
+	got := WithCapped(map[string]SubscriptionQuota{"me@example.com": {Windows: ws}})["me@example.com"].Windows
+	if w := got[0]; !w.Capped || !w.OwnCap || w.CapsSome || w.CapID != "credits" {
+		t.Fatalf("Credits, set aside: capped %v, own %v, some %v, id %q", w.Capped, w.OwnCap, w.CapsSome, w.CapID)
+	}
+	if w := got[2]; !w.Capped || w.OwnCap || w.CapID != "total credits" {
+		t.Fatalf("Total credits: capped %v, own %v, id %q", w.Capped, w.OwnCap, w.CapID)
+	}
+}
+
+// wanggenjidev on X: an OpenCode Go key takes the usage cap an account does,
+// by the key's id; another vendor's key, whose windows aren't read, doesn't.
+// The cap goes with the key when its value is replaced.
+func TestKeyTakesUsageCap(t *testing.T) {
+	isolate(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	if err := Save(Provider{ID: "go", Name: "OpenCode Go", Chat: "https://opencode.ai/zen/go/v1", Key: "go-a", KeyName: "A", Keys: []KeyAccount{{Name: "B", Key: "go-b"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Save(Provider{ID: "plain", Name: "Plain", Chat: "https://plain.example/v1", Key: "pk"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetAccountCap("plain", "pk", 90); err == nil {
+		t.Fatal("a cap on a key with no windows read")
+	}
+	if err := SetAccountCap("go", "A", 99); err != nil {
+		t.Fatal(err)
+	}
+	a := keyID("go-a")
+	if c := AccountCapsOf("go", a); c.All != 99 {
+		t.Fatalf("A's cap: %+v", c)
+	}
+	if c := AccountCapsOf("go", keyID("go-b")); c.Holds() {
+		t.Fatalf("B follows no cap: %+v", c)
+	}
+	if err := SetWindowCap("go", "A", "5 hours", 50); err != nil {
+		t.Fatal(err)
+	}
+	if c := AccountCapsOf("go", a); c.Windows["5 hours"] != 50 {
+		t.Fatalf("A's window cap: %+v", c)
+	}
+	// the new value keeps the caps
+	if _, now, err := ReplaceKey("go", a, "go-a2"); err != nil {
+		t.Fatal(err)
+	} else if c := AccountCapsOf("go", now); c.All != 99 || c.Windows["5 hours"] != 50 {
+		t.Fatalf("A's caps after its key was replaced: %+v", c)
+	}
+	// 0 lifts it
+	p, _ := Find("go")
+	if err := SetAccountCap("go", "A", 0); err != nil {
+		t.Fatal(err)
+	}
+	if c := AccountCapsOf("go", keyID("go-a2")); c.All != 0 {
+		t.Fatalf("lifted: %+v", c)
+	}
+	// held by the windows read, and not by none
+	now := time.Now()
+	read := func(known bool, used float64) func(Provider) (Allowance, bool) {
+		return func(Provider) (Allowance, bool) {
+			return Allowance{{Name: "5 hours", Used: used, Resets: now.Add(time.Hour), Span: 5 * time.Hour}}, known
+		}
+	}
+	p, _ = Find("go")
+	k, ok := p.KeyAccountOf(keyID("go-a2"))
+	if !ok {
+		t.Fatal("no such key")
+	}
+	if h := p.KeyCapHeld(k, "m", now, read(true, 60)); h == nil || h.Cap != 50 {
+		t.Fatalf("5 hours at 60%% of 50%%: %+v", h)
+	}
+	if h := p.KeyCapHeld(k, "m", now, read(false, 60)); h != nil {
+		t.Fatal("held by a reading that isn't known")
+	}
+	if h := p.KeyCapHeld(k, "m", now, read(true, 40)); h != nil {
+		t.Fatal("held below its cap")
+	}
+}
+
+func TestWithCappedListMarksKeyPlanWindows(t *testing.T) {
+	in := []SubscriptionQuota{
+		{
+			Provider: "opencode-go",
+			Key:      "k1",
+			User:     "Main",
+			Windows: []QuotaWindow{
+				{Name: "5 hours", Used: 37},
+				{Name: "7 days", Used: 24},
+				{Name: "Month", Used: 18},
+				{Name: "Bonus", Used: 10, Aside: true},
+				{Name: "Free", Unlimited: true},
+			},
+		},
+		{
+			Provider: "office/opencode-go",
+			From:     "office",
+			Windows:  []QuotaWindow{{Name: "5 hours", Used: 50}},
+		},
+	}
+	got := WithCappedList(in)
+	if len(got) != 2 {
+		t.Fatalf("got %d cards, want 2", len(got))
+	}
+	ws := got[0].Windows
+	for i, wantID := range []string{"5 hours", "7 days", "month"} {
+		if !ws[i].Capped || ws[i].OwnCap || ws[i].CapID != wantID {
+			t.Errorf("window %d: got capped=%v ownCap=%v capId=%q, want true/false/%q", i, ws[i].Capped, ws[i].OwnCap, ws[i].CapID, wantID)
+		}
+	}
+	if !ws[3].Capped || !ws[3].OwnCap || ws[3].CapID != "bonus" {
+		t.Errorf("aside window: got capped=%v ownCap=%v capId=%q", ws[3].Capped, ws[3].OwnCap, ws[3].CapID)
+	}
+	if ws[4].Capped || ws[4].CapID != "" {
+		t.Errorf("unlimited window should stay uncapped: %+v", ws[4])
+	}
+	if got[1].Windows[0].Capped || got[1].Windows[0].CapID != "" {
+		t.Errorf("remote card should stay untouched: %+v", got[1].Windows[0])
+	}
+	// original slice must not be mutated
+	if in[0].Windows[0].Capped || in[0].Windows[0].CapID != "" {
+		t.Errorf("input mutated: %+v", in[0].Windows[0])
 	}
 }

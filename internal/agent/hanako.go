@@ -49,14 +49,15 @@ import (
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/edit"
+	"github.com/yetone/magpie/internal/filememo"
 )
 
 // hanakoProbe gives up quickly, as OpenHanako's own liveness probe does:
 // a server that doesn't answer at once isn't running.
-var hanakoProbe = &http.Client{Timeout: 1500 * time.Millisecond}
+var hanakoProbe = &http.Client{Timeout: 1500 * time.Millisecond, Transport: liveTransport(nil)}
 
 // hanakoClient waits longer: a provider change reloads every model.
-var hanakoClient = &http.Client{Timeout: 15 * time.Second}
+var hanakoClient = &http.Client{Timeout: 15 * time.Second, Transport: liveTransport(nil)}
 
 func hanakoHome(home string) string {
 	dir := appdir.Getenv("HANA_HOME")
@@ -95,6 +96,33 @@ func hanako(home string) *Agent {
 	}
 	onMagpie := func() bool { p, _ := chat(); return p == magpieID }
 	key := func() string { return "hanako:" + dir + ":" + hanakoAgent(dir) + ":chat" }
+	joined := func() bool { _, ok := hanakoCurrent(dir); return ok }
+	reset := func() error {
+		// nothing changes rather than half of it, while
+		// OpenHanako can be opened to do it all. Uninstalled,
+		// it can't: its agent's model goes back in its plain
+		// config, and magpie's provider stays in the sealed
+		// catalog, which only OpenHanako can change (aooo_han
+		// on X: Alma uninstalled said to open it first).
+		gone := false
+		if _, there := hanakoCurrent(dir); there && hanakoSealed(path) && hanakoLive(dir) == nil {
+			if hanakoInstalled() {
+				return errSealed("take magpie out of")
+			}
+			gone = true
+		}
+		if onMagpie() {
+			// the stash goes only once the model is back
+			if err := hanakoBack(dir, hanakoAgent(dir), stashShared()[key()]); err != nil {
+				return err
+			}
+			forget(key())
+		}
+		if gone {
+			return nil
+		}
+		return hanakoRemove(dir)
+	}
 	return &Agent{
 		ID: "hanako", Name: "OpenHanako", Icon: "hanako", Aliases: []string{"openhanako", "hana", "hanaagent"},
 		// what its provider client sends, though the key names it first
@@ -103,6 +131,13 @@ func hanako(home string) *Agent {
 		// its own providers' models are provider/id as magpie's are: one
 		// is magpie's only on magpie's provider
 		Spelled: prefixed,
+		Joined:  joined,
+		Unwire: func() error {
+			if onMagpie() {
+				return nil
+			}
+			return reset()
+		},
 		Sync: func() error {
 			cur, ok := hanakoCurrent(dir)
 			if !ok || hanakoSame(cur, hanakoProvider(), hanakoSealed(path)) {
@@ -134,21 +169,10 @@ func hanako(home string) *Agent {
 				return p + "/" + id
 			},
 			Set: func(v string) error {
-				agent := hanakoAgent(dir)
 				if v == "" {
-					// nothing changes rather than half of it
-					if _, there := hanakoCurrent(dir); there && hanakoSealed(path) && hanakoLive(dir) == nil {
-						return errSealed("take magpie out of")
-					}
-					if onMagpie() {
-						// the stash goes only once the model is back
-						if err := hanakoBack(dir, agent, stashLoad()[key()]); err != nil {
-							return err
-						}
-						forget(key())
-					}
-					return hanakoRemove(dir)
+					return reset()
 				}
+				agent := hanakoAgent(dir)
 				if agent == "" {
 					return errors.New("OpenHanako has no agent yet — open it once to make one")
 				}
@@ -169,7 +193,7 @@ func hanako(home string) *Agent {
 				return hanakoChat(dir, agent, v)
 			},
 			Options: func(cur map[string]string) []Option {
-				return append(hanakoOwn(dir, cur["model"]), viaMagpie("hanako", magpieID+"/")...)
+				return withVia(hanakoOwn(dir, cur["model"]), "hanako", magpieID+"/")
 			},
 		}},
 	}
@@ -222,7 +246,7 @@ type hanakoProviderEntry struct {
 // over an older one keeps what the new one leaves out.
 func hanakoProvider() hanakoProviderEntry {
 	ms := []hanakoModel{}
-	for _, m := range magpieModels("hanako") {
+	for _, m := range sharedModels("hanako") {
 		ms = append(ms, hanakoModel{ID: m.ID, Name: m.Name, Context: m.Context, MaxOutput: maxTokens(m),
 			Image: m.Images, Reasoning: len(m.Efforts) > 0, XHigh: slices.Contains(m.Efforts, "xhigh")})
 	}
@@ -232,25 +256,36 @@ func hanakoProvider() hanakoProviderEntry {
 
 func hanakoPlugin(dir string) string { return filepath.Join(dir, "provider-plugins", magpieID) }
 
+// hanakoPluginProvider is magpie's provider as OpenHanako's plugin file
+// has it.
+type hanakoPluginProvider struct {
+	DisplayName string `json:"displayName"`
+	BaseURL     string `json:"defaultBaseUrl"`
+	API         string `json:"defaultApi"`
+	Models      []any  `json:"models"`
+}
+
+// hanakoPluginParse is the plugin file parsed, kept by filememo until the
+// file changes: the Agents page asks hanakoCurrent at each poll (Joined,
+// Check), and each read the file, every model of magpie's catalog in it
+// (59 KB, 292 models on a live magpie), and decoded it whole again.
+func hanakoPluginParse(b []byte) (hanakoPluginProvider, error) {
+	var p hanakoPluginProvider
+	err := json.Unmarshal(b, &p)
+	return p, err
+}
+
 // hanakoCurrent is magpie's provider as OpenHanako sees it: the definition
 // in its plugin file, if it has moved there, under what the catalog says.
 func hanakoCurrent(dir string) (map[string]any, bool) {
 	cur := map[string]any{}
 	found := false
-	if b, err := os.ReadFile(filepath.Join(hanakoPlugin(dir), "providers", magpieID+".json")); err == nil {
-		var p struct {
-			DisplayName string `json:"displayName"`
-			BaseURL     string `json:"defaultBaseUrl"`
-			API         string `json:"defaultApi"`
-			Models      []any  `json:"models"`
+	if p, err := filememo.Read("hanako plugin provider", filepath.Join(hanakoPlugin(dir), "providers", magpieID+".json"), hanakoPluginParse); err == nil {
+		cur["display_name"], cur["base_url"], cur["api"] = p.DisplayName, p.BaseURL, p.API
+		if p.Models != nil {
+			cur["models"] = p.Models // shared with every reader, read only
 		}
-		if json.Unmarshal(b, &p) == nil {
-			cur["display_name"], cur["base_url"], cur["api"] = p.DisplayName, p.BaseURL, p.API
-			if p.Models != nil {
-				cur["models"] = p.Models
-			}
-			found = true
-		}
+		found = true
 	}
 	if raw, ok := edit.GetJSON(filepath.Join(dir, "provider-catalog.json"), "providers."+magpieID); ok {
 		var o map[string]any
@@ -360,6 +395,19 @@ func hanakoRemove(dir string) error {
 	}
 	return os.RemoveAll(hanakoPlugin(dir))
 }
+
+// hanakoApp is OpenHanako's desktop app as its package.json builds it:
+// HanaAgent.app (com.hanako.app) on a Mac; HanaAgent\HanaAgent.exe under
+// %LOCALAPPDATA%\Programs on Windows, or where its installer registered it
+// under the guid electron-builder makes of the appId; its deb's
+// /opt/HanaAgent on Linux. An AppImage of it isn't found.
+var hanakoApp = desktopApp{id: "com.hanako.app", names: []string{"HanaAgent.app"},
+	win: filepath.Join("HanaAgent", "HanaAgent.exe"), guid: "3802e236-0c74-5d5f-a339-e8fa54299135",
+	onLinux: &linuxApp{dirs: []string{"/opt/HanaAgent"}, exe: "hanako", name: "HanaAgent"}}
+
+// hanakoInstalled reports whether OpenHanako's app is installed here; a
+// var so a test can say.
+var hanakoInstalled = hanakoApp.installed
 
 // errSealed says why magpie can't do what it was asked to with OpenHanako
 // closed, and what will.

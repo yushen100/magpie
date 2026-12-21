@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unsafe"
 
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/jsonc"
@@ -18,26 +19,40 @@ type KV struct {
 
 // GetJSON reads a dot-separated key path from a JSON or JSONC file.
 func GetJSON(path, keyPath string) (string, bool) {
-	raw, err := Read(path)
+	raw, err := jsonHeld(path)
 	if err != nil || len(raw) == 0 {
 		return "", false
 	}
-	r := gjson.GetBytes(jsonc.ToJSONInPlace(raw), keyPath)
+	r := gjson.GetBytes(raw, keyPath)
 	if !r.Exists() {
 		return "", false
 	}
 	return r.String(), true
 }
 
+// HasJSON says a dot-separated key path is in a JSON or JSONC file, as
+// GetJSON's ok does, without copying its value out: an agent's row asks
+// whether magpie's provider is in its config on each poll, and GetJSON
+// copied the whole provider, its models and all, to answer.
+func HasJSON(path, keyPath string) bool {
+	raw, err := jsonHeld(path)
+	if err != nil || len(raw) == 0 {
+		return false
+	}
+	// raw is the parse kept for every reader, never written to; nothing
+	// of it is kept past this call
+	return gjson.Get(unsafe.String(unsafe.SliceData(raw), len(raw)), keyPath).Exists()
+}
+
 // GetJSONRaw is the value at a dot-separated key path as it is written in
 // the file (a string with its quotes, a number, true), for putting back
 // exactly as it was (a json.RawMessage given to SetJSON).
 func GetJSONRaw(path, keyPath string) (string, bool) {
-	raw, err := Read(path)
+	raw, err := jsonHeld(path)
 	if err != nil || len(raw) == 0 {
 		return "", false
 	}
-	r := gjson.GetBytes(jsonc.ToJSONInPlace(raw), keyPath)
+	r := gjson.GetBytes(raw, keyPath)
 	if !r.Exists() {
 		return "", false
 	}
@@ -55,13 +70,18 @@ func SetJSON(path string, kvs ...KV) error {
 		raw = []byte("{}\n")
 	}
 	orig := raw
+	raw = dropLoneCommas(raw)
 	for _, kv := range kvs {
 		raw, err = setJSONBytes(raw, kv.Path, kv.Value)
 		if err != nil {
 			return fmt.Errorf("%s: %w", path, err)
 		}
 	}
-	return WriteAtomic(path, keepCRLF(raw, orig))
+	out, err := checkJSONC(keepCRLF(raw, orig), dropLoneCommas(orig))
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	return WriteAtomic(path, out)
 }
 
 // keepCRLF is out, an edit of orig, with \r\n at every line break when orig
@@ -84,6 +104,7 @@ func PatchJSON(raw []byte, set []KV, del []string) ([]byte, error) {
 		raw = []byte("{}\n")
 	}
 	orig := raw
+	raw = dropLoneCommas(raw)
 	var err error
 	for _, kv := range set {
 		raw, err = setJSONBytes(raw, kv.Path, kv.Value)
@@ -97,10 +118,14 @@ func PatchJSON(raw []byte, set []KV, del []string) ([]byte, error) {
 			return nil, err
 		}
 	}
-	if marked {
-		return append(append([]byte(nil), bom...), keepCRLF(raw, orig)...), nil
+	out, err := checkJSONC(keepCRLF(raw, orig), dropLoneCommas(orig))
+	if err != nil {
+		return nil, err
 	}
-	return keepCRLF(raw, orig), nil
+	if marked {
+		return append(append([]byte(nil), bom...), out...), nil
+	}
+	return out, nil
 }
 
 func setJSONBytes(raw []byte, keyPath string, value any) ([]byte, error) {
@@ -155,8 +180,22 @@ func splitPath(keyPath string) []string {
 	return append(parts, keyPath[start:])
 }
 
-// unescapeKey is a key path's part as the key it names.
-func unescapeKey(part string) string { return strings.ReplaceAll(part, `\.`, ".") }
+// unescapeKey is a key path's part as the key it names: each character
+// after a backslash as it is, as gjson.Escape writes them (a model id's
+// '.', a '*' or '?' gjson would match on).
+func unescapeKey(part string) string {
+	if !strings.Contains(part, `\`) {
+		return part
+	}
+	var b strings.Builder
+	for i := 0; i < len(part); i++ {
+		if part[i] == '\\' && i+1 < len(part) {
+			i++
+		}
+		b.WriteByte(part[i])
+	}
+	return b.String()
+}
 
 func splice(raw []byte, at, n int, with []byte) ([]byte, error) {
 	out := make([]byte, 0, len(raw)-n+len(with))
@@ -180,11 +219,15 @@ func insertKey(raw, stripped []byte, from int, key string, value any) ([]byte, e
 	k, _ := json.Marshal(key)
 	pretty := bytes.IndexByte(raw, '\n') >= 0
 	empty := len(bytes.TrimSpace(raw[open+1:close])) == 0
+	// an object of comments only has no member for the new one to come
+	// before: a comma after it would be the object's trailing comma, which
+	// only some apps read
+	members := len(bytes.TrimSpace(stripped[open+1:close])) > 0
 
 	if !pretty {
 		v, _ := json.Marshal(value)
 		ins := string(k) + ":" + string(v)
-		if !empty {
+		if members {
 			ins += ","
 		}
 		return splice(raw, open+1, 0, []byte(ins))
@@ -197,6 +240,9 @@ func insertKey(raw, stripped []byte, from int, key string, value any) ([]byte, e
 	kv := child + string(k) + ": " + string(v)
 	if empty {
 		return splice(raw, open, close-open+1, []byte("{\n"+kv+"\n"+base+"}"))
+	}
+	if !members {
+		return splice(raw, open+1, 0, []byte("\n"+kv))
 	}
 	return splice(raw, open+1, 0, []byte("\n"+kv+","))
 }
@@ -271,6 +317,8 @@ func DelJSON(path string, keyPaths ...string) error {
 	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
 		return err
 	}
+	orig := raw
+	raw = dropLoneCommas(raw)
 	changed := false
 	for _, kp := range keyPaths {
 		out, ok, err := delJSONBytes(raw, kp)
@@ -284,7 +332,11 @@ func DelJSON(path string, keyPaths ...string) error {
 	if !changed {
 		return nil
 	}
-	return WriteAtomic(path, raw)
+	out, err := checkJSONC(raw, dropLoneCommas(orig))
+	if err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	return WriteAtomic(path, out)
 }
 
 // pastLineEnd is i past the line end raw has at i, \n or \r\n, else i: a
@@ -343,10 +395,23 @@ func delJSONBytes(raw []byte, keyPath string) ([]byte, bool, error) {
 		}
 		out, _ = splice(raw, from, to-from, nil)
 	} else {
-		// last member: drop the line, then the comma that preceded it
+		// last member: its own trailing comma goes (jsonc blanks it in
+		// stripped, so it isn't seen above), or the only member's would be
+		// left with nothing before it, "{ , }", which OpenCode calls invalid
+		if t := nextToken(raw, b); t < len(raw) && raw[t] == ',' {
+			raw = append(raw[:t:t], raw[t+1:]...)
+			stripped = append(stripped[:t:t], stripped[t+1:]...)
+		}
+		// then drop the line, and the comma that preceded it
 		if alone {
 			from = ls
-			to = pastLineEnd(raw, to)
+			e := to
+			for e < len(raw) && (raw[e] == ' ' || raw[e] == '\t') {
+				e++
+			}
+			if p := pastLineEnd(raw, e); p > e {
+				to = p
+			}
 		}
 		out, _ = splice(raw, from, to-from, nil)
 		k := a

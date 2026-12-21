@@ -111,8 +111,9 @@ func TestClaudeCutStreamGoesOnInRetry(t *testing.T) {
 	if text != "the answer" || stop != "end_turn" || ended != "stop" || !ok {
 		t.Fatalf("reply %q stop %q, run ended %q %v:\n%s", text, stop, ended, ok, raw)
 	}
-	// both attempts were made, and are counted
-	if out != 12005 || write != 467708 {
+	// both attempts' output was made, and is counted; the prompt told is
+	// the retry's, which read what the cut attempt wrote (sleepy_shibe)
+	if out != 12005 || write != 0 {
 		t.Fatalf("usage: %d out, %d written:\n%s", out, write, raw)
 	}
 }
@@ -146,8 +147,8 @@ func TestClaudeCutStreamUnstreamedToolCalls(t *testing.T) {
 	t.Cleanup(func() { unstreamedQuiet = was })
 	lines := append(append(append([]string{}, cutAttempt...), cutAttempt...),
 		`{"type":"assistant","message":{"id":"msg_whole","model":"claude-opus-5-5","content":[{"type":"text","text":"calling"}],"stop_reason":"tool_use","usage":{"output_tokens":777}}}`,
-		`{"type":"assistant","message":{"id":"msg_whole","model":"claude-opus-5-5","content":[{"type":"tool_use","id":"toolu_a","name":"mcp__magpie__Read","input":{"p":1}}],"stop_reason":"tool_use","usage":{"output_tokens":777}}}`,
-		`{"type":"assistant","message":{"id":"msg_whole","model":"claude-opus-5-5","content":[{"type":"tool_use","id":"toolu_b","name":"mcp__magpie__Read","input":{"p":2}}],"stop_reason":"tool_use","usage":{"output_tokens":777}}}`,
+		`{"type":"assistant","message":{"id":"msg_whole","model":"claude-opus-5-5","content":[{"type":"tool_use","id":"toolu_a","name":"mcp__tools__Read","input":{"p":1}}],"stop_reason":"tool_use","usage":{"output_tokens":777}}}`,
+		`{"type":"assistant","message":{"id":"msg_whole","model":"claude-opus-5-5","content":[{"type":"tool_use","id":"toolu_b","name":"mcp__tools__Read","input":{"p":2}}],"stop_reason":"tool_use","usage":{"output_tokens":777}}}`,
 	)
 	run := &subscriptionRun{}
 	text, stop, _, _, raw, ended, _ := claudeReply(t, run, lines, true)

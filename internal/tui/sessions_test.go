@@ -55,7 +55,7 @@ func TestSessionsPage(t *testing.T) {
 		t.Fatalf("page %d, range %d", m.page, m.srange)
 	}
 	v := m.View()
-	for _, want := range []string{"5 sessions", " all ", "all models", "all folders", "11.9K tokens", "cache read 25.2K (67% hit)", "active 7m on 2 days",
+	for _, want := range []string{"5 sessions", " all ", "all models", "all folders", "11.9K tokens", "cache read 25.2K (68% hit)", "active 7m on 2 days",
 		"█", "Sep 20", "tokens · a day", "models", "gpt-6-astra", "claude-opus-5-5", "folders", "/work/app", "/work/it's", "M model", "f folder"} {
 		if !strings.Contains(v, want) {
 			t.Errorf("missing %q in\n%s", want, v)
@@ -93,6 +93,26 @@ func TestSessionsPage(t *testing.T) {
 	}
 }
 
+// runsHint says the view's resume hint is the command, or its start cut
+// to the line: the command holds the fixture's temp folder, which on
+// macOS (/var/folders/…/T/…) is longer than the line (#10117).
+func runsHint(view, resume string) bool {
+	full := "↵ runs " + resume
+	for _, line := range strings.Split(view, "\n") {
+		i := strings.Index(line, "↵ runs ")
+		if i < 0 {
+			continue
+		}
+		hint := strings.TrimRight(line[i:], " ")
+		if hint == full {
+			return true
+		}
+		cut, ok := strings.CutSuffix(hint, "…")
+		return ok && len(cut) > len("↵ runs ") && strings.HasPrefix(full, cut)
+	}
+	return false
+}
+
 // The page opens on the sessions themselves, the latest first, narrowed
 // by the range, model and folder as the stats are; ↑↓ pick one, whose
 // resume command is shown.
@@ -108,13 +128,16 @@ func TestSessionsList(t *testing.T) {
 	if len(shown) == 0 {
 		t.Fatalf("no sessions:\n%s", v)
 	}
-	for _, want := range []string{"sessions · stats", "▸ ", "↑↓ session", "↵ resume", "s stats", "↵ runs " + shown[0].Resume} {
+	for _, want := range []string{"sessions · stats", "▸ ", "↑↓ session", "↵ resume", "s stats"} {
 		if !strings.Contains(v, want) {
 			t.Errorf("missing %q in\n%s", want, v)
 		}
 	}
+	if !runsHint(v, shown[0].Resume) {
+		t.Errorf("no hint for %q in\n%s", shown[0].Resume, v)
+	}
 	m = press(t, m, "down")
-	if len(shown) > 1 && (m.ssel != 1 || !strings.Contains(m.View(), "↵ runs "+shown[1].Resume)) {
+	if len(shown) > 1 && (m.ssel != 1 || !runsHint(m.View(), shown[1].Resume)) {
 		t.Errorf("down: sel %d\n%s", m.ssel, m.View())
 	}
 	m = press(t, m, "up", "up")
@@ -165,6 +188,33 @@ func TestSessFilter(t *testing.T) {
 		if got := ids(sessFilter(all, c.days, c.model, c.folder, now)); got != c.want {
 			t.Errorf("%d %q %q: %s, want %s", c.days, c.model, c.folder, got, c.want)
 		}
+	}
+}
+
+// A row is a conversation: a Codex subagent thread whose conversation is
+// listed is in that row, at any depth, and one found alone stays
+// (shangyuan0818 on X).
+func TestSessFilterConversations(t *testing.T) {
+	now := time.Date(2026, 9, 28, 15, 0, 0, 0, time.Local)
+	at := now.Add(-time.Hour)
+	all := []sessions.Session{
+		{Agent: "codex", ID: "lead", Last: at, Cwd: "/x", Models: []sessions.Model{{Model: "m1"}}},
+		{Agent: "codex", ID: "k1", Role: "subagent", ParentSession: "lead", Last: at, Cwd: "/x", Models: []sessions.Model{{Model: "m1"}}},
+		{Agent: "codex", ID: "k2", Role: "subagent", ParentSession: "k1", Last: at, Cwd: "/x", Models: []sessions.Model{{Model: "m2"}}},
+		{Agent: "codex", ID: "other", Last: at, Cwd: "/x", Models: []sessions.Model{{Model: "m1"}}},
+	}
+	ids := func(ss []sessions.Session) string {
+		var out []string
+		for _, s := range ss {
+			out = append(out, s.ID)
+		}
+		return strings.Join(out, ",")
+	}
+	if got := ids(sessFilter(all, 0, "", "", now)); got != "lead,other" {
+		t.Errorf("listed %s, want the two conversations", got)
+	}
+	if got := ids(sessFilter(all, 0, "m2", "", now)); got != "k2" {
+		t.Errorf("a model only a subagent used lists %s, want it alone", got)
 	}
 }
 
@@ -271,5 +321,23 @@ func TestSessionsListIsNotCutAtTheLimit(t *testing.T) {
 	}
 	if got := len(m.sessShown()); got < n {
 		t.Fatalf("the page shows %d sessions, want at least %d", got, n)
+	}
+}
+
+// Not asked yet (RustCats on X), the page lists nothing and says how to
+// allow an agent, where it would say none ran in the range.
+func TestSessionsNotAskedSaysHow(t *testing.T) {
+	sessionsHome(t)
+	if err := settings.SetSessionReads(func(*settings.SessionReads) *settings.SessionReads {
+		return &settings.SessionReads{}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	m := press(t, model{w: 220, h: 40, srange: 1}, "5", "A")
+	if n := len(m.sessShown()); n != 0 {
+		t.Fatalf("not asked, %d sessions read", n)
+	}
+	if v := m.View(); !strings.Contains(v, "magpie sessions read on all") {
+		t.Errorf("the empty page doesn't say how to allow an agent:\n%s", v)
 	}
 }

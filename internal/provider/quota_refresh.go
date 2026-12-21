@@ -94,9 +94,29 @@ func forgetLoginReading(l Login) {
 // balance, and keeps it with the others, which aren't asked. The next
 // Quotas has it.
 func RefreshUsage(ctx context.Context, provider, user string) {
-	refreshCards(ctx, provider, user)
+	refreshCards(oneCardAsked(ctx), provider, user)
 	// the menu bar shows the same card: it reads it again now (#2357)
 	toldUsage()
+}
+
+// RefreshEach is RefreshUsage of each of cards, read side by side: a
+// gateway key told some cards has every one of them read again on a
+// Refresh of them all, and one after another, a saved Claude account's
+// /usage about 5 seconds each, a few of them outlasted the gateway's 30
+// seconds (#5443). Each read is bounded as RefreshUsage's is.
+func RefreshEach(ctx context.Context, cards []SubscriptionQuota) {
+	var wg sync.WaitGroup
+	for _, q := range cards {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			refreshCards(ctx, q.Provider, q.User)
+		}()
+	}
+	wg.Wait()
+	if len(cards) > 0 {
+		toldUsage() // the menu bar shows the same cards (#2357), told once
+	}
 }
 
 // RefreshReport is RefreshUsage answering the cards it read, as
@@ -105,9 +125,9 @@ func RefreshUsage(ctx context.Context, provider, user string) {
 // that has read no other card yet (the CLI) has nothing to merge it into,
 // so the cards come from the read itself, not from the caches.
 func RefreshReport(ctx context.Context, provider, user string, now time.Time) []Quota {
-	subs, plans, balances := refreshCards(ctx, provider, user)
+	subs, plans, balances := refreshCards(oneCardAsked(ctx), provider, user)
 	plans, subs = seatCards(plans, subs)
-	subs = withAccountNames(subs)
+	subs, plans, balances = withSignInEnds(withAccountNames(subs), now), withKeyNames(plans), withKeyNames(balances)
 	return withServed(quotaReport(subs, plans, balances, now), LastServed())
 }
 
@@ -153,7 +173,7 @@ func refreshCards(ctx context.Context, provider, user string) (subs, plans, bala
 		out := fetchSubscriptionUsage(ctx)
 		now := time.Now()
 		noteDailyCredits(out, now)
-		noteQuotaHistory(out, now)
+		noteCardHistory(out, now)
 		c := &subscriptionUsageCache
 		c.Lock()
 		c.data = cacheCards(c.data, out, seq, true)
@@ -162,6 +182,35 @@ func refreshCards(ctx context.Context, provider, user string) (subs, plans, bala
 	}()
 	wg.Wait()
 	return subs, plans, balances
+}
+
+// keepCardRead keeps q, an account's card read outside a refresh of it
+// (the keep-alive's run, renewClaude), as refreshCards keeps a card read
+// again: in place of the card, newer reads standing, with its history,
+// and the menu bar told. A card the Usage page doesn't have (hidden, or
+// nothing read yet) isn't added.
+func keepCardRead(q SubscriptionQuota, seq uint64) {
+	out := []SubscriptionQuota{q}
+	c := &subscriptionUsageCache
+	has := func() bool {
+		return slices.ContainsFunc(c.data, func(k SubscriptionQuota) bool {
+			return k.Provider == q.Provider && strings.EqualFold(k.User, q.User)
+		})
+	}
+	c.Lock()
+	ok := has()
+	c.Unlock()
+	if !ok {
+		return
+	}
+	// noted first: a stale replica's window is set to the current one
+	noteQuotaHistory(out, time.Now())
+	c.Lock()
+	if has() {
+		c.data = cacheCards(c.data, out, seq, true)
+	}
+	c.Unlock()
+	toldUsage()
 }
 
 // cacheCards commits a batch without overwriting cards read by a newer
@@ -192,9 +241,7 @@ func mergeCards(kept, got []SubscriptionQuota) []SubscriptionQuota {
 	}
 	out := slices.Clone(kept)
 	for _, g := range got {
-		i := slices.IndexFunc(out, func(q SubscriptionQuota) bool {
-			return q.Provider == g.Provider && strings.EqualFold(q.User, g.User)
-		})
+		i := slices.IndexFunc(out, func(q SubscriptionQuota) bool { return sameCard(q, g) })
 		if i < 0 {
 			out = append(out, g)
 		} else if g.readSeq >= out[i].readSeq {
@@ -202,4 +249,21 @@ func mergeCards(kept, got []SubscriptionQuota) []SubscriptionQuota {
 		}
 	}
 	return out
+}
+
+// sameCard reports whether a and b are one card: of one provider, and of
+// one key (Key) when either is a key's, else of one account (User). A
+// key's card keeps the name its key had when it was read (withKeyNames
+// names it as it is now), so a key renamed after the last read of every
+// card is read again, from its card's refresh, under its new name: by
+// the name, that read was a second card of the same key (smartodoapp on
+// X: an Ollama Cloud key named, then shown twice under its name).
+func sameCard(a, b SubscriptionQuota) bool {
+	if a.Provider != b.Provider {
+		return false
+	}
+	if a.Key != "" || b.Key != "" {
+		return a.Key == b.Key && a.From == b.From
+	}
+	return strings.EqualFold(a.User, b.User)
 }

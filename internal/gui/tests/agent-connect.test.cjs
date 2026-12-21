@@ -25,7 +25,7 @@ const fresh = () => ({
 
 function server(lang, posts) {
   let cur = fresh();
-  const reply = (route) => route.fulfill({ json: { ...cur, settings: { lang, theme: "light" } } });
+  const reply = (route) => route.fulfill({ json: { ...cur, settings: { lang, theme: "light", guideHidden: true } } });
   return async (route) => {
     const req = route.request(), url = new URL(req.url());
     const json = (data) => route.fulfill({ json: data });
@@ -54,8 +54,8 @@ function server(lang, posts) {
 }
 
 const words = {
-  en: { off: "Not connected · Codex uses its own settings", on: "Connected · pick magpie's models with /model in Codex", go: "Disconnect", done: /Codex is connected to magpie/ },
-  zh: { off: "未接入 · 用 Codex 自己的设置", on: "已接入 · 在 Codex 里用 /model 选 magpie 的模型", go: "断开", done: /Codex 已接入 magpie/ },
+  en: { off: "Codex uses its own settings", on: "Pick magpie's models with /model in Codex", go: "Disconnect", done: /Codex is connected to magpie/ },
+  zh: { off: "用 Codex 自己的设置", on: "在 Codex 里用 /model 选 magpie 的模型", go: "断开", done: /Codex 已接入 magpie/ },
 };
 const row = (id) => `.row.agent[data-id="${id}"]`;
 
@@ -67,6 +67,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       t.after(() => browser.close());
       const page = await (await browser.newContext({ viewport: { width: 980, height: 520 }, reducedMotion: "reduce" })).newPage();
       page.setDefaultTimeout(5000);
+      page.setDefaultNavigationTimeout(60000);
       const errors = [], posts = [], dialogs = [];
       page.on("pageerror", (e) => errors.push(e.message));
       page.on("dialog", (d) => { dialogs.push(d.message()); d.dismiss(); });
@@ -74,11 +75,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.goto("http://magpie.test/?view=agents");
       await page.locator(`${row("codex")} .ag-conn`).waitFor();
       const missing = await page.evaluate(() => [
-        "Not connected · {agent} uses its own settings",
-        "Connected · pick magpie's models with {cmd} in {agent}",
-        "Connected · magpie's models are in {agent}'s model list",
+        "{agent} uses its own settings",
+        "Pick magpie's models with {cmd} in {agent}",
+        "magpie's models are in {agent}'s model list",
         "Connect {agent} to magpie",
-        "Connected · switch off to put back what {agent} had before magpie",
+        "Switch off to put back what {agent} had before magpie",
         "Switch on and {agent}'s model list gets magpie's models",
         "{agent} is connected to magpie",
       ].filter((k) => !I18N.zh[k]));

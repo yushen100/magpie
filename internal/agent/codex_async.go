@@ -31,14 +31,16 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 
 	"github.com/pelletier/go-toml/v2"
 
+	"github.com/yetone/magpie/internal/codexcat"
 	"github.com/yetone/magpie/internal/edit"
+	"github.com/yetone/magpie/internal/lazyre"
 )
 
 const (
@@ -59,7 +61,9 @@ type CodexReader struct {
 
 // codexReaders are the Codexes that read the config at at: the CLI on
 // PATH, the desktop app's own (its bundled codex-cli on a Mac; the Store
-// app's on Windows, whose version magpie can't read), the editor
+// app's bundled codex.exe on Windows; on Linux the
+// package's resources/codex, which says its version as the CLI does:
+// codex-cli 0.166.0-alpha.5.1 in chatgpt 26.1027), the editor
 // extension's, or a WSL distro's CLI. A var so tests can name them.
 var codexReaders = func(at place) []CodexReader {
 	if at.spell != nil {
@@ -79,17 +83,76 @@ var codexReaders = func(at place) []CodexReader {
 			}
 		}
 	case "windows":
-		if storeAppVersion(windowsStorePackages(), app.store, app.publisher) != "" {
-			out = append(out, CodexReader{Kind: "app"})
+		if pkg, _ := storeAppPackage(windowsStorePackages(), app.store, app.publisher); pkg != "" {
+			out = append(out, CodexReader{Kind: "app", Version: storeCodexVersion(windowsStorePackageRoot(pkg))})
+		}
+	case "linux":
+		if dir := app.linuxDir(); dir != "" {
+			out = append(out, CodexReader{Kind: "app", Version: installedVersion(filepath.Join(dir, "resources", "codex"))})
 		}
 	}
-	if extensionHere(at.home, "openai.chatgpt") {
-		out = append(out, CodexReader{Kind: "ide"})
+	return append(out, extensionCodexReaders(at.home)...)
+}
+
+// storeCodexVersion reads the Store app's own CLI, not its AppX version
+// A missing or unreadable install stays unknown to the compaction gate
+func storeCodexVersion(root string) string {
+	if !filepath.IsAbs(root) {
+		return ""
+	}
+	for _, parts := range [][]string{{root, "app", "resources", "codex.exe"}, {root, "resources", "codex.exe"}} {
+		bin := filepath.Join(parts...)
+		if _, err := os.Stat(bin); errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		return installedVersion(bin)
+	}
+	return ""
+}
+
+// extensionCodexReaders are the Codexes the editors' OpenAI extension
+// (openai.chatgpt) carries, one per installed copy, in VS Code's
+// ~/.vscode/extensions, VS Code Server's, and each fork's (Cursor,
+// Windsurf, VSCodium, …). The extension ships its codex at
+// <ext>/bin/<target>/codex, with the version in the codex-package.json
+// beside it ("0.169.0-alpha.11.1" in chatgpt 26.51111 on Linux and
+// Windows alike); one whose version can't be read is "" (unknown, not old).
+// A copy the editor marked obsolete (.obsolete) is not run any more.
+func extensionCodexReaders(home string) []CodexReader {
+	var out []CodexReader
+	for _, f := range extensionFolders(home) {
+		root, xs := f.root, f.entries
+		var obsolete map[string]bool
+		if b, err := os.ReadFile(filepath.Join(root, ".obsolete")); err == nil {
+			json.Unmarshal(b, &obsolete)
+		}
+		for _, x := range xs {
+			n := strings.ToLower(x.Name())
+			if !x.IsDir() || !strings.HasPrefix(n, "openai.chatgpt-") || obsolete[x.Name()] {
+				continue
+			}
+			out = append(out, CodexReader{Kind: "ide", Version: extensionCodexVersion(filepath.Join(root, x.Name()))})
+		}
 	}
 	return out
 }
 
-var codexPackageVersionRe = regexp.MustCompile(`"version"\s*:\s*"([^"]+)"`)
+// extensionCodexVersion is the version in an extension copy's
+// codex-package.json (bin/<target>/, or bin/), "" when none is readable.
+func extensionCodexVersion(dir string) string {
+	paths, _ := filepath.Glob(filepath.Join(dir, "bin", "*", "codex-package.json"))
+	paths = append(paths, filepath.Join(dir, "bin", "codex-package.json"))
+	for _, p := range paths {
+		if b, err := os.ReadFile(p); err == nil {
+			if m := codexPackageVersionRe.FindSubmatch(b); m != nil {
+				return strings.TrimSpace(string(m[1]))
+			}
+		}
+	}
+	return ""
+}
+
+var codexPackageVersionRe = lazyre.New(`"version"\s*:\s*"([^"]+)"`)
 
 // bundledCodexVersion is the version of the codex a Codex app bundle
 // ships (Contents/Resources/codex-cli/codex-package.json, "version":
@@ -110,6 +173,16 @@ func bundledCodexVersion(bundle, id string) (v string, ok bool) {
 	return "", m != nil && strings.TrimSpace(string(m[1])) == id
 }
 
+// codexAudioAt says whether every Codex that reads the config at at knows
+// "audio" as a model's input kind (codexcat.TakesAudio, from
+// codexcat.AudioFrom): only then does magpie's catalog say a model takes
+// audio, as a word one Codex doesn't know fails its whole config. None
+// found is unknown, as for codexAsyncBlocked.
+func codexAudioAt(at place) bool {
+	rs := codexReaders(at)
+	return len(rs) > 0 && !slices.ContainsFunc(rs, func(r CodexReader) bool { return !codexcat.TakesAudio(r.Version) })
+}
+
 // codexAsyncBlocked are the readers that keep the table out: one older
 // than codexAsyncTableFrom, or of no known version. None at all is
 // unknown as well: a Codex magpie can't see may read the config.
@@ -127,10 +200,12 @@ func codexAsyncBlocked(rs []CodexReader) []CodexReader {
 }
 
 // codexAsyncHeld is what kept the table out of this machine's config at
-// its last sync, for Settings' row to say; nil when nothing did.
+// its last sync, for Settings' row to say; nil when nothing did. app is
+// whether the Codex app was among the readers (CodexAsyncApp).
 var codexAsyncHeld struct {
 	sync.Mutex
-	rs []CodexReader
+	rs  []CodexReader
+	app bool
 }
 
 // CodexAsyncHeld is the Codexes here that kept the background
@@ -142,12 +217,34 @@ func CodexAsyncHeld() []CodexReader {
 	return codexAsyncHeld.rs
 }
 
+// CodexAsyncApp says whether the Codex app read this machine's config at
+// the last sync, which asks only while the setting is on. The app's own
+// threads may run without background compaction all the same: ChatGPT.app
+// (26.1215, app-server-host.js) sends features.<key> from its own Statsig
+// experiment in thread/start's config, and Codex takes that as a session
+// flag, as `codex -c` is, over config.toml (codex-rs app-server
+// config_manager.rs, rust-v0.179.0). Only system requirements, managed
+// config or an MDM profile come before it, none of which magpie writes, so
+// Settings' row says the app can turn it off again, where the CLI follows
+// it (LemonFish233 on X: on in config.toml, false in the app's log).
+func CodexAsyncApp() bool {
+	codexAsyncHeld.Lock()
+	defer codexAsyncHeld.Unlock()
+	return codexAsyncHeld.app
+}
+
+// codexAppAmong says whether the Codex app is one of rs.
+func codexAppAmong(rs []CodexReader) bool {
+	return slices.ContainsFunc(rs, func(r CodexReader) bool { return r.Kind == "app" })
+}
+
 // codexAsyncTableOK says whether the table may be written at at.
 func codexAsyncTableOK(at place) bool {
-	held := codexAsyncBlocked(codexReaders(at))
+	rs := codexReaders(at)
+	held := codexAsyncBlocked(rs)
 	if at.spell == nil {
 		codexAsyncHeld.Lock()
-		codexAsyncHeld.rs = held
+		codexAsyncHeld.rs, codexAsyncHeld.app = held, codexAppAmong(rs)
 		codexAsyncHeld.Unlock()
 	}
 	return len(held) == 0
@@ -164,16 +261,12 @@ type codexAsyncStash struct {
 // codexAsyncNow is how the config has them: the async_compaction value
 // (nil, a bool, or a table) and magpie's provider table, nil when absent.
 func codexAsyncNow(path string) (feature any, provider map[string]any, err error) {
-	raw, err := edit.Read(path)
-	if err != nil || raw == nil {
+	doc, err := codexTopOf(path)
+	if err != nil {
 		return nil, nil, err
 	}
-	var doc map[string]any
-	if err := toml.Unmarshal(raw, &doc); err != nil {
-		return nil, nil, err
-	}
-	features, _ := doc["features"].(map[string]any)
-	providers, _ := doc["model_providers"].(map[string]any)
+	features, _ := doc.Features.(map[string]any)
+	providers, _ := doc.ModelProviders.(map[string]any)
 	p, _ := providers[magpieID].(map[string]any)
 	return features["async_compaction"], p, nil
 }
@@ -196,10 +289,23 @@ func codexAsyncSync(path, key string, routed, on bool, percent int, tableOK bool
 		return err
 	}
 	var st codexAsyncStash
-	if raw := stashLoad()[key]; raw != "" {
+	if raw := stashShared()[key]; raw != "" {
 		json.Unmarshal([]byte(raw), &st)
 	}
+	// what was written is stashed however the sync ends: a write after
+	// it that fails never leaves magpie's threshold or table in the file
+	// unstashed, where it would read as the user's and lock the setting
 	was := st
+	defer func() {
+		if st != was {
+			if st == (codexAsyncStash{}) {
+				forget(key)
+			} else {
+				b, _ := json.Marshal(st)
+				stash(map[string]string{key: string(b)})
+			}
+		}
+	}()
 	want := routed && on
 	useTable := want && tableOK
 	if !useTable {
@@ -321,14 +427,6 @@ func codexAsyncSync(path, key string, routed, on bool, percent int, tableOK bool
 		}
 	}
 
-	if st != was {
-		if st == (codexAsyncStash{}) {
-			forget(key)
-		} else {
-			b, _ := json.Marshal(st)
-			stash(map[string]string{key: string(b)})
-		}
-	}
 	return nil
 }
 
@@ -349,4 +447,29 @@ func codexProviderCaps(path string) edit.Inline {
 		}
 	}
 	return out
+}
+
+// CodexAsyncHeldHere is the Codexes on this machine that would keep the
+// background compaction's threshold out of its config (one before
+// codexAsyncTableFrom, or of no known version), asked now rather than at
+// the last sync, which asks only while the setting is on.
+func CodexAsyncHeldHere(home string) []CodexReader {
+	return codexAsyncBlocked(codexReaders(here(tuneHome(home))))
+}
+
+// CodexAsyncAppHere says whether the Codex app reads this machine's config
+// now, which can turn background compaction off in its own threads
+// (CodexAsyncApp).
+func CodexAsyncAppHere(home string) bool {
+	return codexAppAmong(codexReaders(here(tuneHome(home))))
+}
+
+// codexAsyncOwn names what the user has in Codex's config.toml that
+// comes before magpie's background compaction threshold, as codexAsyncSync
+// leaves it: the feature as a bare key of theirs (true at Codex's own 65%,
+// or false), their table spelled inline or as dotted keys, enabled = false
+// in it, or a threshold of their own. "" when magpie's threshold is what
+// Codex would read.
+func codexAsyncOwn(home string) string {
+	return codexAsyncOwnAt(hostCodexConfig(home), hostCodexSyncKey(home))
 }

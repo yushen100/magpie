@@ -17,8 +17,9 @@ import (
 // Subagent is a conversation a session's agent started inside it, which its
 // agent keeps beside the session's own and counts in it (#2261): a Claude
 // Code (or Qoder) subagent's agent-<id>.jsonl, an OpenCode child session, a
-// Kimi Code agents/agent-<n>/wire.jsonl. Codex's subagents are sessions of
-// their own, which name theirs in ParentSession instead.
+// Kimi Code agents/agent-<n>/wire.jsonl, an agy conversation it started.
+// Codex's subagents are sessions of their own, which name theirs in
+// ParentSession instead.
 type Subagent struct {
 	ID    string `json:"id"`
 	Title string `json:"title,omitempty"`
@@ -54,24 +55,31 @@ func subagentsOf(s Session, fs []file) []Subagent {
 			if sa.ID == "" || strings.HasPrefix(sa.ID, "acompact-") {
 				continue
 			}
-			m := ccMeta(f.path)
+			var m ccSubMeta
+			if st.only().SubMeta != nil {
+				m = *st.only().SubMeta
+			} else {
+				m = ccMeta(f.path)
+			}
 			sa.Kind, sa.Parent = m.AgentType, m.ParentAgentID
 			// the file only when the meta names no task: cmp.Or read
 			// every Claude Code subagent's file for a title it threw away
 			if sa.Title = m.Description; sa.Title == "" {
-				sa.Title = ccTask(f.path)
+				if sa.Title = st.only().Task; sa.Title == "" {
+					sa.Title = ccTask(f.path)
+				}
 			}
 		case "opencode":
-			sa.ID = f.sid
-			if f.parent != s.ID {
-				sa.Parent = f.parent
+			sa.ID = f.m().sid
+			if f.m().parent != s.ID {
+				sa.Parent = f.m().parent
 			}
-			sa.Title, sa.Kind = ocSubagentTitle(st.Named)
-			sa.Title = cmp.Or(sa.Title, st.Title, st.First)
+			sa.Title, sa.Kind = ocSubagentTitle(st.more().Named)
+			sa.Title = cmp.Or(sa.Title, st.Title, st.more().First)
 			// OpenCode 2 names the agent in the session's row, and its
 			// titles no longer do (#2290)
-			if v2, ok := f.oc.(ocV2DB); ok {
-				sa.Kind = cmp.Or(v2.agent(f.path, f.sid), sa.Kind)
+			if v2, ok := f.m().oc.(ocV2DB); ok {
+				sa.Kind = cmp.Or(v2.agent(f.path, f.m().sid), sa.Kind)
 			}
 		case "kimi":
 			sa.ID = filepath.Base(filepath.Dir(f.path))
@@ -92,6 +100,16 @@ func subagentsOf(s Session, fs []file) []Subagent {
 			if sa.Title = title(sp.Description); sa.Title == "" {
 				sa.Title = kimiWireOf(f.path).Prompt
 			}
+		case "agy":
+			// a conversation agy started as a subagent (agyFold)
+			sa.ID = f.m().sid
+			if f.m().parent != s.ID {
+				sa.Parent = f.m().parent
+			}
+			if a := f.m().agy; a != nil {
+				sa.Kind = a.Kind
+			}
+			sa.Title = cmp.Or(st.more().Named, st.Title)
 		default:
 			continue
 		}
@@ -118,26 +136,38 @@ type ccSubMeta struct {
 // One read is kept: Claude Code writes it as it starts the subagent. One
 // not there yet is read again.
 func ccMeta(p string) ccSubMeta {
-	meta := strings.TrimSuffix(p, ".jsonl") + ".meta.json"
-	if v, ok := ccMetas.Load(meta); ok {
+	// kept by p, the subagent file's own path, which the session listing
+	// holds already: the meta file's name, made again for every look-up,
+	// was one more ~200-byte string kept for each of ~5k subagents
+	if v, ok := ccMetas.Load(p); ok {
 		return v.(ccSubMeta)
 	}
-	b, err := os.ReadFile(meta)
-	if err != nil {
+	m, ok := readCCMeta(p)
+	if !ok {
 		return ccSubMeta{}
+	}
+	ccMetas.Store(p, m)
+	return m
+}
+
+// readCCMeta reads the meta file beside the subagent file p; false when
+// it isn't there or isn't JSON.
+func readCCMeta(p string) (ccSubMeta, bool) {
+	b, err := os.ReadFile(strings.TrimSuffix(p, ".jsonl") + ".meta.json")
+	if err != nil {
+		return ccSubMeta{}, false
 	}
 	var m ccSubMeta
 	if json.Unmarshal(b, &m) != nil {
-		return ccSubMeta{}
+		return ccSubMeta{}, false
 	}
 	m.AgentType = m.AgentType[:min(len(m.AgentType), 128)]
 	m.ParentAgentID = m.ParentAgentID[:min(len(m.ParentAgentID), 128)]
 	m.Description = title(m.Description)
-	ccMetas.Store(meta, m)
-	return m
+	return m, true
 }
 
-var ccMetas sync.Map
+var ccMetas sync.Map // subagent file path → ccSubMeta
 
 // ccTask is what a Claude Code subagent was asked: its file's first user
 // line, which Claude Code writes as it starts it, among its first 16. What
@@ -303,12 +333,38 @@ var ErrNoSubagent = errors.New("no such subagent in this session")
 
 // SubagentTranscript is the conversation of the session's subagent sub.
 func SubagentTranscript(s Session, sub string) (Transcript, error) {
-	for _, sa := range s.Subagents {
-		if sa.ID != sub {
-			continue
-		}
-		c := Session{Agent: s.Agent, ID: sa.ID, Path: sa.Path}
-		return TranscriptOf(c)
+	return SubagentTranscriptAfter(s, sub, 0)
+}
+
+// SubagentTranscriptAfter is SubagentTranscript from the part after the
+// first n (TranscriptAfter).
+func SubagentTranscriptAfter(s Session, sub string, n int) (Transcript, error) {
+	if !Reads(s.Agent) {
+		return Transcript{Parts: []Part{}}, ErrNotRead
 	}
-	return Transcript{Parts: []Part{}}, ErrNoSubagent
+	c, ok := subagentSession(s, sub)
+	if !ok {
+		return Transcript{Parts: []Part{}}, ErrNoSubagent
+	}
+	return TranscriptAfter(c, n)
+}
+
+// SubagentCounted is Counted for the session's subagent sub.
+func SubagentCounted(s Session, sub string, t Transcript) (Transcript, error) {
+	c, ok := subagentSession(s, sub)
+	if !ok {
+		return t, ErrNoSubagent
+	}
+	return Counted(c, t)
+}
+
+// subagentSession is the session's subagent sub, read as a session of its
+// own.
+func subagentSession(s Session, sub string) (Session, bool) {
+	for _, sa := range s.Subagents {
+		if sa.ID == sub {
+			return Session{Agent: s.Agent, ID: sa.ID, Path: sa.Path}, true
+		}
+	}
+	return Session{}, false
 }

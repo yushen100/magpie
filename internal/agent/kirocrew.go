@@ -55,6 +55,7 @@ import (
 
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/edit"
+	"github.com/yetone/magpie/internal/kirocrew"
 )
 
 // kiroCrewOS is the system Kiro Crew's files are looked for as; a var so
@@ -160,7 +161,7 @@ type kiroCrewJoined struct {
 
 func kiroCrewJoinedNow() (kiroCrewJoined, bool) {
 	var j kiroCrewJoined
-	s := stashLoad()[kiroCrewJoinedKey]
+	s := stashShared()[kiroCrewJoinedKey]
 	return j, s != "" && json.Unmarshal([]byte(s), &j) == nil && j.Agent != ""
 }
 
@@ -250,6 +251,17 @@ func kiroCrewFinds(h kiroCrewHarness, home string, getenv func(string) string) b
 		filepath.Join(home, ".npm-global", "bin"),
 		filepath.Join(mise, "shims"),
 		filepath.Join(home, ".volta", "bin"),
+		filepath.Join(home, ".bun", "bin"),
+	}
+	if d := getenv("BUN_INSTALL"); filepath.IsAbs(d) {
+		dirs = append(dirs, filepath.Join(d, "bin"))
+	}
+	if kiroCrewOS == "windows" {
+		appdata := getenv("APPDATA")
+		if appdata == "" {
+			appdata = filepath.Join(home, "AppData", "Roaming")
+		}
+		dirs = append(dirs, filepath.Join(appdata, "npm"))
 	}
 	if kiroCrewOS != "windows" {
 		dirs = append(dirs, "/opt/homebrew/bin", "/usr/local/bin")
@@ -286,40 +298,8 @@ func kiroCrewFinds(h kiroCrewHarness, home string, getenv func(string) string) b
 	return false
 }
 
-// kiroCrewHome is Kiro Crew's home, as config_dir finds it.
 func kiroCrewHome(home string, getenv func(string) string) string {
-	if o := getenv("KIROCREW_HOME"); o != "" {
-		if strings.HasPrefix(o, "~") && (len(o) == 1 || o[1] == '/' || o[1] == filepath.Separator) {
-			o = filepath.Join(home, o[1:])
-		}
-		if p, err := filepath.Abs(o); err == nil {
-			if r, err := filepath.EvalSymlinks(p); err == nil {
-				p = r
-			}
-			if !kiroCrewUnsafe(p) {
-				return p
-			}
-		}
-	}
-	return filepath.Join(home, ".kiro", "crew")
-}
-
-// kiroCrewUnsafe is a home Kiro Crew refuses (_is_unsafe_home): a root, or
-// a folder in /usr, /System or /etc (/private/etc, as a Mac resolves it).
-func kiroCrewUnsafe(p string) bool {
-	p = filepath.Clean(p)
-	if filepath.Dir(p) == p {
-		return true
-	}
-	if kiroCrewOS == "windows" {
-		return false
-	}
-	for _, d := range []string{"/usr", "/System", "/etc", "/private/etc"} {
-		if p == d || strings.HasPrefix(p, d+"/") {
-			return true
-		}
-	}
-	return false
+	return kirocrew.Home(home, getenv, kiroCrewOS)
 }
 
 // kiroCrewWas is what a key said before magpie set it: whether it was
@@ -344,7 +324,7 @@ type kiroCrewWrote struct {
 
 func kiroCrewWroteNow() (kiroCrewWrote, bool) {
 	var w kiroCrewWrote
-	s := stashLoad()[kiroCrewWroteKey]
+	s := stashShared()[kiroCrewWroteKey]
 	return w, s != "" && json.Unmarshal([]byte(s), &w) == nil && w.Backend != ""
 }
 
@@ -369,7 +349,7 @@ func kiroCrew(home string) *Agent {
 		return v
 	}
 	pinned := func() bool {
-		_, ok := edit.GetJSON(local, kiroCrewBackend)
+		ok := edit.HasJSON(local, kiroCrewBackend)
 		return ok
 	}
 	// connected: magpie set the harness, and the one it runs is connected
@@ -438,7 +418,7 @@ func kiroCrew(home string) *Agent {
 			return nil
 		}
 		var s kiroCrewStash
-		json.Unmarshal([]byte(stashLoad()[kiroCrewWasKey]), &s)
+		json.Unmarshal([]byte(stashShared()[kiroCrewWasKey]), &s)
 		var set []edit.KV
 		var del []string
 		put := func(key string, was kiroCrewWas, ours bool) {

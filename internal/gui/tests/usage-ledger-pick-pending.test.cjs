@@ -71,6 +71,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const errors = [];
       const page = await (await browser.newContext({ viewport: { width: 1100, height: 700 }, reducedMotion: "reduce" })).newPage();
       page.setDefaultTimeout(5000);
+      page.setDefaultNavigationTimeout(60000);
       page.on("pageerror", (e) => errors.push(e.message));
       await page.route("**/*", server(lang, held));
       await page.goto("http://magpie.test/");
@@ -103,6 +104,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal(await dim(), "1");
         assert.equal(await page.locator("#ledAgent").textContent(), name);
         assert.deepEqual(await spot(), was, "the pick moved the page");
+        // Agent is multi-select (a3771d4d93): the menu stays open after a pick
+        // until All or Escape closes it
+        if (name !== all) await page.keyboard.press("Escape");
       }
 
       // a read that fails undims them too

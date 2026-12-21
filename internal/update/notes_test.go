@@ -108,7 +108,9 @@ func TestNotesBetween(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if asked != "after=0.1.600&upto=0.1.604" {
+	// tables=1 and areas=1: this app draws a table and area headings, so
+	// the site sends them as written
+	if asked != "after=0.1.600&areas=1&tables=1&upto=0.1.604" {
 		t.Errorf("asked %q", asked)
 	}
 	if len(got) != 2 || got[0].Version != "0.1.604" || got[1].Version != "0.1.602" || got[0].URL != "https://example.com/4" {
@@ -117,6 +119,33 @@ func TestNotesBetween(t *testing.T) {
 	srv.Close()
 	if _, err := NotesBetween(context.Background(), "0.1.600", "0.1.604", ""); err == nil {
 		t.Error("no error offline")
+	}
+}
+
+// sujingshen on X: v0.1.2606 to v0.1.2762 showed the newest MaxNotes and
+// read "40 releases". The total counts every release in the range, so the
+// list cut short can say how many there are.
+func TestNotesBetweenTotalPastTheCap(t *testing.T) {
+	var rel []Note
+	for i := 1; i <= MaxNotes+16; i++ {
+		rel = append(rel, Note{Version: fmt.Sprintf("0.1.%d", 600+i), Notes: "- x"})
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"releases": rel})
+	}))
+	defer srv.Close()
+	t.Setenv("MAGPIE_NOTES_FEED", srv.URL)
+	upto := fmt.Sprintf("0.1.%d", 600+MaxNotes+16)
+	got, total, err := NotesBetweenTotal(context.Background(), "0.1.600", upto, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != MaxNotes || got[0].Version != upto || total != MaxNotes+16 {
+		t.Fatalf("kept %d of %d, newest %s", len(got), total, got[0].Version)
+	}
+	got, total, err = NotesBetweenTotal(context.Background(), "0.1.650", upto, "")
+	if err != nil || len(got) != 6 || total != 6 {
+		t.Fatalf("under the cap: kept %d of %d (%v)", len(got), total, err)
 	}
 }
 
@@ -151,7 +180,7 @@ func TestNotesBack(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"lang=zh&limit=11&upto=0.1.612"}; !reflect.DeepEqual(asked, want) {
+	if want := []string{"areas=1&lang=zh&limit=11&tables=1&upto=0.1.612"}; !reflect.DeepEqual(asked, want) {
 		t.Errorf("asked %q, want %q", asked, want)
 	}
 	// 0.1.612 and the ten before it, 0.1.607 never released

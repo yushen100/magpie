@@ -3,20 +3,21 @@
 package agent
 
 import (
+	"context"
 	"strings"
 
 	"github.com/yetone/magpie/internal/proc"
 )
 
-// listRunning lists the processes a pgrep -f pattern matches, with how
+// listRunningNow lists the processes a pgrep -f pattern matches, with how
 // long each has run and its command line, from ps.
-func listRunning(pat string) []runningProc {
-	out, _ := proc.Command("pgrep", "-f", pat).Output()
+func listRunningNow(pat string) []runningProc {
+	out, _ := proc.Ask(context.Background(), "pgrep", "-f", pat)
 	pids := strings.Fields(string(out))
 	if len(pids) == 0 {
 		return nil
 	}
-	out, _ = proc.Command("ps", "-o", "etime=,command=", "-p", strings.Join(pids, ",")).Output()
+	out, _ = proc.Ask(context.Background(), "ps", "-o", "etime=,command=", "-p", strings.Join(pids, ","))
 	var ps []runningProc
 	for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		et, cmd, _ := strings.Cut(strings.TrimSpace(l), " ")

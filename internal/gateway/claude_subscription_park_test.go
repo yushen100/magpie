@@ -43,7 +43,7 @@ while read -r line; do
     *) name=read ;;
   esac
   echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"m","model":"claude-sonnet-5","usage":{"input_tokens":1}}}}'
-  echo '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_'$$'","name":"mcp__magpie__'$name'"}}}'
+  echo '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_'$$'","name":"mcp__tools__'$name'"}}}'
   echo '{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"answer\":42}"}}}'
   echo '{"type":"stream_event","event":{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}}}'
   echo '{"type":"stream_event","event":{"type":"message_stop"}}'
@@ -52,6 +52,30 @@ done
 	testenv.Program(t, filepath.Join(dir, "claude"), script)
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	return dir
+}
+
+// saidRecorder is a recorder whose said is closed once its words were
+// written to it: a fake Claude Code's reply under way reached the client.
+type saidRecorder struct {
+	*httptest.ResponseRecorder
+	words string
+	said  chan struct{}
+	mu    sync.Mutex
+	once  sync.Once
+}
+
+func saidOn(words string) *saidRecorder {
+	return &saidRecorder{ResponseRecorder: httptest.NewRecorder(), words: words, said: make(chan struct{})}
+}
+
+func (w *saidRecorder) Write(b []byte) (int, error) {
+	w.mu.Lock()
+	n, err := w.ResponseRecorder.Write(b)
+	if strings.Contains(w.Body.String(), w.words) {
+		w.once.Do(func() { close(w.said) })
+	}
+	w.mu.Unlock()
+	return n, err
 }
 
 // alive says a process is still running (or not yet reaped).
@@ -204,12 +228,13 @@ func TestClaudeRunEndsWhenTheClientLeaves(t *testing.T) {
 	t.Cleanup(s.subscription.abortAll)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
+	rec := saidOn("thinking it over")
 	go func() {
 		defer close(done)
 		p := provider.Provider{ID: "claude", Account: &provider.Account{Agent: "claude", User: "u"}}
 		body := `{"model":"claude-sonnet-5","max_tokens":100,"stream":true,"messages":[{"role":"user","content":"hang on"}]}`
 		var u Usage
-		s.serveClaudeSubscription(httptest.NewRecorder(), httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body)).WithContext(ctx), provider.Anthropic, p, "claude-sonnet-5", []byte(body), &u)
+		s.serveClaudeSubscription(rec, httptest.NewRequest("POST", "/v1/messages", strings.NewReader(body)).WithContext(ctx), provider.Anthropic, p, "claude-sonnet-5", []byte(body), &u)
 	}()
 	var pid int
 	for deadline := time.Now().Add(3 * time.Second); pid == 0 && time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
@@ -219,7 +244,11 @@ func TestClaudeRunEndsWhenTheClientLeaves(t *testing.T) {
 	if pid == 0 {
 		t.Fatal("no Claude Code started")
 	}
-	time.Sleep(200 * time.Millisecond) // its reply under way
+	select {
+	case <-rec.said: // its reply under way: its words reached the client
+	case <-time.After(10 * time.Second):
+		t.Fatal("Claude Code's words never reached the client")
+	}
 	cancel()
 	select {
 	case <-done:

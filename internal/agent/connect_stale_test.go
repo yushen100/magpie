@@ -2,9 +2,12 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -144,6 +147,93 @@ func TestCodexStaleCopiesSayWhichIsLeft(t *testing.T) {
 	}
 }
 
+// shrekcg's #8190: the Codex row said "2 running Codex still have the old
+// list" for days, and the daemon line's Restart changed nothing. The daemon
+// it counted was one another app (Cindy) left running for its own
+// CODEX_HOME, …/Application Support/Cindy/codex-home, while Restart
+// restarts this home's. Another home's daemon was left out only when its
+// folder had this home's name (.codex); it is left out by where its codex
+// runs from, <home>/packages/app-server-daemon/, whatever the home is
+// called. And this home's daemon is counted where the home is a link to a
+// folder of the same name, which that name had left out.
+func TestCodexStaleLeavesOutADaemonOfAnotherHome(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip(staleOnWindows)
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	t.Setenv("CODEX_HOME", "")
+	dir := filepath.Join(home, ".codex")
+	os.MkdirAll(dir, 0o755)
+	cfg := filepath.Join(dir, "config.toml")
+	os.WriteFile(cfg, []byte("model = \"gpt-6.1-sol\"\nopenai_base_url = \"http://127.0.0.1:3425/backend-api/codex\"\n"), 0o600)
+	then := time.Now().Add(-2 * time.Hour)
+	os.Chtimes(cfg, then, then)
+
+	// the other homes are there, as the reporter's were; one is gone
+	cindy := home + "/Library/Application Support/Cindy"
+	os.MkdirAll(cindy+"/codex-home", 0o755)
+	os.MkdirAll(home+"/.codex-work", 0o755)
+	daemon := "/packages/app-server-daemon/releases/0.169.0-aarch64-apple-darwin/bin/codex app-server --listen unix:// --managed-daemon"
+	was := running
+	t.Cleanup(func() { running = was })
+	running = func(string) []runningProc {
+		return []runningProc{
+			// Cindy's own Codex, its app-server
+			{70 * time.Hour, cindy + "/codex-package/0.169.0/bin/codex app-server --listen stdio://"},
+			// the daemon of Cindy's CODEX_HOME
+			{150 * time.Hour, cindy + "/codex-home" + daemon},
+			// one of a home beside this one, named after it
+			{5 * time.Hour, home + "/.codex-work" + daemon},
+			// one of a home removed since
+			{9 * time.Hour, home + "/gone" + daemon},
+		}
+	}
+	a := codex(home)
+	got := a.StaleCopies()
+	if len(got) != 1 || got[0].Kind != "embedded" || got[0].App != "Cindy" {
+		t.Fatalf("other homes' daemons: %+v, want Cindy's own Codex alone", got)
+	}
+
+	// this home's daemon is still one, and so is a daemon whose command
+	// line names no home
+	running = func(string) []runningProc {
+		return []runningProc{
+			{4 * time.Hour, dir + daemon},
+			{3 * time.Hour, "/opt/homebrew/bin/codex app-server --listen unix:// --managed-daemon"},
+			{150 * time.Hour, cindy + "/codex-home" + daemon},
+		}
+	}
+	got = a.StaleCopies()
+	if len(got) != 2 || got[0].Kind != "daemon" || got[1].Kind != "daemon" {
+		t.Fatalf("this home's daemon and one from no home: %+v, want two daemons", got)
+	}
+	if d := time.Since(got[0].Since); d < 4*time.Hour-time.Minute || d > 4*time.Hour+time.Minute {
+		t.Fatalf("this home's daemon started %v ago, want 4h", d)
+	}
+
+	// CODEX_HOME a link to a folder named .codex too: Codex runs the
+	// daemon from the folder the link leads to
+	target := filepath.Join(home, "disk", ".codex")
+	os.MkdirAll(filepath.Dir(target), 0o755)
+	if err := os.Rename(dir, target); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CODEX_HOME", dir)
+	running = func(string) []runningProc {
+		return []runningProc{{4 * time.Hour, target + daemon}}
+	}
+	if got = codex(home).StaleCopies(); len(got) != 1 || got[0].Kind != "daemon" {
+		t.Fatalf("this home's daemon, the home a link: %+v, want the daemon", got)
+	}
+}
+
 // lychjck's #1461: the managed daemon keeps a long-lived helper next to it
 // (codex app-server daemon pid-update-loop) that a daemon restart doesn't
 // end and that reads no list. It matches the codex startsWith pattern and
@@ -251,5 +341,77 @@ func TestCodexStaleOnWindowsIsTheDaemonsLastCheck(t *testing.T) {
 	codexDaemonSeen.Unlock()
 	if got := copies(); len(got) != 0 {
 		t.Fatalf("an old check: %+v, want none", got)
+	}
+}
+
+// Qyburn3 on X: "为什么我每天好多次要重启" — the Codex row said 已接入 ·
+// 退出并重开 Codex 应用后生效 several times a day for a Codex app already
+// connected. Beside the ChatGPT sign-in magpie writes the app's list
+// (magpie-desktop-models.json) with the backend's entries as it sends
+// them, asked for again each hour, and every entry's details follow
+// magpie's version and models.dev; each rewrite counted as a change to
+// reopen for. Only a change in which models the lists hold (or where the
+// config sends Codex) does; a stash an older magpie wrote over the same
+// files is taken as it is.
+func TestCodexStaleNotForAListsDetails(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip(staleOnWindows)
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	t.Setenv("CODEX_HOME", "")
+	dir := filepath.Join(home, ".codex")
+	os.MkdirAll(dir, 0o755)
+	cfg := filepath.Join(dir, "config.toml")
+	desk := filepath.Join(dir, "magpie-desktop-models.json")
+	os.WriteFile(cfg, []byte("model = \"gpt-6-sol\"\nopenai_base_url = \"http://127.0.0.1:3425/backend-api/codex\"\nmodel_catalog_json = \""+tomlString(desk)+"\"\n\n"+
+		"[model_providers.magpie]\nname = \"magpie\"\nbase_url = \"http://127.0.0.1:3425/v1\"\n"), 0o600)
+	entry := func(slug, vis, instr string, prio int) string {
+		return `{"slug":"` + slug + `","visibility":"` + vis + `","base_instructions":"` + instr + `","comp_hash":"` + instr + `","priority":` + strconv.Itoa(prio) + `}`
+	}
+	write := func(entries ...string) {
+		os.WriteFile(desk, []byte(`{"models":[`+strings.Join(entries, ",")+`]}`), 0o644)
+	}
+	write(entry("gpt-6-sol", "list", "v1", 1), entry("codex-auto-review", "hide", "v1", 2), entry("ds/deepseek-v4-pro", "list", "magpie", 3))
+	then := time.Now().Add(-2 * time.Hour)
+	os.Chtimes(cfg, then, then)
+	os.Chtimes(desk, then, then)
+
+	was := running
+	t.Cleanup(func() { running = was })
+	running = func(string) []runningProc {
+		// the Codex app, opened an hour ago
+		return []runningProc{{time.Hour, "/Applications/Codex.app/Contents/Resources/codex app-server --listen stdio://"}}
+	}
+	a := codex(home)
+	if n := a.Stale(); n != 0 {
+		t.Fatalf("opened after the list was written: %d stale, want 0", n)
+	}
+
+	// the backend's entries come back with other details, in another
+	// order, and magpie's entry is written with another priority
+	write(entry("codex-auto-review", "hide", "v2", 1), entry("gpt-6-sol", "list", "v2", 2), entry("ds/deepseek-v4-pro", "list", "magpie 2", 4))
+	if n := a.Stale(); n != 0 {
+		t.Fatalf("the same models, other details: %d stale, want 0", n)
+	}
+
+	// a model magpie serves now: the app opened before lacks it
+	write(entry("codex-auto-review", "hide", "v2", 1), entry("gpt-6-sol", "list", "v2", 2), entry("ds/deepseek-v4-pro", "list", "magpie 2", 4), entry("ds/deepseek-v5", "list", "magpie", 5))
+	if n := a.Stale(); n != 1 {
+		t.Fatalf("a model added: %d stale, want 1", n)
+	}
+
+	// an older magpie's stash, a digest of every byte, over the files as
+	// they are: kept at its time, not a change first seen now
+	old := sha256.Sum256([]byte(a.readsBefore()[0]()))
+	stash(map[string]string{"codex.started": hex.EncodeToString(old[:8]) + " " + strconv.FormatInt(then.UnixNano(), 10)})
+	if n := a.Stale(); n != 0 {
+		t.Fatalf("an older magpie's stash, nothing changed since: %d stale, want 0", n)
+	}
+	if n := codex(home).Stale(); n != 0 {
+		t.Fatalf("asked again: %d stale, want 0", n)
 	}
 }

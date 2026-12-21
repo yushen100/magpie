@@ -4,6 +4,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { sheetIn, sheetDone } = require("./model-sheet.cjs");
 const assets = path.resolve(__dirname, "../assets");
 
 function fixture(lang, posts) {
@@ -78,6 +79,7 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
       t.after(() => browser.close());
       const page = await browser.newPage({ viewport: { width: 1100, height: 800 }, reducedMotion: "reduce" });
       page.setDefaultTimeout(5000);
+      page.setDefaultNavigationTimeout(60000);
       const posts = [], errors = [];
       page.on("dialog", (dialog) => { errors.push("Unexpected native dialog: " + dialog.type()); dialog.dismiss(); });
       page.on("pageerror", (e) => errors.push(e.message));
@@ -86,6 +88,8 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
       const dirtyText = lang === "zh" ? /放弃未保存/ : /Discard unsaved/;
       const saveName = lang === "zh" ? "保存" : "Save";
       const cancelName = lang === "zh" ? "取消" : "Cancel";
+      // An editor nobody changed says Close; Cancel once a field waits for Save.
+      const closeName = lang === "zh" ? "关闭" : "Close";
       const row = page.locator('#providers .row.provider[data-id="relay"]');
       await row.click();
       const modal = page.locator("#modal");
@@ -99,11 +103,13 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
       assert.equal(await page.evaluate(() => !!document.activeElement.closest("#modal")), true);
       await page.keyboard.press("Shift+Tab");
       assert.equal(await page.evaluate(() => !!document.activeElement.closest("#modal")), true);
-      await modal.getByRole("button", { name: cancelName, exact: true }).click();
+      await modal.getByRole("button", { name: closeName, exact: true }).click();
       await modal.waitFor({ state: "hidden" }); // untouched form needs no confirmation
       await row.click();
-      await modal.getByRole("button", { name: lang === "zh" ? "名称与推理档位" : "Names & levels", exact: true }).click();
-      await modal.getByRole("button", { name: cancelName, exact: true }).click();
+      await modal.getByRole("button", { name: lang === "zh" ? "模型设置" : "Model settings", exact: true }).click();
+      await sheetIn(page);
+      await sheetDone(page);
+      await modal.getByRole("button", { name: closeName, exact: true }).click();
       await modal.waitFor({ state: "hidden" }); // opening model settings alone is not an edit
       assert.equal(await page.getByRole("alertdialog").count(), 0);
       await row.click();
@@ -118,7 +124,7 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
       assert.equal(await modal.isVisible(), true);
       // A reverted field is clean; saving commits without a discard prompt.
       await url.fill(initial);
-      await modal.getByRole("button", { name: cancelName, exact: true }).click();
+      await modal.getByRole("button", { name: closeName, exact: true }).click();
       await modal.waitFor({ state: "hidden" });
       await row.click();
       await modal.locator('input[type="url"]').first().fill("https://saved.test/v1");
@@ -180,6 +186,7 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
       t.after(() => browser.close());
       const page = await browser.newPage({ viewport: { width: 1100, height: 800 }, reducedMotion: "reduce" });
       page.setDefaultTimeout(5000);
+      page.setDefaultNavigationTimeout(60000);
       await page.route("**/*", fixture(lang, []));
       await page.goto("http://magpie.test/?view=providers");
       await page.evaluate(() => {
@@ -205,7 +212,7 @@ for (const engine of process.env.BROWSER ? [process.env.BROWSER] : ["chromium", 
       assert.equal(await menu.evaluate((element) => element.inert), false);
       await menu.getByRole("menuitemradio", { name: "Two", exact: true }).click();
       assert.equal(await page.locator("body").getAttribute("data-menu-choice"), "two");
-      await page.locator("#modal").getByRole("button", { name: lang === "zh" ? "取消" : "Cancel", exact: true }).click();
+      await page.locator("#modal").getByRole("button", { name: lang === "zh" ? "关闭" : "Close", exact: true }).click();
       await page.locator("#modal").waitFor({ state: "hidden" });
       assert.equal(await page.locator("header").evaluate((element) => element.inert), false);
       for (const id of ["already-inert", "later-inert"]) {

@@ -28,11 +28,14 @@ func TestBalanceReaders(t *testing.T) {
 		{"deepseek, the CNY spent", readDeepSeek, `{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"-0.05","granted_balance":"0.00","topped_up_balance":"-0.05"},{"currency":"USD","total_balance":"11.12","granted_balance":"0.00","topped_up_balance":"11.12"}]}`, "$11.12 · ¥-0.05"},
 		{"kimi", readMoonshot("¥"), `{"code":0,"data":{"available_balance":49.58894,"voucher_balance":46.5,"cash_balance":3.0},"status":true}`, "¥49.59"},
 		{"openrouter", readOpenRouter, `{"data":{"total_credits":20,"total_usage":3.5}}`, "$16.50"},
-		{"commandcode", readCommandCode, `{"credits":{"monthlyCredits":12.3,"purchasedCredits":2,"freeCredits":0},"windowLimits":{"limited":true,"fiveHour":{"used":4.2,"cap":10},"weekly":{"used":9,"cap":50}}}`, "$14.30"},
-		{"commandcode credits only", readCommandCode, `{"credits":{"monthlyCredits":"70"},"windowLimits":null}`, "$70.00"},
+		{"commandcode", readCommandCode, `{"credits":{"planId":"individual-max-monthly","monthlyCredits":12.3,"purchasedCredits":2,"freeCredits":0},"windowLimits":{"limited":true,"fiveHour":{"used":4.2,"cap":10},"weekly":{"used":9,"cap":50}}}`, "$14.30"},
+		{"commandcode credits only", readCommandCode, `{"credits":{"planId":"individual-max-monthly","monthlyCredits":"70"},"windowLimits":null}`, "$70.00"},
 		{"siliconflow", readSiliconFlow("¥"), `{"code":20000,"data":{"balance":"0.88","totalBalance":"88.88"}}`, "¥88.88"},
 		{"stepfun", readStepFun("¥"), `{"object":"account","type":"prepaid","balance":26.00,"total_cash_balance":0.00,"total_voucher_balance":26.00}`, "¥26.00"},
 		{"stepfun intl", readStepFun("$"), `{"object":"account","type":"prepaid","balance":0.00,"total_cash_balance":0.00,"total_voucher_balance":0.00}`, "$0.00"},
+		{"modelscope", readModelScope("魔粒"), `{"success":true,"data":{"total_balance":1500,"available_balance":1300,"frozen_amount":200},"request_id":"r1"}`, "1300 魔粒"},
+		{"modelscope half", readModelScope("魔粒"), `{"success":true,"data":{"total_balance":249.5,"available_balance":249.5,"frozen_amount":0}}`, "249.5 魔粒"},
+		{"modelscope global", readModelScope("Magicubes"), `{"success":true,"data":{"total_balance":100,"available_balance":80,"frozen_amount":20}}`, "80 Magicubes"},
 	} {
 		got, err := c.read([]byte(c.body))
 		if err != nil || got != c.want {
@@ -174,6 +177,8 @@ func TestBalanceSourceByHost(t *testing.T) {
 		"https://api.stepfun.com/step_plan/v1":   "https://api.stepfun.com/v1/accounts",
 		"https://api.stepfun.ai/v1":              "https://api.stepfun.ai/v1/accounts",
 		"https://ollama.com/v1":                  "https://ollama.com/api/balance",
+		"https://api-inference.modelscope.cn/v1": "https://modelscope.cn/openapi/v1/magicubes/balance",
+		"https://api-inference.modelscope.ai/v1": "https://modelscope.ai/openapi/v1/magicubes/balance",
 		"http://localhost:11434/v1":              "",
 		"https://relay.example.com/v1":           "",
 		"https://api.deepseek.com.evil/":         "",
@@ -253,13 +258,121 @@ func TestKeyBalances(t *testing.T) {
 	}
 }
 
-func TestReadAiHubMix(t *testing.T) {
-	if got, err := readAiHubMix([]byte(`{"object":"list","total_usage":12.5}`)); err != nil || got != "$12.50" {
-		t.Fatalf("got %q, %v", got, err)
+func TestMiniMaxChinaPayAsYouGoBalance(t *testing.T) {
+	isolate(t)
+	t.Cleanup(ForgetBalances)
+	t.Cleanup(ForgetPlanQuotas)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Header.Get("X-Host") + r.URL.Path + " " + r.Header.Get("Authorization") {
+		case "api.minimax.cn/account/query_balance Bearer sk-api-demo":
+			if r.Method != http.MethodGet {
+				t.Errorf("balance requested with %s", r.Method)
+			}
+			w.Write([]byte(`{"base_resp":{"status_code":0},"available_amount":-0.05}`))
+		case "api.minimaxi.com/v1/token_plan/remains Bearer sk-cp-plan":
+			w.Write([]byte(`{"base_resp":{"status_code":0},"model_remains":[{"model_name":"general","current_interval_remaining_percent":75,"current_interval_status":1}]}`))
+		default:
+			t.Errorf("unexpected request: %s%s", r.Header.Get("X-Host"), r.URL.Path)
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	defer srv.Close()
+	old := http.DefaultClient.Transport
+	http.DefaultClient.Transport = rewrite{srv}
+	t.Cleanup(func() { http.DefaultClient.Transport = old })
+
+	p := Provider{ID: "minimax-cn", Preset: "minimax-cn", Chat: "https://api.minimaxi.com/v1",
+		Key: "sk-cp-plan", KeyName: "plan", Keys: []KeyAccount{{Key: "sk-api-demo", Name: "wallet"}}}
+	if err := Save(p); err != nil {
+		t.Fatal(err)
 	}
-	// a key without a limit: -1 of AiHubMix's units
-	if _, err := readAiHubMix([]byte(`{"object":"list","total_usage":-0.000002}`)); err == nil {
-		t.Fatal("an unlimited key read as a balance")
+	report := QuotaReport(context.Background(), time.Now())
+	if len(report) != 2 {
+		t.Fatalf("quotas: %+v", report)
+	}
+	cards := make(map[string]Quota)
+	for _, q := range report {
+		cards[q.Kind] = q
+	}
+	if q := cards["balance"]; q.User != "wallet" || q.Balance != "¥-0.05" || len(q.Windows) != 0 {
+		t.Errorf("wallet: %+v", q)
+	}
+	if q := cards["plan"]; q.User != "plan" || len(q.Windows) != 1 || q.Windows[0].Used != 25 {
+		t.Errorf("plan: %+v", q)
+	}
+
+	p.Key = "sk-api-demo"
+	p.BalanceURL, p.BalancePath = "https://custom.example/balance", "$credits"
+	src, ok := balanceSourceOf(p)
+	if !ok || src.url != p.BalanceURL {
+		t.Fatalf("explicit balance URL: %q, %v", src.url, ok)
+	}
+	if amount, err := src.read([]byte(`{"credits":7}`)); err != nil || amount != "$7.00" {
+		t.Errorf("explicit balance path: %q, %v", amount, err)
+	}
+	p.BalanceURL = ""
+	for _, base := range []string{"https://api.minimax.io/v1", "https://relay.example/v1"} {
+		p.Chat = base
+		if _, ok := balanceSourceOf(p); ok {
+			t.Errorf("unexpected wallet source for %s", base)
+		}
+	}
+}
+
+func TestReadMiniMaxBalance(t *testing.T) {
+	src, ok := balanceSourceOf(Provider{Anthropic: "https://api.minimax.cn/anthropic", Key: "sk-api-demo"})
+	if !ok {
+		t.Fatal("missing MiniMax China balance source")
+	}
+	for _, body := range []string{
+		`{"base_resp":{"status_code":2049,"status_msg":"invalid API key"},"available_amount":0}`,
+		`{"base_resp":{"status_code":null},"available_amount":0}`,
+		`{"available_amount":0}`,
+		`{"base_resp":{"status_code":0},"available_amount":null}`,
+	} {
+		if got, err := src.read([]byte(body)); err == nil {
+			t.Errorf("read %q as %q", body, got)
+		}
+	}
+	if got, err := src.read([]byte(`{"base_resp":{"status_code":0},"available_amount":0}`)); err != nil || got != "¥0.00" {
+		t.Errorf("zero balance: %q, %v", got, err)
+	}
+}
+
+func TestReadAiHubMix(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{"limited", `{"object":"list","total_usage":12.5}`, "$12.50"},
+		{"limited string", `{"object":"list","total_usage":"12.5"}`, "$12.50"},
+		{"zero balance", `{"object":"list","total_usage":0}`, "$0.00"},
+		{"zero string", `{"object":"list","total_usage":"0"}`, "$0.00"},
+		{"below unlimited sentinel", `{"object":"list","total_usage":99999999}`, "$99999999.00"},
+		{"below sentinel string", `{"object":"list","total_usage":"99999999"}`, "$99999999.00"},
+		{"above unlimited sentinel", `{"object":"list","total_usage":100000001}`, "$100000001.00"},
+		{"above sentinel string", `{"object":"list","total_usage":"100000001"}`, "$100000001.00"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got, err := readAiHubMix([]byte(c.body)); err != nil || got != c.want {
+				t.Fatalf("got %q, %v; want %q", got, err, c.want)
+			}
+		})
+	}
+	for _, body := range []string{
+		`{"object":"list","total_usage":-0.000002}`,
+		`{"object":"list","total_usage":"-0.000002"}`,
+		`{"object":"list","total_usage":100000000}`,
+		`{"object":"list","total_usage":"100000000"}`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			got, err := readAiHubMix([]byte(body))
+			if got != "" || err == nil || !strings.Contains(err.Error(), "this key has no limit: add the account's management key") || !strings.Contains(err.Error(), "AiHubMix → Developer → Management Key") {
+				t.Fatalf("unlimited key: got %q, %v", got, err)
+			}
+		})
 	}
 }
 
@@ -305,6 +418,75 @@ func TestNamedBalanceWithAccessToken(t *testing.T) {
 	p.BalanceToken = "tok"
 	if got, ok, err := Balance(context.Background(), p); err != nil || !ok || got != "$3.00" {
 		t.Fatalf("balance = %q %v %v", got, ok, err)
+	}
+}
+
+// zxc56823 on Discord typed their new-api user id into a header's name
+// box, value left empty, after magpie asked for "New-Api-User = your user
+// ID" in Headers. A relay answering as new-api v0.9's authHelper does (no
+// New-Api-User: 401 未提供) is asked with the digits as New-Api-User, on
+// the editor's check (the form's headers as they are) and once saved
+// (normalize), and the empty header is never sent.
+func TestNewAPIUserIDTypedAsHeaderName(t *testing.T) {
+	var asked []http.Header
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked = append(asked, r.Header.Clone())
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/api/user/self" || r.Header.Get("Authorization") != "tok" {
+			w.WriteHeader(http.StatusUnauthorized)
+			w.Write([]byte(`{"success":false,"message":"无权进行此操作，access token 无效"}`))
+			return
+		}
+		switch r.Header.Get("New-Api-User") {
+		case "":
+			w.WriteHeader(http.StatusUnauthorized)
+			w.Write([]byte(`{"success":false,"message":"无权进行此操作，未提供 New-Api-User"}`))
+		case "272298":
+			w.Write([]byte(`{"success":true,"message":"","data":{"id":272298,"username":"zxc","quota":2500000,"used_quota":120000,"group":"default"}}`))
+		default:
+			w.WriteHeader(http.StatusUnauthorized)
+			w.Write([]byte(`{"success":false,"message":"无权进行此操作，New-Api-User 与登录用户不匹配"}`))
+		}
+	}))
+	defer srv.Close()
+	base := Provider{ID: "relay", Chat: srv.URL + "/v1", Key: "sk-one", BalanceToken: "tok",
+		BalanceURL: srv.URL + "/api/user/self", BalancePath: "$data.quota / 500000"}
+	for _, c := range []struct {
+		name    string
+		headers map[string]string
+	}{
+		{"as typed", map[string]string{"272298": ""}},
+		{"with spaces", map[string]string{" 272298 ": "  "}},
+		{"saved", normalize(Provider{ID: "relay", Chat: srv.URL + "/v1", Headers: map[string]string{"272298": ""}}).Headers},
+	} {
+		asked = nil
+		p := base
+		p.Headers = c.headers
+		got, ok, err := Balance(context.Background(), p)
+		if err != nil || !ok || got != "$5.00" {
+			t.Fatalf("%s: balance = %q %v %v", c.name, got, ok, err)
+		}
+		for k := range asked[len(asked)-1] {
+			if strings.TrimSpace(k) == "272298" {
+				t.Errorf("%s: the empty header went too: %v", c.name, asked[len(asked)-1])
+			}
+		}
+	}
+	if h := normalize(Provider{ID: "relay", Chat: srv.URL + "/v1", Headers: map[string]string{"272298": ""}}).Headers; len(h) != 1 || h["New-Api-User"] != "272298" {
+		t.Fatalf("saved headers = %v", h)
+	}
+	// a New-Api-User of the user's own wins; the stray digits go
+	p := base
+	p.Headers = map[string]string{"New-Api-User": "272298", "1": ""}
+	if got, _, err := Balance(context.Background(), p); err != nil || got != "$5.00" {
+		t.Fatalf("own header: %q %v", got, err)
+	}
+	if h := cleanHeaders(map[string]string{"new-api-user": "7", "272298": ""}); len(h) != 1 || h["new-api-user"] != "7" {
+		t.Fatalf("own header kept: %v", h)
+	}
+	// a header of any other name, or digits with a value, is the user's
+	if h := cleanHeaders(map[string]string{"X-1": "", "42": "v"}); len(h) != 2 || h["X-1"] != "" || h["42"] != "v" {
+		t.Fatalf("other headers: %v", h)
 	}
 }
 
@@ -413,9 +595,9 @@ func TestNewAPIUserRefusal(t *testing.T) {
 		body   string
 		want   []string
 	}{
-		{401, `{"success":false,"message":"无权进行此操作，未提供 New-Api-User"}`, []string{"401 Unauthorized: ", "add the header New-Api-User = your user ID", "未提供 New-Api-User"}},
-		{200, `{"success":false,"message":"Unauthorized, New-Api-User header not provided"}`, []string{"add the header New-Api-User = your user ID", "header not provided"}},
-		{401, `{"success":false,"message":"无权进行此操作，New-Api-User 与登录用户不匹配"}`, []string{"add the header New-Api-User", "不匹配"}},
+		{401, `{"success":false,"message":"无权进行此操作，未提供 New-Api-User"}`, []string{"401 Unauthorized: ", "fill in your user ID", "under this provider's Account balance", "未提供 New-Api-User"}},
+		{200, `{"success":false,"message":"Unauthorized, New-Api-User header not provided"}`, []string{"fill in your user ID", "header not provided"}},
+		{401, `{"success":false,"message":"无权进行此操作，New-Api-User 与登录用户不匹配"}`, []string{"fill in your user ID", "不匹配"}},
 		{200, `{"success":false,"message":"无权进行此操作，access token 无效"}`, []string{"access token 无效"}},
 	} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -437,8 +619,8 @@ func TestNewAPIUserRefusal(t *testing.T) {
 		if strings.Contains(err.Error(), "nothing at") {
 			t.Errorf("%s: read as a missing field: %v", c.body, err)
 		}
-		if !strings.Contains(c.body, "New-Api-User") && strings.Contains(err.Error(), "add the header") {
-			t.Errorf("%s: told to add the header: %v", c.body, err)
+		if !strings.Contains(c.body, "New-Api-User") && strings.Contains(err.Error(), "fill in your user ID") {
+			t.Errorf("%s: told to fill in the user ID: %v", c.body, err)
 		}
 	}
 }
@@ -545,6 +727,62 @@ func TestKnownBalanceFieldLeftEmpty(t *testing.T) {
 	p = Provider{ID: "relay", Chat: srv.URL + "/v1", Key: "sk-one", BalanceURL: srv.URL + "/other"}
 	if _, _, err := Balance(context.Background(), p); err == nil || !strings.Contains(err.Error(), "no balance path") {
 		t.Errorf("unknown query: %v", err)
+	}
+}
+
+// ModelScope's 魔粒 (jiabubu on Discord): the API-Inference token is
+// asked of the OpenAPI's /magicubes/balance as a Bearer, the card tells
+// what can be spent (not what running tasks hold), and a token refused
+// says what ModelScope said.
+func TestModelScopeBalance(t *testing.T) {
+	var auth, host string
+	var status int
+	var body string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/openapi/v1/magicubes/balance" {
+			http.NotFound(w, r)
+			return
+		}
+		auth, host = r.Header.Get("Authorization"), r.Host
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		w.Write([]byte(body))
+	}))
+	t.Cleanup(srv.Close)
+	addr := srv.Listener.Addr().String()
+	old := http.DefaultClient.Transport
+	http.DefaultClient.Transport = &http.Transport{
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, addr)
+		},
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+	}
+	t.Cleanup(func() { http.DefaultClient.Transport = old })
+
+	p := Provider{ID: "modelscope", Chat: "https://api-inference.modelscope.cn/v1", Responses: "https://api-inference.modelscope.cn/v1", Key: "ms-test"}
+	status, body = http.StatusOK, `{"success":true,"data":{"total_balance":450,"available_balance":250,"frozen_amount":200},"request_id":"r1"}`
+	got, ok, err := Balance(context.Background(), p)
+	if !ok || err != nil || got != "250 魔粒" {
+		t.Fatalf("balance: %q %v %v, want 250 魔粒", got, ok, err)
+	}
+	if auth != "Bearer ms-test" || host != "modelscope.cn" {
+		t.Errorf("asked %s with %q, want modelscope.cn with the token as a Bearer", host, auth)
+	}
+	if n, ok := BalanceNumber(got); !ok || n != 250 {
+		t.Errorf("BalanceNumber(%q) = %v %v, want 250 for its trend", got, n, ok)
+	}
+	status, body = http.StatusUnauthorized, `{"success":false,"code":"InvalidAuthentication","message":"Invalid authentication: authentication required"}`
+	if _, ok, err := Balance(context.Background(), p); !ok || err == nil || !strings.Contains(err.Error(), "Invalid authentication") {
+		t.Errorf("refused: %v %v, want ModelScope's message", ok, err)
+	}
+	// ModelScope Global's, in Magicubes, asked at modelscope.ai
+	g := Provider{ID: "modelscope", Chat: "https://api-inference.modelscope.ai/v1", Responses: "https://api-inference.modelscope.ai/v1", Key: "ms-global"}
+	status, body = http.StatusOK, `{"success":true,"data":{"total_balance":90,"available_balance":90,"frozen_amount":0}}`
+	if got, ok, err := Balance(context.Background(), g); !ok || err != nil || got != "90 Magicubes" {
+		t.Fatalf("global balance: %q %v %v, want 90 Magicubes", got, ok, err)
+	}
+	if auth != "Bearer ms-global" || host != "modelscope.ai" {
+		t.Errorf("asked %s with %q, want modelscope.ai with the token as a Bearer", host, auth)
 	}
 }
 

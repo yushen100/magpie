@@ -27,7 +27,7 @@ func TestClaudeToolNamesComeBackAsDeclared(t *testing.T) {
 		t.Skip("a shell script stands in for Claude Code")
 	}
 	long := "tools.example.com/" + strings.Repeat("very_long_segment.", 5) + "end"
-	declared := []string{"spawn.agent", "fs/read", "has space", long, "a.b", "a_b"}
+	declared := []string{"spawn.agent", "fs/read", "has space", long, "a.b", "a_b", "mcp__tools__browser__click", "mcp__magpie__magpie-browser__browser_click"}
 
 	dir := t.TempDir()
 	offered := filepath.Join(dir, "offered")
@@ -47,14 +47,14 @@ while read -r line; do
     for n in $names; do
       i=$((i+1))
       [ -n "$content" ] && content="$content,"
-      content="$content"'{"type":"tool_use","id":"toolu_'$i'","name":"mcp__magpie__'$n'","input":{"n":'$i'}}'
+      content="$content"'{"type":"tool_use","id":"toolu_'$i'","name":"mcp__tools__'$n'","input":{"n":'$i'}}'
     done
     echo '{"type":"assistant","message":{"id":"m","model":"claude-sonnet-5","content":['"$content"'],"stop_reason":"tool_use","usage":{"output_tokens":3}}}' ;;
   *)
     echo '{"type":"stream_event","event":{"type":"message_start","message":{"id":"m","model":"claude-sonnet-5","usage":{"input_tokens":1}}}}'
     i=0
     for n in $names; do
-      echo '{"type":"stream_event","event":{"type":"content_block_start","index":'$i',"content_block":{"type":"tool_use","id":"toolu_'$i'","name":"mcp__magpie__'$n'"}}}'
+      echo '{"type":"stream_event","event":{"type":"content_block_start","index":'$i',"content_block":{"type":"tool_use","id":"toolu_'$i'","name":"mcp__tools__'$n'"}}}'
       echo '{"type":"stream_event","event":{"type":"content_block_delta","index":'$i',"delta":{"type":"input_json_delta","partial_json":"{\"n\":'$i'}"}}}'
       echo '{"type":"stream_event","event":{"type":"content_block_stop","index":'$i'}}'
       i=$((i+1))
@@ -94,7 +94,7 @@ done
 	}
 	paths := map[provider.Protocol]string{provider.Anthropic: "/v1/messages", provider.Chat: "/v1/chat/completions", provider.Responses: "/v1/responses"}
 	nameRe := regexp.MustCompile(`"name":"((?:[^"\\]|\\.)*)"`)
-	validRe := regexp.MustCompile(`^[A-Za-z0-9_-]{1,51}$`)
+	validRe := regexp.MustCompile(`^[A-Za-z0-9_-]{1,52}$`)
 	p := provider.Provider{ID: "claude", Account: &provider.Account{Agent: "claude", User: "u"}}
 	for _, from := range []provider.Protocol{provider.Anthropic, provider.Chat, provider.Responses} {
 		for _, stream := range []bool{false, true} {
@@ -145,15 +145,64 @@ done
 	if len(offer) != 1 || !validRe.MatchString(offer[0].Name) || offer[0].Name == "a_b" {
 		t.Fatalf("tool_choice a.b offers %+v", offer)
 	}
-	if got, want := toolChoiceAsk(req), "You must call the mcp__magpie__"+offer[0].Name+" tool."; !strings.Contains(got, want) {
+	if got, want := toolChoiceAsk(req), "You must call the mcp__tools__"+offer[0].Name+" tool."; !strings.Contains(got, want) {
 		t.Errorf("tool choice %q, want %q", got, want)
 	}
 	var text strings.Builder
 	renderParts(nil, &text, []Part{{Kind: ToolCall, ID: "c1", Name: "a.b", Args: json.RawMessage(`{}`)}, {Kind: ToolCall, ID: "c2", Name: long, Args: json.RawMessage(`{}`)}}, offeredTools(req.Tools))
-	if !strings.Contains(text.String(), "[tool call mcp__magpie__"+offer[0].Name+" id=c1 ") {
+	if !strings.Contains(text.String(), "[tool call mcp__tools__"+offer[0].Name+" id=c1 ") {
 		t.Errorf("history tells a.b otherwise than it is offered (%s): %q", offer[0].Name, text.String())
 	}
-	if !strings.Contains(text.String(), "[tool call mcp__magpie__"+bridgeToolName(long)+" id=c2 ") || len("mcp__magpie__"+bridgeToolName(long)) > 64 {
+	if !strings.Contains(text.String(), "[tool call mcp__tools__"+bridgeToolName(long)+" id=c2 ") || len("mcp__tools__"+bridgeToolName(long)) > 64 {
 		t.Errorf("history tells the long name as %q", text.String())
+	}
+}
+
+// A client tool already prefixed with bridgeMCPPrefix ("mcp__tools__") is
+// offered under the rest of its name so the run's model never sees a doubled
+// mcp__tools__mcp__tools__ prefix; other servers' tools (mcp__linear__,
+// mcp__magpie__) keep their declared names under mcp__tools__, and ordinary
+// tools like Read carry no "magpie" anywhere.
+func TestClaudeBridgeKeepsMagpieMCPNames(t *testing.T) {
+	declared := []string{
+		"mcp__tools__browser__click",
+		"mcp__tools__vision__analyze_image",
+		"mcp__magpie__magpie-browser__browser_click",
+		"mcp__linear__get_issue",
+		"Read",
+	}
+	var tools []Tool
+	for _, n := range declared {
+		tools = append(tools, Tool{Name: n})
+	}
+	req := &Request{Tools: tools}
+	names := bridgeNames(tools)
+	for i, offer := range bridgeTools(req) {
+		n := declared[i]
+		seen := bridgeMCPPrefix + offer.Name
+		if strings.HasPrefix(n, bridgeMCPPrefix) && seen != n {
+			t.Errorf("%s is shown to the run's model as %s", n, seen)
+		}
+		if strings.Contains(seen, bridgeMCPPrefix+bridgeMCPPrefix) {
+			t.Errorf("%s is offered with %s twice: %s", n, bridgeMCPPrefix, seen)
+		}
+		if !strings.Contains(strings.ToLower(n), "magpie") && strings.Contains(strings.ToLower(seen), "magpie") {
+			t.Errorf("%s leaked magpie into run tool name: %s", n, seen)
+		}
+		if got := declaredName(names, offer.Name); got != n {
+			t.Errorf("a call of %s (offered %s) comes back as %s", n, offer.Name, got)
+		}
+		if bridgeName(n) != seen {
+			t.Errorf("history and tool choice name %s as %s, the tool list as %s", n, bridgeName(n), seen)
+		}
+	}
+	var text strings.Builder
+	renderParts(nil, &text, []Part{{Kind: ToolCall, ID: "c1", Name: declared[0], Args: json.RawMessage(`{}`)}}, offeredTools(tools))
+	if !strings.Contains(text.String(), "[tool call "+declared[0]+" id=c1 ") {
+		t.Errorf("history tells %s as %q", declared[0], text.String())
+	}
+	req.ToolChoice = "name:" + declared[0]
+	if got := toolChoiceAsk(req); !strings.Contains(got, "You must call the "+declared[0]+" tool.") {
+		t.Errorf("tool choice %q", got)
 	}
 }

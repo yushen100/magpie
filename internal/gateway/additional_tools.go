@@ -22,29 +22,60 @@ import (
 // Lite also asks for reasoning context "all_turns" (the ChatGPT backend
 // turns a Lite request away without it, #534) and says it is Lite in the
 // X-OpenAI-Internal-Codex-Responses-Lite header. Neither is in the
-// Responses API anyone else serves. A subagent a GPT lead spawns on another
-// model is sent in the lead's Lite shape, its model name alone changed
-// (codex-rs builds the child's request from the lead's catalog entry), and
-// OpenCode Go's DeepSeek answered it with 503 "Endpoint is unavailable"
-// while the same subagent under a DeepSeek lead, not Lite, was answered
-// (TangForX on X). So a request leaving Lite has both taken off too
-// (fromLite, liteHeaderKept).
+// Responses API anyone else serves. A Codex websocket turn also repeats the
+// header in client_metadata. A subagent a GPT lead spawns on another model
+// is sent in the lead's Lite shape, its model name alone changed (codex-rs
+// builds the child's request from the lead's catalog entry), and OpenCode
+// Go's DeepSeek answered it with 503 "Endpoint is unavailable" while the
+// same subagent under a DeepSeek lead, not Lite, was answered (TangForX on
+// X). So a request leaving Lite has all three taken off too (fromLite,
+// liteHeaderKept).
 
 // liteHeader says a Codex request is Responses Lite.
 const liteHeader = "X-OpenAI-Internal-Codex-Responses-Lite"
 
 // fromLite is a Responses request Codex sent as Responses Lite in the shape
 // it sends a model that isn't Lite: its additional_tools in its tools
-// (liftAdditionalTools) and no reasoning context. A request that isn't
-// Lite is returned as it was.
+// (liftTools), including the tools its earlier searches found, no reasoning
+// context, and no Lite marker in client_metadata. A request that isn't Lite
+// is returned as it was.
 func fromLite(body []byte) []byte {
-	return withoutReasoningContext(liftAdditionalTools(body))
+	return withoutLiteMetadata(withoutReasoningContext(liftTools(body, true)))
+}
+
+// withoutLiteMetadata is body without the Lite marker a Codex websocket
+// turn repeats in client_metadata, the rest of client_metadata and every
+// other member byte for byte as they were. The marker is removed whatever
+// its value, as the header is: a request leaving Lite must not still claim
+// to be one.
+func withoutLiteMetadata(body []byte) []byte {
+	const marker = "ws_request_header_x_openai_internal_codex_responses_lite"
+	if !bodyHas(body, marker) {
+		return body
+	}
+	r, found, ok := topMember(body, "client_metadata")
+	if !found || !ok || len(r) == 0 || r[0] != '{' {
+		return body
+	}
+	var m map[string]json.RawMessage
+	if json.Unmarshal(r, &m) != nil || m == nil {
+		return body
+	}
+	if _, has := m[marker]; !has {
+		return body
+	}
+	delete(m, marker)
+	nb, err := json.Marshal(m)
+	if err != nil {
+		return body
+	}
+	return withMembers(body, map[string][]byte{"client_metadata": nb})
 }
 
 // withoutReasoningContext is body without reasoning.context, the rest of
 // reasoning and every other member byte for byte as they were.
 func withoutReasoningContext(body []byte) []byte {
-	if !bytes.Contains(body, []byte(`"context"`)) {
+	if !bodyHas(body, `"context"`) {
 		return body
 	}
 	r, found, ok := topMember(body, "reasoning")
@@ -67,15 +98,30 @@ func withoutReasoningContext(body []byte) []byte {
 }
 
 // liteKept says a Responses request to p goes in Codex's Lite shape as it
-// was sent: to OpenAI, to a ChatGPT account, and to a relay that takes
-// Codex's requests as Codex sent them (Provider.CodexAsSent, #1758).
-func liteKept(p provider.Provider, to provider.Protocol, codex bool) bool {
+// was sent: to OpenAI, to a ChatGPT account, to a relay that takes Codex's
+// requests as Codex sent them (Provider.CodexAsSent, #1758), and to another
+// magpie's codex model, which that magpie serves through its ChatGPT
+// account (codexModel, #4445).
+func liteKept(p provider.Provider, to provider.Protocol, codex bool, model string) bool {
 	if to != provider.Responses {
 		return false
 	}
 	return p.Account != nil && p.Account.Agent == "codex" ||
-		strings.HasSuffix(p.Host(), "openai.com") ||
-		p.CodexAsSent && p.Account == nil && codex
+		strings.HasSuffix(p.VendorHost(), "openai.com") ||
+		p.CodexAsSent && p.Account == nil && codex ||
+		p.IsRemoteMagpie() && codexModel(model)
+}
+
+// codexModel is a magpie's ChatGPT account model: one named codex/<model>,
+// the account's namespace in every magpie's catalog, so a remote magpie
+// lists one only when that account is there to serve it. The backend turns
+// a request for one of its Lite models away without reasoning context
+// "all_turns" (#4445), and what a Lite request carries is that account's to
+// pass on, not this magpie's to take off: the shape and header lifted for
+// anyone else leave the account a request its backend refuses.
+func codexModel(model string) bool {
+	name, _, ok := strings.Cut(model, "/")
+	return ok && name == "codex"
 }
 
 // liteNamespace is the namespace Responses Lite groups Codex's own
@@ -93,7 +139,15 @@ const liteNamespace = "functions"
 // 4 MB conversation, held at once by each request in flight, so a few
 // subagents at once took the app toward 2 GB (XiaoYin_OK on X).
 func liftAdditionalTools(body []byte) []byte {
-	if !bytes.Contains(body, []byte(`"additional_tools"`)) {
+	return liftTools(body, false)
+}
+
+// liftTools also offers the tools a Lite request's searches found when
+// withFound is set: its current additional_tools need not offer tool_search
+// (#6639). A translated request already tracks those tools and where they
+// loaded in readResponsesFor, so only fromLite asks for them here.
+func liftTools(body []byte, withFound bool) []byte {
+	if !bodyHas(body, `"additional_tools"`) {
 		return body
 	}
 	in, found, ok := topMember(body, "input")
@@ -107,6 +161,36 @@ func liftAdditionalTools(body []byte) []byte {
 		}
 	}
 	have := toolsByName(tools)
+	add := func(tm map[string]any, found bool) {
+		if tm["type"] == "namespace" && tm["name"] == liteNamespace {
+			nested, _ := tm["tools"].([]any)
+			for _, n := range nested {
+				if nm, _ := n.(map[string]any); nm != nil {
+					if old := have[toolKey(nm)]; found && old != nil {
+						delete(old, "defer_loading")
+					}
+					tools = addTool(tools, have, nm)
+				}
+			}
+			return
+		}
+		if old := have[toolKey(tm)]; found && old != nil {
+			// Keep the current definition, but load what the search found
+			// there too. A namespace's other tools stay deferred.
+			delete(old, "defer_loading")
+			if old["type"] == "namespace" && tm["type"] == "namespace" {
+				more, _ := tm["tools"].([]any)
+				names := toolsByName(more)
+				nested, _ := old["tools"].([]any)
+				for _, n := range nested {
+					if nm, _ := n.(map[string]any); nm != nil && names[toolKey(nm)] != nil {
+						delete(nm, "defer_loading")
+					}
+				}
+			}
+		}
+		tools = addTool(tools, have, tm)
+	}
 	var kept [][]byte
 	lifted, bad := false, false
 	eachElement(in, func(it []byte) bool {
@@ -131,21 +215,30 @@ func liftAdditionalTools(body []byte) []byte {
 			if tm == nil {
 				continue
 			}
-			if tm["type"] == "namespace" && tm["name"] == liteNamespace {
-				nested, _ := tm["tools"].([]any)
-				for _, n := range nested {
-					if nm, _ := n.(map[string]any); nm != nil {
-						tools = addTool(tools, have, nm)
-					}
-				}
-				continue
-			}
-			tools = addTool(tools, have, tm)
+			add(tm, false)
 		}
 		return true
 	})
 	if !lifted || bad {
 		return body
+	}
+	// No current tools means no tools should be offered, as on a
+	// compaction. Otherwise a found tool remains callable even when Codex
+	// no longer offers the search itself. Decode its definitions only; the
+	// search result and every other input item keep their original bytes.
+	if withFound && len(tools) > 0 {
+		for _, it := range kept {
+			if ty, _ := stringBytes(memberOrNil(it, "type")); string(ty) != "tool_search_output" {
+				continue
+			}
+			more, _ := decodeAny(memberOrNil(it, "tools")).([]any)
+			for _, t := range more {
+				if tm, _ := t.(map[string]any); tm != nil {
+					undefer(tm)
+					add(tm, true)
+				}
+			}
+		}
 	}
 	var toolsJSON []byte
 	if len(tools) > 0 {

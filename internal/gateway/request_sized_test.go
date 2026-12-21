@@ -70,6 +70,23 @@ func TestRequestBodyReadOnceAtItsLength(t *testing.T) {
 	}
 }
 
+// A body a little over a doubling of the first slice is not copied whole
+// again for its last bytes: a Codex turn of 516 MB of generated images was
+// read into 1+2+…+512 MB and then all of it into 516 MB, 1.5 GB allocated
+// and copied outside the body's wait, and under -race on a loaded CI
+// machine the turn was answered 504 for magpie's own work (#5281). Such a
+// body is read in pooled chunks (readChunked) and copied once, so besides
+// the chunks the pool made for it (all of them when a collection emptied
+// it, as after a shard's earlier tests: 8.59 MB for this 4 MB + 64 KB
+// body on CI), it allocates its own size. io.ReadAll allocates 10 MB,
+// the doubling 11.
+func TestRequestBodyNotCopiedForItsLastBytes(t *testing.T) {
+	sent := bytes.Repeat([]byte("0123456789abcdef"), (4*sizedReadFirst+64<<10)/16) // 4 MB + 64 KB
+	if copied, _ := bodyCopied(t, sent, 64<<10, int64(len(sent))); copied > uint64(len(sent))*11/10+bodyChunkSize {
+		t.Fatalf("a %d-byte body allocated %d bytes to read, besides the chunks it made", len(sent), copied)
+	}
+}
+
 // Content-Length is the client's word: a body shorter than it said costs
 // no more than the first slice, one longer reads on, a failed read is
 // returned as io.ReadAll returns it, and no length is io.ReadAll.

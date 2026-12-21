@@ -1,13 +1,14 @@
 // Run with Node's test runner and Playwright on the module path; see README.md.
 // #2091 (nailuoGG): under the Essentials preset the Library is switched off
-// and leaves the window, but Settings › Images' Image generation still said
+// and leaves the window, but Settings › Models › Images' Image generation still said
 // "Give an agent the tool from Library → MCP servers → Discover → Magpie
 // Image", a page that isn't there. The row now says where the tool comes
 // from as things are: with the Library off it says it is off and offers
 // Turn on the Library, which switches it on (Plugins › Built-in's switch)
 // and brings its page back; with it on, Give agents Magpie Image… opens the
-// Library on MCP servers with Magpie Image's sheet up, to pick the agents.
-// One already in the library opens the tab with nothing over it. Gateway
+// Library on MCP servers, on its In the library part, with Magpie Image's
+// sheet up, to pick the agents. One already in the library opens that
+// part, its row there, with nothing over it. Gateway
 // mode, which has no Library, and an Image generation turned Off offer no
 // way there. Every language, Chromium and WebKit, at 1100 and 420 wide,
 // nothing running off to the side; no backend, the API is faked here.
@@ -17,6 +18,7 @@ const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
 const { strings } = require("./strings.cjs");
+const { watchSettingsReads, settingsDrawn } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const { I18N } = strings();
@@ -109,10 +111,17 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const context = await browser.newContext({ viewport: { width, height: 800 }, reducedMotion: "reduce" });
       const page = await context.newPage();
       page.setDefaultTimeout(5000);
+      page.setDefaultNavigationTimeout(60000);
       page.errors = [];
       page.on("pageerror", (e) => page.errors.push(e.message));
       await page.route("**/*", f.route);
+      await watchSettingsReads(page);
       await page.goto("http://magpie.test/?view=settings&tab=models");
+      // Settings is drawn from each read of the settings, and a page opened
+      // on it reads them twice (its own read and load()'s): the row is held
+      // for a screenshot once the last of them is drawn, or the one it
+      // waited on is replaced under it (#4469)
+      await settingsDrawn(page);
       await row(page).waitFor();
       return { page, posts: f.posts };
     };
@@ -150,8 +159,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           await sheet.waitFor();
           assert.equal(await page.locator("#view-library").isVisible(), true);
           assert.equal((await sheet.locator(".mk-name.big").textContent()).trim(), "Magpie Image");
-          // on MCP servers, whose market is under it
-          assert.equal(await page.locator('#view-library .mk[data-market="mcp"]').count(), 1);
+          // on MCP servers, on the library's part
+          assert.equal(await page.locator('#view-library .lib-mcpparts .opt[data-seg="servers"]').getAttribute("aria-pressed"), "true");
           assert.equal(await wide(page), 0);
           shots.push([`${lang}-${width}-sheet`, await page.screenshot()]);
           assert.deepEqual(page.errors, []);
@@ -161,7 +170,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await t.test(`${lang}: one already in the library opens MCP servers with nothing over it`, async () => {
         const { page } = await open(lang, 1100, { libOn: true, have: true });
         await row(page).locator("button.image-gen-tool").click();
-        await page.locator('#view-library .mk[data-market="mcp"] .mk-card[data-id="magpie-image"]').waitFor();
+        await page.locator('#view-library .lib-server[data-server="magpie-image"]').waitFor();
+        assert.equal(await page.locator('#view-library .lib-mcpparts .opt[data-seg="servers"]').getAttribute("aria-pressed"), "true");
         assert.equal(await page.locator("#view-library").isVisible(), true);
         assert.equal(await page.locator("#modal .mk-sheet").count(), 0);
         assert.deepEqual(page.errors, []);

@@ -1,21 +1,25 @@
 package maskrec
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
 
-func sandbox(t *testing.T, now time.Time) string {
+func sandbox(t testing.TB, now time.Time) string {
 	t.Helper()
 	dir := t.TempDir()
 	oldDir, oldClock, oldOwn := Dir, clock, ownTest
 	Dir, clock, ownTest = func() string { return dir }, func() time.Time { return now }, true
 	store.mu.Lock()
-	store.days, store.snips, store.sent, store.sentBytes, store.last, store.pruned = nil, nil, nil, 0, 0, time.Time{}
+	store.days, store.snips, store.sent, store.chunks, store.sentBytes, store.last, store.pruned = nil, nil, nil, nil, 0, 0, time.Time{}
+	store.first, store.firstRead = nil, false
 	store.mu.Unlock()
 	t.Cleanup(func() { Dir, clock, ownTest = oldDir, oldClock, oldOwn })
 	return dir
@@ -109,6 +113,57 @@ func TestSum(t *testing.T) {
 	}
 	if rest, more := List(rs[1].Key, 2, Filter{}); len(rest) != 1 || more || rest[0].Agent != "codex" {
 		t.Fatalf("next page: %+v %v", rest, more)
+	}
+}
+
+// A reply's put-back and unresolved counts are numbers on the request,
+// summed over its days and kept on disk, so the 7/30-day page reports
+// them after a restart too (#8214).
+func TestRestoredCountsSurviveRestart(t *testing.T) {
+	now := time.Date(2026, 11, 30, 18, 0, 0, 0, time.Local)
+	sandbox(t, now)
+	resetChecked()
+	t.Cleanup(resetChecked)
+	const p = "{{API_KEY_aaaa2222}}"
+	rec, done := Hold(Record{Time: now, N: 1, Values: []Value{{Placeholder: p, Kind: "API_KEY", By: "rule", Len: 16}}})
+	done("openai", "m1")
+	Restored(rec.Key, map[string]int{p: 2}, 3)
+	if sum := Sum(7); sum.PutBack != 2 || sum.NotPutBack != 3 {
+		t.Fatalf("before restart: %d put back, %d not put back", sum.PutBack, sum.NotPutBack)
+	}
+
+	store.mu.Lock()
+	store.snips, store.days = nil, nil // after a restart: what disk has
+	store.mu.Unlock()
+	if sum := Sum(7); sum.PutBack != 2 || sum.NotPutBack != 3 {
+		t.Fatalf("after restart: %d put back, %d not put back", sum.PutBack, sum.NotPutBack)
+	}
+}
+
+// A summary with one restored counter non-zero and the other zero must still
+// serialize the zero counter in JSON so the GUI never displays "undefined" (#10310).
+func TestSumJSONKeepsZeroRestoredCounter(t *testing.T) {
+	now := time.Date(2026, 12, 15, 18, 0, 0, 0, time.Local)
+	sandbox(t, now)
+	resetChecked()
+	t.Cleanup(resetChecked)
+	const p = "{{API_KEY_aaaa3333}}"
+	rec, done := Hold(Record{Time: now, N: 1, Values: []Value{{Placeholder: p, Kind: "API_KEY", By: "rule", Len: 16}}})
+	done("openai", "m1")
+	Restored(rec.Key, map[string]int{p: 58}, 0)
+	b, err := json.Marshal(Sum(7))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(b, &got); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := got["putBack"]; !ok || v != float64(58) {
+		t.Fatalf("putBack = %v (present=%v), want 58; json=%s", v, ok, b)
+	}
+	if v, ok := got["notPutBack"]; !ok || v != float64(0) {
+		t.Fatalf("notPutBack = %v (present=%v), want 0; json=%s", v, ok, b)
 	}
 }
 
@@ -261,5 +316,74 @@ func TestClearSaysWhatStays(t *testing.T) {
 	}
 	if rs, _ := List(0, 10, Filter{}); len(rs) != 1 {
 		t.Fatalf("the day left isn't listed: %+v", rs)
+	}
+}
+
+// A record memory no longer holds lost its text and values either with
+// the magpie before this one (Before) or to newer records, this magpie
+// still running: only the first is a restart (sppp on Discord, whose
+// record from that afternoon was said to be from before a restart).
+func TestBeforeIsOnlyARestart(t *testing.T) {
+	now := time.Now()
+	sandbox(t, now)
+	old := started
+	started = now.Add(-time.Hour)
+	t.Cleanup(func() { started = old })
+	before := Add(Record{Time: started.Add(-time.Minute), What: "chat", N: 1,
+		Values: []Value{{Placeholder: "{{EMAIL_aaaaaaaa}}", Kind: "EMAIL", By: "rule"}}})
+	since := Add(Record{Time: started.Add(time.Minute), What: "chat", N: 1,
+		Values: []Value{{Placeholder: "{{PASSWORD_bbbbbbbb}}", Kind: "PASSWORD", By: "rule"}}})
+	for i := range keepSnips {
+		Add(Record{Time: started.Add(2*time.Minute + time.Duration(i)*time.Millisecond), What: "chat", N: 1,
+			Values: []Value{{Placeholder: "{{API_KEY_cccccccc}}", Kind: "API_KEY", By: "rule"}}})
+	}
+	if Held(since.Key) {
+		t.Fatal("the record made since is still held: nothing was let go")
+	}
+	if !Before(before) {
+		t.Fatal("a record from before this magpie started isn't Before")
+	}
+	if Before(since) {
+		t.Fatal("a record let go for newer ones, this magpie running, is said to be from before it started")
+	}
+	if Before(Record{}) {
+		t.Fatal("a record with no time is Before")
+	}
+	got := map[string]bool{}
+	for _, v := range Sum(2).Values {
+		got[v.Placeholder] = v.Restarted
+	}
+	if want := map[string]bool{"{{EMAIL_aaaaaaaa}}": true, "{{PASSWORD_bbbbbbbb}}": false, "{{API_KEY_cccccccc}}": false}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("summary's values restarted: %v, want %v", got, want)
+	}
+}
+
+// SeenValues filters every distinct value in the window before capping to
+// topValues, so searching or hiding Never-mask entries finds values ranked
+// past the summary's top 60.
+func TestSeenValuesBeyondTopCap(t *testing.T) {
+	now := time.Date(2026, 10, 20, 15, 0, 0, 0, time.Local)
+	sandbox(t, now)
+	for i := range topValues + 5 {
+		n := topValues + 10 - i
+		p := fmt.Sprintf("{{SECRET_%08x}}", i)
+		Add(Record{Time: now, What: "chat", N: n, Values: []Value{{Placeholder: p, Kind: "SECRET", By: "rule", Head: "s", Len: 12, N: n}}})
+	}
+	tail := fmt.Sprintf("{{SECRET_%08x}}", topValues+4)
+	sum := Sum(7)
+	if len(sum.Values) != topValues {
+		t.Fatalf("Sum capped at %d, want %d", len(sum.Values), topValues)
+	}
+	for _, v := range sum.Values {
+		if v.Placeholder == tail {
+			t.Fatalf("tail %s unexpectedly in Sum top %d", tail, topValues)
+		}
+	}
+	got := SeenValues(7, func(s Seen) bool { return s.Placeholder == tail })
+	if len(got) != 1 || got[0].Placeholder != tail || got[0].N != 6 {
+		t.Fatalf("SeenValues missed tail past topValues: %+v", got)
+	}
+	if all := SeenValues(7, nil); len(all) != topValues {
+		t.Fatalf("SeenValues(nil) len=%d, want %d", len(all), topValues)
 	}
 }

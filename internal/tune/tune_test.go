@@ -2,6 +2,7 @@ package tune
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 )
@@ -87,7 +88,7 @@ func TestCacheTTLPausesWantAnHour(t *testing.T) {
 	cs := many(4, func(id string, t0 time.Time) []Call {
 		return session(id, t0, 40, 30000, 3000, 0, 0, 20*time.Minute, false)
 	})
-	r := CacheTTL(cs, "")
+	r := CacheTTL(cs, "", nil)
 	if r == nil || r.Current != "5m" || r.Best != "1h" || r.Low >= r.Cost {
 		t.Fatalf("got %+v, want 5m → 1h", r)
 	}
@@ -102,7 +103,7 @@ func TestCacheTTLQuickWantsFiveMinutes(t *testing.T) {
 	cs := many(4, func(id string, t0 time.Time) []Call {
 		return session(id, t0, 40, 30000, 3000, 0, 0, 20*time.Second, true)
 	})
-	r := CacheTTL(cs, "")
+	r := CacheTTL(cs, "", nil)
 	if r == nil || r.Current != "1h" || r.Best != "5m" {
 		t.Fatalf("got %+v, want 1h (read from the writes) → 5m", r)
 	}
@@ -281,5 +282,123 @@ func TestCompactUnknownWindowCapsNothing(t *testing.T) {
 	}
 	if last := r.Curve[len(r.Curve)-1].Value; last != 1000000 || r.Current != 1000000 || r.Window != 0 {
 		t.Fatalf("curve to %d, now %d, window %d; want 1000000, 1000000, 0", last, r.Current, r.Window)
+	}
+}
+
+// Calls are weighed at what Weigh says their model costs: on a provider
+// that bills an hour's cache write as a 5-minute one (Copilot, #3435) the
+// hour costs no more, so calls seconds apart are left on it, where at the
+// maker's weights (nil) they are moved to 5 minutes.
+func TestCacheTTLWeighedAtTheProvidersPrice(t *testing.T) {
+	cs := many(4, func(id string, t0 time.Time) []Call {
+		return session(id, t0, 40, 30000, 3000, 0, 0, 20*time.Second, true)
+	})
+	if r := CacheTTL(cs, "", nil); r == nil || r.Best != "5m" {
+		t.Fatalf("at the maker's weights got %+v, want 1h → 5m", r)
+	}
+	copilot := func(string) Weights { return Weights{Read: 0.05, Write: 1.25, Write1h: 1.25, Out: 5} }
+	r := CacheTTL(cs, "", copilot)
+	if r == nil || r.Current != "1h" || r.Best != "1h" || r.Hour > r.Short {
+		t.Fatalf("at an hour priced as 5 minutes got %+v, want it left on 1h", r)
+	}
+}
+
+// CompactOpts.Default sets the baseline Now when no explicit Current is set
+// and fewer than 3 compactions were observed; explicit Current and >=3
+// observed compactions both take precedence over Default.
+func TestCompactDefaultCurrent(t *testing.T) {
+	uncompacted := many(2, func(id string, t0 time.Time) []Call {
+		return session(id, t0, 30, 20000, 5000, 0, 0, 20*time.Second, false)
+	})
+	o := claudeOpts
+	o.Window, o.Default = 1000000, 400000
+	r := Compact(uncompacted, o)
+	if r == nil || r.Current != 400000 || r.Window != 1000000 {
+		t.Fatalf("uncompacted with Default 400K = %+v; want Current=400000 Window=1000000", r)
+	}
+
+	o.Current = 600000
+	r = Compact(uncompacted, o)
+	if r == nil || r.Current != 600000 {
+		t.Fatalf("explicit Current 600K = %+v; want Current=600000", r)
+	}
+
+	compacted := many(3, func(id string, t0 time.Time) []Call {
+		return session(id, t0, 220, 30000, 5000, 567000, 60000, 30*time.Second, false)
+	})
+	o.Current = 0
+	r = Compact(compacted, o)
+	if r == nil || r.Current < 550000 {
+		t.Fatalf("observed >=3 compactions near 567K = %+v; want observed threshold ~600K, not Default 400K", r)
+	}
+}
+
+func TestCompactPerCallModelWeights(t *testing.T) {
+	calls := func(model string) []Call {
+		cs := session("codex/"+model, time.Time{}, 25, 10000, 1000, 0, 0, time.Minute, false)
+		for i := range cs {
+			cs[i].Model, cs[i].Out = model, 0
+		}
+		return cs
+	}
+	o := CompactOpts{Min: 50000, Max: 100000, Step: 10000, Weigh: func(model string) Weights {
+		w := WeightsFor(model)
+		if model == "b" {
+			w.Read = 0.5
+		}
+		return w
+	}}
+	a, b := calls("a"), calls("b")
+	ab, ba := Compact(append(a, b...), o), Compact(append(b, a...), o)
+	if ab == nil || ba == nil {
+		t.Fatal("missing compaction advice")
+	}
+	// Each stream writes 34K and reads 10K + ... + 33K = 516K.
+	if ab.Cost != 377600 || ba.Cost != 377600 {
+		t.Errorf("AB cost %v, BA cost %v; want 377600 for both", ab.Cost, ba.Cost)
+	}
+	if !slices.Equal(ab.Curve, ba.Curve) {
+		t.Errorf("order changed curve: %v vs %v", ab.Curve, ba.Curve)
+	}
+}
+
+func TestCompactSwitchModelWithinStream(t *testing.T) {
+	cs := session("codex", time.Time{}, 50, 10000, 1000, 0, 0, time.Minute, true)
+	cs[49].Model = "new"
+	o := CompactOpts{Min: 50000, Max: 100000, Step: 10000, Weigh: func(model string) Weights {
+		if model == "new" {
+			return Weights{Read: 0.5, Write: 1, Write1h: 3, Out: 2}
+		}
+		return WeightsFor(model)
+	}}
+	// First 49 calls: 58K written, 10K through 57K read, 800 output each.
+	want := 58000*2 + 0.1*48*33500 + 49*800*5 + 58000*0.5 + 1000*3 + 800*2
+	if r := Compact(cs, o); r == nil || r.Cost != want {
+		t.Fatalf("got %+v, want cost %v", r, want)
+	}
+}
+
+func TestCacheTTLSwitchModelWithinStream(t *testing.T) {
+	cs := session("claude", time.Time{}, 50, 10000, 0, 0, 0, time.Minute, false)
+	for i := 1; i < len(cs); i++ {
+		cs[i].Model = "copilot/claude"
+		cs[i].Time = cs[0].Time.Add(2*time.Hour + time.Duration(i-1)*time.Minute)
+		if i >= 2 {
+			cs[i].Time = cs[i].Time.Add(9 * time.Minute) // one ten-minute gap
+		}
+	}
+	weigh := func(model string) Weights {
+		if model == "copilot/claude" {
+			return Weights{Read: 0.05, Write: 1.25, Write1h: 1.25, Out: 5}
+		}
+		return WeightsFor(model)
+	}
+	if r := CacheTTL(cs, "5m", weigh); r == nil || r.Short != 61000 || r.Hour != 56500 || r.Best != "1h" {
+		t.Fatalf("got %+v, want 5m=61000, 1h=56500, best=1h", r)
+	}
+	// Even inside both TTLs, the new model cannot reuse the old cache.
+	cs[0].Time = cs[1].Time.Add(-time.Minute)
+	if r := CacheTTL(cs, "5m", weigh); r == nil || r.Short != 61000 || r.Hour != 56500 {
+		t.Fatalf("model switch reused a cache: %+v", r)
 	}
 }

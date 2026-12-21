@@ -2,11 +2,12 @@ package usage
 
 import (
 	"crypto/sha256"
+	"embed"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -116,31 +117,35 @@ func TestRequestChunksFromDisk(t *testing.T) {
 }
 
 // The file is of the code that makes a call's rows, not of the binary: an
-// upgrade that changed no source of this package reads it as the last run
-// left it. The name is of every source file here but the tests, and of
-// the call shards' version.
+// upgrade that changed none of that code reads it as the last run left
+// it. The name is of the source files rowSource holds, as they are here,
+// and of the call shards' version; log-v1.bin's is of logSource's.
 func TestRequestDiskNamesItsSource(t *testing.T) {
-	names, err := filepath.Glob("*.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	h := sha256.New()
-	io.WriteString(h, sessions.CallCacheVersion)
-	sources := 0
-	for _, name := range names {
-		if strings.HasSuffix(name, "_test.go") {
-			continue
-		}
-		b, err := os.ReadFile(name)
+	for _, c := range []struct {
+		src  embed.FS
+		salt string
+		key  string
+	}{{rowSource, sessions.CallCacheVersion(), requestDiskBinary()}, {logSource, "log", logDiskBinary()}} {
+		names, err := fs.Glob(c.src, "*.go")
 		if err != nil {
 			t.Fatal(err)
 		}
-		fmt.Fprintf(h, "\x00%s\x00%d\x00", name, len(b))
-		h.Write(b)
-		sources++
+		h := sha256.New()
+		io.WriteString(h, c.salt)
+		for _, name := range names {
+			b, err := os.ReadFile(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fmt.Fprintf(h, "\x00%s\x00%d\x00", name, len(b))
+			h.Write(b)
+		}
+		if want := fmt.Sprintf("source %x", h.Sum(nil)); c.key != want || len(names) < 10 {
+			t.Fatalf("named %q, want %q of %d source files", c.key, want, len(names))
+		}
 	}
-	if want := fmt.Sprintf("source %x", h.Sum(nil)); requestDiskBinary() != want || sources < 10 {
-		t.Fatalf("named %q, want %q of %d source files", requestDiskBinary(), want, sources)
+	if requestDiskBinary() == logDiskBinary() {
+		t.Fatal("the log's file and the session files' are named alike")
 	}
 }
 
@@ -195,5 +200,29 @@ func TestRequestDiskRowsWrittenOnce(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(requestDiskPath()); string(b) != string(saved) {
 		t.Fatalf("the file was written again for 4 rows")
+	}
+}
+
+// TestPageHomeWaitsForItsSaves: a page's last read can start a write of
+// its chunks that is still under way when the test returns. The write
+// reads HOME when it runs, so pageHome waits for it before t.Setenv gives
+// HOME back: else it lands in the HOME outside the test, or in the test's
+// TempDir as that is removed ("directory not empty", #4390).
+func TestPageHomeWaitsForItsSaves(t *testing.T) {
+	outer := requestDiskPath()
+	before, _ := os.Stat(outer)
+	t.Run("a save under way", func(t *testing.T) {
+		pageHome(t)
+		savingDisk = func() { time.Sleep(200 * time.Millisecond) }
+		var idx requestIndex
+		idx.Lock()
+		idx.save(nil)
+		idx.Unlock()
+	})
+	requestDiskSaves.Wait()
+	savingDisk = nil
+	after, err := os.Stat(outer)
+	if err == nil && (before == nil || !after.ModTime().Equal(before.ModTime())) {
+		t.Fatalf("a save under way when its test ended wrote %s, outside the test's HOME", outer)
 	}
 }

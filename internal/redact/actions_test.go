@@ -54,6 +54,87 @@ func TestActionBlockMasks(t *testing.T) {
 	}
 }
 
+// A kind the user set to warn of doesn't hide the rules inside it: the
+// warned value is told and goes as written, and a key or a rule of the
+// user's inside it is masked all the same (#9232).
+func TestActionWarnKeepsInnerMasks(t *testing.T) {
+	const key = "sk-proj-Qa7mZ2xR9tLp4Vn8Kd3"
+	for _, c := range []struct {
+		name, in    string
+		rules       []Rule
+		innerAction string
+		want        []string
+	}{
+		{
+			name: "header",
+			in:   "Authorization: Bearer " + key,
+			want: []string{key},
+		},
+		{
+			name: "assignment",
+			in:   "The api_key=" + key + ".",
+			want: []string{key},
+		},
+		{
+			name: "query",
+			in:   "https://api.example.com?api_key=Abcdefgh1234567890&access_key=Zyxwvuts9876543210",
+			rules: []Rule{{Kind: "CREDENTIAL",
+				Regex: `(?i)(?:api_key|access_key)=([A-Za-z0-9]{16,})`}},
+			want: []string{"Abcdefgh1234567890", "Zyxwvuts9876543210"},
+		},
+		{
+			// the reporter's own lines, as written in #9232
+			name: "reporter header",
+			in:   "Authorization: Bearer sk-proj-aaaaaaaaaaaaaaaaaaaa1234",
+			want: []string{"sk-proj-aaaaaaaaaaaaaaaaaaaa1234"},
+		},
+		{
+			name: "reporter assignment",
+			in:   "The api_key=sk-proj-aaaaaaaaaaaaaaaaaaaa1234.",
+			want: []string{"sk-proj-aaaaaaaaaaaaaaaaaaaa1234"},
+		},
+		{
+			name: "cookie",
+			in:   "Cookie: session=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4ifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+			want: []string{"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4ifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"},
+		},
+		{
+			name:        "block",
+			in:          "Authorization: Bearer " + key,
+			innerAction: Block,
+			want:        []string{key},
+		},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var hits []Hit
+			actions := map[string]string{"SECRET": Warn}
+			if c.innerAction != "" {
+				actions["API_KEY"] = c.innerAction
+			}
+			o := Options{Secrets: true, Rules: c.rules, Actions: actions,
+				Seen: func(h Hit) { hits = append(hits, h) }}
+			out, n := Mask(c.in, o)
+			for _, w := range c.want {
+				if strings.Contains(out, w) {
+					t.Errorf("a value inside the warned one went as written: %q", out)
+				}
+			}
+			if n != len(c.want) {
+				t.Errorf("%d masked, want %d: %q", n, len(c.want), out)
+			}
+			var warned int
+			for _, h := range hits {
+				if h.Action == Warn {
+					warned++
+				}
+			}
+			if warned != 1 {
+				t.Errorf("%d warned, want 1: %+v", warned, hits)
+			}
+		})
+	}
+}
+
 // A value on the allow list goes as written, whole, in any case, and
 // isn't told; a value it is only part of is masked.
 func TestAllowLetsAValueGo(t *testing.T) {
@@ -68,6 +149,27 @@ func TestAllowLetsAValueGo(t *testing.T) {
 	out, _ = Mask("cc x"+mail, o)
 	if strings.Contains(out, "x"+mail) {
 		t.Fatalf("a value the allowed one is part of went as written: %q", out)
+	}
+}
+
+// The user's Masked words win over Never mask, the safe side of two
+// things the user asked for: a value on both lists is masked, and so is a
+// word inside a value Never mask lets go. Never mask wins over the
+// user's own rules: the value it names is the exception to the pattern.
+func TestMaskedWordsWinOverAllow(t *testing.T) {
+	const mail = "team.inbox@kelvarn.io"
+	o := Options{Secrets: true, Personal: true, Words: []string{"build-01", "kelvarn"},
+		Allow: []string{"build-01", mail, "PROJ-0001"},
+		Rules: []Rule{{Kind: "TICKET", Regex: `PROJ-\d{4}`}}}
+	out, _ := Mask("deploy on build-01, mail "+mail+", tickets PROJ-0001 and PROJ-0002", o)
+	if strings.Contains(out, "build-01") {
+		t.Errorf("a value on both lists went as written: %q", out)
+	}
+	if strings.Contains(out, "kelvarn") || !strings.Contains(out, "team.inbox@{{TERM_") {
+		t.Errorf("a masked word inside an allowed value: %q", out)
+	}
+	if !strings.Contains(out, "PROJ-0001") || strings.Contains(out, "PROJ-0002") {
+		t.Errorf("Never mask against the user's rule: %q", out)
 	}
 }
 

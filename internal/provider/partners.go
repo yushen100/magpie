@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,15 +12,16 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/yetone/magpie/internal/appdir"
 	"github.com/yetone/magpie/internal/lastgood"
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/source"
 )
 
@@ -28,6 +30,10 @@ import (
 // a release: the list is fetched from PartnersURL, as the plugin market's
 // is, and kept on disk. A partner is a preset in all but where it comes
 // from, so adding one, its editor and its key page work as a preset's do.
+//
+// A partner whose product is a plugin, not an endpoint, names its npm
+// package as Plugin and no endpoint: it is listed at the top of the
+// Plugins page's Discover (PluginPartners), never in the add sheet.
 
 // PartnersURL is where the list is kept; MAGPIE_PARTNERS moves it, and
 // MAGPIE_PARTNERS=off keeps to none.
@@ -36,8 +42,8 @@ const PartnersURL = "https://usemagpie.ai/api/partners"
 // KindPartner is a partner's Kind: the add sheet lists them apart.
 const KindPartner Kind = "partner"
 
-// MaxPartners is the most partners listed; the rest of a longer list are
-// left out.
+// MaxPartners is the most partners listed, of the add sheet's and of the
+// Plugins page's each; the rest of a longer list are left out.
 const MaxPartners = 12
 
 // Partner is one entry of the list: a preset, its tagline in each
@@ -55,7 +61,15 @@ type Partner struct {
 	// From and Until bound when it is listed; zero is unbounded.
 	From  time.Time `json:"from,omitzero"`
 	Until time.Time `json:"until,omitzero"`
+	// Plugin is the npm package of a partner listed on the Plugins page:
+	// one with no endpoint, which the add sheet never lists. An app from
+	// before it drops such an entry, as it has no endpoint.
+	Plugin string `json:"plugin,omitempty"`
 }
+
+// IsPlugin reports whether the partner is listed on the Plugins page, not
+// in the add sheet.
+func (p Partner) IsPlugin() bool { return p.Plugin != "" }
 
 // Live reports whether the partner is listed at now.
 func (p Partner) Live(now time.Time) bool {
@@ -91,7 +105,8 @@ var (
 	partnerState   *partnerCache // nil until read from disk
 	partnerNext    time.Time     // the next fetch, when none is running
 	partnerFetches bool
-	partnerLogged  string // the failure logged last, so a long one is logged once
+	partnerLogged  string        // the failure logged last, so a long one is logged once
+	partnerGen     atomic.Uint64 // bumped whenever partnerState changes
 )
 
 // A list is fetched again after partnerEvery, so a partner added reaches
@@ -101,7 +116,11 @@ var partnerEvery = time.Hour
 
 const partnerRetry = 10 * time.Minute
 
-var partnerID = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,40}$`)
+var partnerID = lazyre.New(`^[a-z0-9][a-z0-9-]{1,40}$`)
+
+// npmPackage is an npm package's name, as the plugin store checks one
+// (internal/plugin's pkgName).
+var npmPackage = lazyre.New(`^(@[a-z0-9][a-z0-9._~-]*/)?[a-z0-9][a-z0-9._~-]*$`)
 
 func partnerCacheFile() string { return filepath.Join(appdir.Cache(), "partners.json") }
 
@@ -118,11 +137,23 @@ func partnersSource() string {
 	return src
 }
 
-// Partners are the partners listed now, in the list's order: what was
-// fetched last, never waited for. A list this process hasn't fetched, or
-// fetched an hour ago, is fetched again behind the call, and the page
-// asked again shows it.
+// Partners are the add sheet's partners listed now, in the list's order:
+// what was fetched last, never waited for. A list this process hasn't
+// fetched, or fetched an hour ago, is fetched again behind the call, and
+// the page asked again shows it.
 func Partners() []Partner {
+	return slices.DeleteFunc(listedPartners(), Partner.IsPlugin)
+}
+
+// PluginPartners are the Plugins page's partners listed now, in the
+// list's order, as Partners.
+func PluginPartners() []Partner {
+	return slices.DeleteFunc(listedPartners(), func(p Partner) bool { return !p.IsPlugin() })
+}
+
+// listedPartners are every partner listed now, the add sheet's and the
+// Plugins page's.
+func listedPartners() []Partner {
 	if partnersSource() == "off" {
 		return nil
 	}
@@ -235,6 +266,7 @@ func loadPartners() {
 	// whatever the kept list's age. Waiting out the kept list's six hours
 	// held back a partner added minutes after it was fetched, restart or not.
 	partnerState = &c
+	partnerGen.Add(1)
 }
 
 // refreshPartners fetches the list and keeps it; on a failure the list
@@ -279,6 +311,7 @@ func refreshPartners() {
 	for _, p := range list {
 		partnerState.Seen[p.ID] = p
 	}
+	partnerGen.Add(1)
 	partnerNext = now.Add(partnerEvery)
 	savePartners()
 }
@@ -366,30 +399,50 @@ func fetchPartners(ctx context.Context, src string) ([]Partner, error) {
 }
 
 // validPartners keeps the entries magpie can list safely, at most
-// MaxPartners: an id of its own that no built-in preset has, a name, and
-// https addresses only. What a partner may not set (a decision API, no
-// key, an endpoint of the user's own) is cleared.
+// MaxPartners of the add sheet's and as many of the Plugins page's: an id
+// of its own that no built-in preset has, a name, and https addresses
+// only. What a partner may not set (a decision API, no key, an endpoint
+// of the user's own) is cleared.
 func validPartners(in []Partner) []Partner {
 	var out []Partner
 	ids := map[string]bool{}
+	n := map[bool]int{}
 	for _, p := range in {
-		if len(out) == MaxPartners {
-			break
-		}
-		if err := checkPartner(p); err != nil || ids[p.ID] {
+		if err := checkPartner(p); err != nil || ids[p.ID] || n[p.IsPlugin()] == MaxPartners {
 			continue
 		}
 		ids[p.ID] = true
+		n[p.IsPlugin()]++
+		if p.IsPlugin() {
+			// a plugin's partner is its name, its tagline, its logo and
+			// its site: nothing a preset of it would carry
+			out = append(out, Partner{
+				PresetDef: PresetDef{ID: p.ID, Name: p.Name, Short: p.Short, Icon: p.Icon, Website: p.Website, SiteHost: p.SiteHost, Kind: KindPartner, Note: p.Notes["en"]},
+				IconURL:   p.IconURL, Notes: p.Notes, Langs: p.Langs, From: p.From, Until: p.Until, Plugin: p.Plugin,
+			})
+			if !strings.HasPrefix(p.Icon, "file:") || IconFile(strings.TrimPrefix(p.Icon, "file:")) == "" {
+				out[len(out)-1].Icon = "generic"
+			}
+			continue
+		}
 		p.Kind, p.Sponsored = KindPartner, false
 		p.Decide, p.NoKey, p.Hosts = "", false, false
 		p.Endpoint, p.EndpointHint, p.EndpointNeeded = "", "", ""
 		for i := range p.Regions {
 			p.Regions[i].Decide = ""
 		}
+		p.SplitAccounts = slices.ContainsFunc(p.Regions, func(r Region) bool { return placeOf(r) == "china" }) &&
+			slices.ContainsFunc(p.Regions, func(r Region) bool { return placeOf(r) == "global" })
 		if p.Chat == "" && p.Responses == "" && p.Anthropic == "" {
-			// the first region is the default, as a built-in preset's is
-			r := p.Regions[0]
+			// the first region is the default, as a built-in preset's is,
+			// unless it is China's or Global's and the user is in the
+			// other (homeRegion): its key page, site and catalog with it
+			r := p.Regions[homeRegion(p.Regions, inMainlandChina())]
 			p.Chat, p.Responses, p.Anthropic = r.Chat, r.Responses, r.Anthropic
+			p.KeysURL, p.Website, p.Catalog = cmp.Or(r.KeysURL, p.KeysURL), cmp.Or(r.Website, p.Website), cmp.Or(r.Catalog, p.Catalog)
+			if r.Website != "" {
+				p.SiteHost = r.SiteHost
+			}
 		}
 		p.Note = p.Notes["en"]
 		if !strings.HasPrefix(p.Icon, "file:") || IconFile(strings.TrimPrefix(p.Icon, "file:")) == "" {
@@ -398,6 +451,66 @@ func validPartners(in []Partner) []Partner {
 		out = append(out, p)
 	}
 	return out
+}
+
+// homeRegion is the region a new provider of a partner starts at: the
+// first, unless the first is China's or Global's and the other is listed
+// too, when it is the one where the user is (inChina, from this
+// computer's time zone). Unknown (0) keeps the first. Kimi Code lists
+// China first, and a user abroad started at a plan that isn't theirs.
+// Only a region named for China or Global counts: "Pay as you go ·
+// China" is another plan, and "Auto" or "Direct" no place.
+func homeRegion(rs []Region, inChina int) int {
+	if len(rs) < 2 || inChina == 0 {
+		return 0
+	}
+	first := placeOf(rs[0])
+	if first == "" {
+		return 0
+	}
+	want := "global"
+	if inChina > 0 {
+		want = "china"
+	}
+	if first == want {
+		return 0
+	}
+	if i := slices.IndexFunc(rs, func(r Region) bool { return placeOf(r) == want }); i > 0 {
+		return i
+	}
+	return 0
+}
+
+// placeOf says whether a region is China's ("china"), Global's ("global")
+// or neither (""), by its id or its name.
+func placeOf(r Region) string {
+	id, name := strings.ToLower(r.ID), strings.ToLower(strings.TrimSpace(r.Name))
+	switch {
+	case id == "cn" || id == "china" || name == "china" || name == "china mainland" || name == "mainland china":
+		return "china"
+	case id == "global" || id == "intl" || name == "global" || name == "international":
+		return "global"
+	}
+	return ""
+}
+
+// inMainlandChina says whether this computer's time zone is mainland
+// China's: 1 it is, -1 it isn't, 0 unknown (no zone could be read). A
+// var, so a test sets where it is.
+var inMainlandChina = func() int { return chinaZone(cmp.Or(LocalZone(), systemZoneName())) }
+
+// chinaZone reads a time zone's name: an IANA name, or Windows' own,
+// whose China Standard Time is Beijing's (Hong Kong's too, which Windows
+// doesn't tell apart). Hong Kong, Macau and Taipei have zones of their
+// own, so they are abroad.
+func chinaZone(name string) int {
+	switch name {
+	case "":
+		return 0
+	case "Asia/Shanghai", "Asia/Urumqi", "Asia/Chongqing", "Asia/Chungking", "Asia/Harbin", "Asia/Kashgar", "PRC", "China Standard Time":
+		return 1
+	}
+	return -1
 }
 
 func checkPartner(p Partner) error {
@@ -409,6 +522,22 @@ func checkPartner(p Partner) error {
 	}
 	if strings.TrimSpace(p.Name) == "" {
 		return errors.New("no name")
+	}
+	if p.IsPlugin() {
+		// a package's name alone: the Plugins page installs it as npm
+		// has it, and knows it installed by that name
+		if len(p.Plugin) > 214 || !npmPackage.MatchString(p.Plugin) {
+			return errors.New("not an npm package's name")
+		}
+		if p.Chat != "" || p.Responses != "" || p.Anthropic != "" || len(p.Regions) > 0 {
+			return errors.New("a plugin's partner with an endpoint")
+		}
+		for _, u := range []string{p.Website, p.IconURL} {
+			if u != "" && !httpsURL(u) {
+				return fmt.Errorf("not https: %s", u)
+			}
+		}
+		return nil
 	}
 	if p.Chat == "" && p.Responses == "" && p.Anthropic == "" && len(p.Regions) == 0 {
 		return errors.New("no endpoint")
@@ -489,14 +618,14 @@ func keptPartnerIcons() []string {
 // partnerPreset is the preset of a partner listed now or before, for a
 // provider added from it: one no longer listed isn't Sponsored.
 func partnerPreset(id string) *PresetDef {
-	if partnersSource() == "off" {
+	if partnersSource() == "off" && !partnersHeldForTest.Load() {
 		return nil
 	}
 	partnerMu.Lock()
 	defer partnerMu.Unlock()
 	loadPartners()
 	p, ok := partnerState.Seen[id]
-	if !ok {
+	if !ok || p.IsPlugin() {
 		return nil
 	}
 	d := p.PresetDef
@@ -509,12 +638,40 @@ func partnerPreset(id string) *PresetDef {
 	return &d
 }
 
+// PartnerGen changes whenever the set of known partner presets changes,
+// so callers caching derived vendor tables can tell without reallocating
+// on every read.
+func PartnerGen() uint64 { return partnerGen.Load() }
+
+// PartnerPresets lists the preset of every partner known to this process
+// (listed now or seen before), excluding plugin-only partners.
+func PartnerPresets() []PresetDef {
+	if partnersSource() == "off" && !partnersHeldForTest.Load() {
+		return nil
+	}
+	partnerMu.Lock()
+	defer partnerMu.Unlock()
+	loadPartners()
+	if partnerState == nil || len(partnerState.Seen) == 0 {
+		return nil
+	}
+	out := make([]PresetDef, 0, len(partnerState.Seen))
+	for _, p := range partnerState.Seen {
+		if p.IsPlugin() {
+			continue
+		}
+		out = append(out, p.PresetDef)
+	}
+	return out
+}
+
 // resetPartners forgets the list held in memory, for tests. A fetch
 // still running would store its list over the one held after the reset,
 // so it is waited for first.
 func resetPartners() {
 	claimPartnerFetch()
 	partnerState, partnerNext, partnerFetches, partnerLogged = nil, time.Time{}, false, ""
+	partnerGen.Add(1)
 	partnerMu.Unlock()
 }
 
@@ -528,5 +685,33 @@ func claimPartnerFetch() {
 		}
 		partnerMu.Unlock()
 		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// partnersHeldForTest has partnerPreset read a test's list
+// (PartnersForTest) where a test otherwise keeps to none.
+var partnersHeldForTest atomic.Bool
+
+// PartnersForTest lists ps as the partners fetched now, unchecked (a
+// test's endpoints are http), for another package's tests; restore puts
+// back what was held before.
+func PartnersForTest(ps []Partner) (restore func()) {
+	partnerMu.Lock()
+	defer partnerMu.Unlock()
+	was := partnerState
+	c := &partnerCache{At: time.Now(), Partners: ps, Seen: map[string]Partner{}}
+	for _, p := range ps {
+		p.Kind = KindPartner
+		c.Seen[p.ID] = p
+	}
+	partnerState = c
+	partnersHeldForTest.Store(true)
+	partnerGen.Add(1)
+	return func() {
+		partnerMu.Lock()
+		defer partnerMu.Unlock()
+		partnerState = was
+		partnersHeldForTest.Store(false)
+		partnerGen.Add(1)
 	}
 }

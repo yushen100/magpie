@@ -7,13 +7,14 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/steady"
 	"github.com/yetone/magpie/internal/update"
 )
 
@@ -26,28 +27,80 @@ import (
 // in the page's language, Chinese or English, where a release has them in
 // it (freecss on Discord: they should follow Settings' language).
 //
-// The dialog comes up by itself only on the first start of a version the
-// user didn't ask for from inside magpie (#525: releases come many a day,
-// and a dialog after every "Restart to update" is in the way): a restart
-// into an update leaves a note of the version it installs, and that version
-// starting finds it and keeps quiet; the notes are still a click away in
-// Settings. The dialog's "Don't show again today" keeps it quiet for the
-// rest of the local day.
+// When the dialog comes up by itself is Settings' "When to show what's
+// new" (WhatsNew, humorce on Discord):
+//   - Before updating, the default: the notes are in the ask before a
+//     restart to update (whatsnew.js), so the restart leaves a note of the
+//     version it installs, and that version's first start finds it and
+//     keeps quiet (#525: releases come many a day, and a dialog after
+//     every "Restart to update" is in the way). An update magpie didn't
+//     put in itself (a package manager, a download) had no ask, and its
+//     first start shows them.
+//   - After updating: no ask, and the first start of a newer version
+//     shows them, after a restart to update too.
+//   - Off: neither.
+//
+// The notes are a click away in Settings whatever it says. The dialog's
+// "Don't show again today" keeps it quiet for the rest of the local day.
 type whatsNew struct {
 	mu      sync.Mutex
 	after   string                   // the version last run, "" for the current one's notes alone
 	pending bool                     // an upgrade whose notes are still to be shown
 	quiet   bool                     // the upgrade was the user's own restart to update: not shown by itself
 	shown   bool                     // a page has shown them
-	notes   map[string][]update.Note // by language
-	back    map[string]backNotes     // Settings' "this version and n before it", by language
+	notes   map[string][]update.Note // by language and channel (notesKey)
+	totals  map[string]int           // how many releases each of notes covers, past MostNotes too
+	// again: when notes kept by that key, some in English though asked in
+	// Chinese, are asked for again (see untranslated)
+	again map[string]time.Time
+	back  map[string]backNotes // Settings' "this version and n before it", by language
 }
+
+// notesAgain is how long notes some of which came without their
+// translation are kept before the site is asked again: magpie-releases'
+// notes.yml writes a release's Chinese notes each hour once DeepSeek
+// answers (#2260), the site keeps an answer five minutes, and a page kept
+// open, or opened again, should show them without a restart (yuu003348 on
+// Discord: every release's notes in English).
+const notesAgain = 10 * time.Minute
+
+// notesNow is the clock notesAgain is measured by, a variable for tests.
+var notesNow = time.Now
+
+// untranslated is whether some of notes, asked in lang, came in English:
+// a release the release workflow couldn't translate yet. Chinese is the
+// only language the notes are translated into; a release's Chinese notes
+// always hold Han, its English ones (almost) never.
+func untranslated(notes []update.Note, lang string) bool {
+	if lang != "zh" {
+		return false
+	}
+	for _, r := range notes {
+		if !strings.ContainsFunc(r.Notes, func(c rune) bool { return unicode.Is(unicode.Han, c) }) {
+			return true
+		}
+	}
+	return false
+}
+
+// askAgainAt is when notes had now in lang are asked for again, zero for
+// never while magpie runs.
+func askAgainAt(notes []update.Note, lang string) time.Time {
+	if untranslated(notes, lang) {
+		return notesNow().Add(notesAgain)
+	}
+	return time.Time{}
+}
+
+// due is whether a time askAgainAt gave has come.
+func due(at time.Time) bool { return !at.IsZero() && !notesNow().Before(at) }
 
 // backNotes is the longest "this version and n before it" asked for in a
 // language: a shorter one is cut from it, a longer one asked for again.
 type backNotes struct {
-	n    int
-	list []update.Note
+	n     int
+	list  []update.Note
+	again time.Time // askAgainAt: some came in English though asked in Chinese
 }
 
 var news = &whatsNew{}
@@ -57,6 +110,16 @@ var news = &whatsNew{}
 var started = time.Now()
 
 const lastRunFile = "last-version"
+
+// lastUpdateFile is the last upgrade's notes range, the release it was
+// saved for beside the one before it (#6640). It is written before
+// last-version moves on, so a later start of the same release finds it.
+const lastUpdateFile = "whatsnew-last-update.json"
+
+type notesRange struct {
+	Version string `json:"version"`
+	After   string `json:"after"`
+}
 
 // updatedInAppFile holds the version a restart to update installed, for
 // that version's first start to keep its notes to Settings (#525).
@@ -104,12 +167,23 @@ func setQuietToday(on bool) error {
 	return os.WriteFile(f, []byte(today()+"\n"), 0o644)
 }
 
-// start reads the version last run and puts this one in its place.
+// start reads the version last run and puts this one in its place, with
+// the notes range of that upgrade beside it. A start of the same release
+// again takes the saved range back for Settings, with no popup.
 func (n *whatsNew) start() {
 	dir := settings.Dir()
 	b, _ := os.ReadFile(filepath.Join(dir, lastRunFile))
 	last := strings.TrimSpace(string(b))
-	after, show := update.ShowNotes(last, Version, last == "" && usedBefore(dir))
+	used := usedBefore(dir)
+	after, show := update.ShowNotes(last, Version, last == "" && used)
+	if last == Version {
+		var kept notesRange
+		b, err := steady.ReadFile(filepath.Join(dir, lastUpdateFile))
+		if err == nil && json.Unmarshal(b, &kept) == nil && kept.Version == Version && update.Released(kept.After) && update.Newer(Version, kept.After) {
+			after = kept.After
+		}
+	}
+	freshInstall.Store(last == "" && !used) // takeStable
 	// a restart to update into this version: its notes wait in Settings
 	mark := filepath.Join(dir, updatedInAppFile)
 	m, err := os.ReadFile(mark)
@@ -124,7 +198,12 @@ func (n *whatsNew) start() {
 		return // a build from source leaves the release it came after
 	}
 	if err := os.MkdirAll(dir, 0o755); err == nil {
-		err = os.WriteFile(filepath.Join(dir, lastRunFile), []byte(Version+"\n"), 0o644)
+		b, _ := json.Marshal(notesRange{Version: Version, After: after})
+		if err := steady.WriteFile(filepath.Join(dir, lastUpdateFile), append(b, '\n'), 0o644); err != nil {
+			log.Println("last update notes:", err)
+			return
+		}
+		err = steady.WriteFile(filepath.Join(dir, lastRunFile), []byte(Version+"\n"), 0o644)
 		if err != nil {
 			log.Println("last version:", err)
 		}
@@ -146,6 +225,9 @@ type whatsNewJSON struct {
 	Show     bool          `json:"show"`
 	Current  string        `json:"current"`
 	Releases []update.Note `json:"releases"`
+	// Total: how many releases the notes since the last update cover when
+	// more than Releases holds (MostNotes keeps the newest)
+	Total int `json:"total,omitempty"`
 	// Error: the notes couldn't be had (the site down, or GitHub failing
 	// it), as opposed to releases that have none (#661); URL is the
 	// current version's release page, where they can be read instead
@@ -157,41 +239,76 @@ type whatsNewJSON struct {
 // page showing them says so with seen); asked again (all, from Settings),
 // those or the current version's alone.
 func (n *whatsNew) get(ctx context.Context, all bool, lang string) whatsNewJSON {
+	// Settings' When to show what's new: never by itself on Off (Alex on
+	// Discord); settings that can't be read may say Off, so nothing is
+	// shown then either
+	when := settings.WhatsNewOff
+	if s, err := settings.LoadChecked(); err == nil {
+		when = s.WhatsNewWhen()
+	}
 	n.mu.Lock()
 	after, pending, shown := n.after, n.pending, n.shown
-	if !pending {
-		after = ""
-	}
-	notes := n.notes[lang]
-	// shown by itself: not after a restart to update, nor on a day it was
-	// asked not to be
-	popup := pending && !shown && !n.quiet && !quietToday()
+	key := notesKey(lang)
+	notes := n.notes[key]
+	again := notes != nil && due(n.again[key])
+	// shown by itself: not on Off, nor after a restart to update on Before
+	// updating, whose ask had them, nor on a day it was asked not to be
+	popup := pending && !shown && when != settings.WhatsNewOff && (!n.quiet || when == settings.WhatsNewAfter) && !quietToday()
 	n.mu.Unlock()
 	j := whatsNewJSON{Current: Version, Releases: []update.Note{}}
 	if (!popup && !all) || !update.Released(Version) {
 		return j
 	}
 	j.URL = update.ReleasePage(Version)
-	if notes == nil {
-		var err error
-		notes, err = fetchNotes(ctx, after, Version, lang)
-		if err != nil {
+	if notes == nil || again {
+		got, total, err := fetchNotes(ctx, after, Version, lang)
+		if err != nil && !again {
 			j.Error = err.Error()
 		}
-		if len(notes) > 0 { // kept: they don't change while magpie runs
-			n.mu.Lock()
+		n.mu.Lock()
+		if len(got) > 0 {
+			// kept: they don't change while magpie runs, but for a
+			// translation written since (askAgainAt)
+			notes = got
 			if n.notes == nil {
 				n.notes = map[string][]update.Note{}
 			}
-			n.notes[lang] = notes
-			n.mu.Unlock()
+			n.notes[key] = got
+			if n.totals == nil {
+				n.totals = map[string]int{}
+			}
+			n.totals[key] = total
 		}
+		if len(got) > 0 || again {
+			if n.again == nil {
+				n.again = map[string]time.Time{}
+			}
+			// asked again failing: the notes had are shown, and asked for
+			// again later
+			n.again[key] = askAgainAt(notes, lang)
+		}
+		n.mu.Unlock()
 	}
 	if len(notes) > 0 {
 		j.Releases = notes
+		n.mu.Lock()
+		if t := n.totals[key]; t > len(notes) {
+			j.Total = t
+		}
+		n.mu.Unlock()
 	}
 	j.Show = popup && len(j.Releases) > 0
 	return j
+}
+
+// notesKey is what the notes since the last update are kept by: their
+// language, and the channel, whose cap on how many are shown (MostNotes)
+// differs.
+func notesKey(lang string) string {
+	if ch := update.Channel(); ch != "" {
+		return lang + "|" + ch
+	}
+	return lang
 }
 
 // before is Settings' other ranges (Linka on Discord): this version's notes
@@ -209,20 +326,31 @@ func (n *whatsNew) before(ctx context.Context, count int, lang string) whatsNewJ
 	n.mu.Lock()
 	got, ok := n.back[lang]
 	n.mu.Unlock()
-	if !ok || got.n < count {
+	again := ok && got.n >= count && due(got.again)
+	if !ok || got.n < count || again {
 		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		list, err := update.NotesBack(ctx, Version, count, lang)
 		cancel()
-		if err != nil {
+		switch {
+		case err != nil && again:
+			// the range had stays, asked for again later
+			log.Println("release notes:", err)
+			n.mu.Lock()
+			if b, ok := n.back[lang]; ok && b.n == got.n {
+				b.again = notesNow().Add(notesAgain)
+				n.back[lang] = b
+			}
+			n.mu.Unlock()
+		case err != nil:
 			log.Println("release notes:", err)
 			j.Error = err.Error()
-		} else {
-			got, ok = backNotes{count, list}, true
+		default:
+			got, ok = backNotes{count, list, askAgainAt(list, lang)}, true
 			n.mu.Lock()
 			if n.back == nil {
 				n.back = map[string]backNotes{}
 			}
-			if n.back[lang].n < count {
+			if n.back[lang].n <= count {
 				n.back[lang] = got
 			}
 			n.mu.Unlock()
@@ -245,37 +373,36 @@ func backCount(r *http.Request) int {
 	return 0
 }
 
-// withWaiting puts first, in Settings' What's new while an update waits,
-// the notes of every release after this one up to it, marked not installed
-// yet. Only the update's own notes were (小八 on Discord: on 0.1.1398 with
-// 0.1.1409 waiting, 0.1.1399 to 0.1.1408 were missing), so they come from
-// the site as the restart's dialog has them (update/notes), with the
-// update's own when the site can't say.
-func withWaiting(ctx context.Context, list []update.Note, u updateJSON, lang string) []update.Note {
+// waiting is Settings' "Since the last update" while an update waits: the
+// notes of every release after this one up to it, marked not installed
+// yet, and how many there are past MostNotes. Only those, not the ones the
+// last update brought, which are installed (AlanWang1027713 on X: on
+// 0.1.5475 with 0.1.5477 waiting, the list ran from 0.1.5456 under a
+// heading of 0.1.5476 – 0.1.5477). Every one of them comes from the site,
+// as the restart's dialog has them (update/notes; 小八 on Discord: on
+// 0.1.1398 with 0.1.1409 waiting, 0.1.1399 to 0.1.1408 were missing), with
+// the update's own when the site can't say. Nothing waiting, or nothing
+// known of it, is nil.
+func waiting(ctx context.Context, u updateJSON, lang string) ([]update.Note, int) {
 	switch u.State {
 	case "ready", "available", "downloading", "found":
 	default:
-		return list
+		return nil, 0
 	}
 	if !update.Released(Version) || u.Latest == "" || !update.Newer(u.Latest, Version) {
-		return list
+		return nil, 0
 	}
-	ahead, _ := fetchNotes(ctx, Version, u.Latest, lang)
+	ahead, total, _ := fetchNotes(ctx, Version, u.Latest, lang)
 	if len(ahead) == 0 && strings.TrimSpace(u.Notes) != "" {
-		ahead = []update.Note{{Version: u.Latest, Notes: u.Notes, URL: u.URL}}
+		ahead, total = []update.Note{{Version: u.Latest, Notes: u.Notes, URL: u.URL}}, 1
 	}
-	out := make([]update.Note, 0, len(ahead)+len(list))
-	for _, r := range ahead {
-		if !slices.ContainsFunc(list, func(o update.Note) bool { return o.Version == r.Version }) {
-			r.Pending = true
-			out = append(out, r)
-		}
+	if len(ahead) == 0 {
+		return nil, 0
 	}
-	out = append(out, list...)
-	if len(out) > update.MaxNotes {
-		out = out[:update.MaxNotes]
+	for i := range ahead {
+		ahead[i].Pending = true
 	}
-	return out
+	return ahead, max(total, len(ahead))
 }
 
 func (n *whatsNew) seen() {
@@ -289,25 +416,28 @@ func (n *whatsNew) seen() {
 // newest release has its notes, for when that is the current one. The
 // error says the notes couldn't be had, which the page tells apart from
 // releases without notes (#661): the list failed and the feed had none.
-func fetchNotes(ctx context.Context, after, upto, lang string) ([]update.Note, error) {
+//
+// total is how many releases have notes in that range, the ones past
+// MostNotes too, so a list cut short says how many it left out.
+func fetchNotes(ctx context.Context, after, upto, lang string) (notes []update.Note, total int, _ error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	notes, failed := update.NotesBetween(ctx, after, upto, lang)
+	notes, total, failed := update.NotesBetweenTotal(ctx, after, upto, lang)
 	if failed == nil && len(notes) > 0 {
-		return notes, nil
+		return notes, total, nil
 	}
 	if failed != nil {
 		log.Println("release notes:", failed)
 	}
 	rel, err := update.LatestIn(ctx, lang)
 	if err != nil {
-		return nil, failed
+		return nil, 0, failed
 	}
 	notes = update.Between([]update.Note{{Version: rel.Version, Notes: rel.Notes, URL: rel.URL}}, after, upto)
 	if len(notes) == 0 {
-		return nil, failed
+		return nil, 0, failed
 	}
-	return notes, nil
+	return notes, len(notes), nil
 }
 
 // pageLang is the language a page asks in, its own (?lang=, zh or en), or
@@ -317,7 +447,7 @@ func pageLang(r *http.Request) string {
 	if l := askedLang(r); l != "" {
 		return l
 	}
-	return notesLang(trayLang(settings.Load().Lang, systemLang))
+	return notesLang(trayLang(settings.Shared().Lang, systemLang))
 }
 
 // askedLang is the language a page names (?lang=): zh for any Chinese, en
@@ -339,11 +469,17 @@ func whatsNewRoutes(mux *http.ServeMux) {
 			writeJSON(rw, news.before(r.Context(), c, lang))
 			return
 		}
-		j := news.get(r.Context(), all, lang)
-		if all {
-			j.Releases = withWaiting(r.Context(), j.Releases, updates.jsonIn(askedLang(r)), lang)
+		if all && update.Released(Version) {
+			if ahead, total := waiting(r.Context(), updates.jsonIn(askedLang(r)), lang); len(ahead) > 0 {
+				j := whatsNewJSON{Current: Version, Releases: ahead, URL: update.ReleasePage(Version)}
+				if total > len(ahead) {
+					j.Total = total
+				}
+				writeJSON(rw, j)
+				return
+			}
 		}
-		writeJSON(rw, j)
+		writeJSON(rw, news.get(r.Context(), all, lang))
 	})
 	mux.HandleFunc("POST /api/whatsnew/seen", func(rw http.ResponseWriter, r *http.Request) {
 		news.seen()

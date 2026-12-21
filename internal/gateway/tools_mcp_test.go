@@ -21,9 +21,15 @@ func fakePluginTools(t *testing.T, pts []plugin.PluginTools) *[]string {
 	listed := 0
 	oldList, oldRun, oldOn := pluginTools, runPluginTool, anyPluginOn
 	pluginTools = func(context.Context) ([]plugin.PluginTools, error) { listed++; return pts, nil }
-	runPluginTool = func(_ context.Context, spec, name string, args json.RawMessage, agent string) (string, error) {
+	runPluginTool = func(_ context.Context, spec, name string, args json.RawMessage, agent string) (plugin.ToolAnswer, error) {
 		ran = append(ran, spec+" "+name+" "+string(args)+" "+agent)
-		return "ran " + name, nil
+		if name == "look" {
+			return plugin.ToolAnswer{Text: "a dot", Content: []json.RawMessage{
+				json.RawMessage(`{"type":"text","text":"a dot"}`),
+				json.RawMessage(`{"type":"image","data":"iVBORw0KGgo=","mimeType":"image/png"}`),
+			}}, nil
+		}
+		return plugin.ToolAnswer{Text: "ran " + name}, nil
 	}
 	anyPluginOn = func() bool { return true }
 	t.Cleanup(func() { pluginTools, runPluginTool, anyPluginOn = oldList, oldRun, oldOn })
@@ -94,6 +100,27 @@ func TestToolsMCPServesPluginTools(t *testing.T) {
 	}
 }
 
+// A tool that gives an image (Simular's box, a screenshot) has it reach the
+// agent as an MCP image part beside its text, not a path to a file.
+func TestToolsMCPGivesAToolsImage(t *testing.T) {
+	fresh(t)
+	fakePluginTools(t, []plugin.PluginTools{{Spec: "opencode-box", Tools: []plugin.Tool{{Name: "look"}}}})
+	w := toolsPost(lanGuard(New().Handler()), toolsCall("box_look", `{}`))
+	var m struct {
+		Result struct {
+			Content json.RawMessage `json:"content"`
+			IsError bool            `json:"isError"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &m); w.Code != 200 || err != nil {
+		t.Fatalf("%v: %s", err, w.Body)
+	}
+	want := `[{"type":"text","text":"a dot"},{"type":"image","data":"iVBORw0KGgo=","mimeType":"image/png"}]`
+	if m.Result.IsError || string(m.Result.Content) != want {
+		t.Errorf("content %s\nwant %s", m.Result.Content, want)
+	}
+}
+
 // Off (plugins/tools not serving the tool point in a gateway that gates
 // it), the server lists no tool and runs none, and says the plugin is off;
 // the plugin host isn't asked. With no plugin on at all, it isn't started
@@ -113,7 +140,7 @@ func TestToolsMCPOff(t *testing.T) {
 		t.Errorf("off, listed %+v", m)
 	}
 	m := readMCP(t, toolsPost(h, toolsCall("x_y", `{}`)))
-	if !m.Result.IsError || len(m.Result.Content) == 0 || !strings.Contains(m.Result.Content[0].Text, "Plugin tools plugin is off") {
+	if !m.Result.IsError || len(m.Result.Content) == 0 || !strings.Contains(m.Result.Content[0].Text, "Plugin tools built-in is off") {
 		t.Errorf("off, a call said %+v", m)
 	}
 	if len(*ran) != 0 || asked != 0 {
@@ -145,7 +172,7 @@ func TestToolsMCPHeldToKeyLimit(t *testing.T) {
 	r := httptest.NewRequest("POST", ToolsMCPPath, nil).WithContext(access.WithIdentity(t.Context(), capped))
 	res, rpcErr := s.toolsMCPCall(r, mcpMessage{ID: json.RawMessage("1"), Method: "tools/call", Params: json.RawMessage(`{"name":"x_y","arguments":{}}`)})
 	b, _ := json.Marshal(res)
-	if rpcErr != nil || !strings.Contains(string(b), `"isError":true`) || !strings.Contains(string(b), "Key limits plugin") {
+	if rpcErr != nil || !strings.Contains(string(b), `"isError":true`) || !strings.Contains(string(b), "Key limits built-in") {
 		t.Errorf("a limited key with limits off: %s %v", b, rpcErr)
 	}
 	if len(*ran) != 0 {

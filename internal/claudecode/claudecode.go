@@ -5,8 +5,13 @@
 // The build comes from where Anthropic's installer (claude.ai/install.sh)
 // takes it: the release's manifest.json names each platform's SHA-256 and
 // size, and the binary is checked against both before it is kept. It is
-// kept in magpie's cache folder, not on PATH, so it stands in for no agent:
-// it is only what the bridge and the sign-in run.
+// kept in magpie's cache folder, not on PATH: it is what the bridge, the
+// sign-in and `magpie claude` run, and the Agents page doesn't take
+// ~/.claude for an uninstall's leftover while it is here (agent's
+// cliHeld). While magpie serves, it
+// keeps that download at the newest release (KeepCurrent), as Claude
+// Code's own updater would, which magpie's runs turn off, passing over a
+// release that doesn't load the helper's tap (preload.go).
 package claudecode
 
 import (
@@ -17,17 +22,24 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/yetone/magpie/internal/appdir"
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/libc"
-	"github.com/yetone/magpie/internal/proc"
+	"github.com/yetone/magpie/internal/netproxy"
+	"github.com/yetone/magpie/internal/settings"
+	"github.com/yetone/magpie/internal/stall"
 )
 
 // Base is where Anthropic publishes Claude Code's builds, as its installer
@@ -45,15 +57,19 @@ func exeName(goos string) string {
 	return "claude"
 }
 
-var versionRe = regexp.MustCompile(`^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$`)
+var versionRe = lazyre.New(`^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$`)
 
 // Downloaded is the Claude Code magpie downloaded and its version, or ""
-// when there is none: the newest of Root's versions that has the binary.
+// when there is none: the newest of Root's versions that has the binary,
+// passing over one that doesn't load the helper's tap (preload.go) while
+// one that does is here.
 func Downloaded() (path, version string) {
 	ents, err := os.ReadDir(Root())
 	if err != nil {
 		return "", ""
 	}
+	no := refused()
+	var anyPath, anyVersion string
 	for _, e := range ents {
 		v := e.Name()
 		if !e.IsDir() || !versionRe.MatchString(v) {
@@ -63,9 +79,19 @@ func Downloaded() (path, version string) {
 		if st, err := os.Stat(p); err != nil || st.IsDir() {
 			continue
 		}
+		if anyVersion == "" || newer(v, anyVersion) {
+			anyPath, anyVersion = p, v
+		}
+		if slices.Contains(no, v) {
+			continue
+		}
 		if version == "" || newer(v, version) {
 			path, version = p, v
 		}
+	}
+	if path == "" {
+		// none loads it: replies are told whole, but they are told
+		return anyPath, anyVersion
 	}
 	return path, version
 }
@@ -84,11 +110,17 @@ func newer(a, b string) bool {
 }
 
 // Find is the Claude Code to run on this machine: the user's own (on PATH
-// or where its installers put it, proc.FindTool), else the one magpie
-// downloaded; "" when there is neither.
+// or where its installers put it, the newest of them: Own), else the one
+// magpie downloaded; "" when there is neither. With magpie's download
+// turned off (DownloadOff) only the user's own is run: one magpie
+// downloaded before is left where it is, unrun and not kept current,
+// until the user deletes it (Remove).
 func Find() string {
-	if p := proc.FindTool("claude"); p != "" {
+	if p := Own(); p != "" {
 		return p
+	}
+	if DownloadOff() {
+		return ""
 	}
 	p, _ := Downloaded()
 	return p
@@ -97,6 +129,37 @@ func Find() string {
 // InstallHint is what an error about a missing Claude Code adds: how to
 // have magpie download it.
 const InstallHint = "or run `magpie claude-code install` to download Anthropic's own build for magpie"
+
+// DownloadOff is whether magpie downloads no Claude Code of its own:
+// "Download Claude Code automatically" turned off in the Claude
+// subscription's Advanced (settings.ClaudeCodeNoDownload; Alex on
+// Discord). Then nothing here downloads one (install refuses with
+// ErrDownloadOff), KeepCurrent leaves the cache alone and Find runs only
+// the user's own. A var for tests.
+var DownloadOff = settings.ClaudeCodeDownloadOff
+
+// InstallCommand is Anthropic's own one-line installer for this system,
+// as Claude Code's docs give it: PowerShell's on Windows, the shell's
+// elsewhere.
+func InstallCommand() string {
+	if runtime.GOOS == "windows" {
+		return "irm https://claude.ai/install.ps1 | iex"
+	}
+	return "curl -fsSL https://claude.ai/install.sh | bash"
+}
+
+// Hint is what an error about a missing Claude Code ends with: InstallHint
+// while magpie may download it, else the install command to run.
+func Hint() string {
+	if DownloadOff() {
+		return "install it with `" + InstallCommand() + "`"
+	}
+	return InstallHint
+}
+
+// ErrDownloadOff is a download refused because the user turned magpie's
+// download of Claude Code off.
+var ErrDownloadOff = errors.New("magpie downloads no Claude Code: \"Download Claude Code automatically\" is off")
 
 // Platform is the name Anthropic's manifest gives the build for goos/goarch
 // (musl: a Linux whose C library is musl, as Alpine's).
@@ -130,7 +193,9 @@ type Release struct {
 }
 
 // Latest asks for the newest release (the "latest" channel, Claude Code's
-// own default) and its build for this machine.
+// own default) and its build for this machine. A release found not to load
+// the helper's tap (preload.go) gives way to lastLoading, the newest known
+// to.
 func Latest(ctx context.Context) (Release, error) {
 	return latest(ctx, runtime.GOOS, runtime.GOARCH, libc.Musl())
 }
@@ -149,7 +214,15 @@ func latest(ctx context.Context, goos, goarch string, musl bool) (Release, error
 		// an HTML page in its place: a region downloads.claude.ai doesn't serve
 		return Release{}, fmt.Errorf("%s/latest didn't name a version (got %q): downloads.claude.ai may not be reachable from here", Base, short(v))
 	}
-	b, err = get(ctx, Base+"/"+v+"/manifest.json", 1<<20)
+	if no := refused(); slices.Contains(no, v) && !slices.Contains(no, lastLoading) && newer(v, lastLoading) {
+		v = lastLoading
+	}
+	return releaseOf(ctx, v, platform, goos)
+}
+
+// releaseOf is release v's build for platform, as its manifest names it.
+func releaseOf(ctx context.Context, v, platform, goos string) (Release, error) {
+	b, err := get(ctx, Base+"/"+v+"/manifest.json", 1<<20)
 	if err != nil {
 		return Release{}, err
 	}
@@ -213,36 +286,155 @@ func get(ctx context.Context, url string, limit int64) ([]byte, error) {
 // Install downloads r into Root, checks its size and SHA-256 against the
 // manifest's, and keeps it as the Claude Code magpie runs when the machine
 // has none of its own; the versions downloaded before are removed. progress,
-// when set, is told the bytes so far. It returns the binary's path.
+// when set, is told the bytes so far. It returns the binary's path: of
+// lastLoading's in r's place when r doesn't load the helper's tap
+// (installLoading).
 func Install(ctx context.Context, r Release, progress func(done int64)) (string, error) {
+	exe, err := installLoading(ctx, r, progress)
+	if err == nil {
+		prune(filepath.Base(filepath.Dir(exe)))
+	}
+	return exe, err
+}
+
+// installLoading is install, then asks the build whether it loads the
+// helper's tap (preload.go). One that doesn't is listed, and Latest's
+// release, which is then lastLoading, is installed in its place and r's
+// removed. Where that can't be had, r's stays: it runs, its replies told
+// whole.
+func installLoading(ctx context.Context, r Release, progress func(done int64)) (string, error) {
+	exe, err := install(ctx, r, progress)
+	if err != nil {
+		return "", err
+	}
+	if loads, known := loadsPreload(exe); loads || !known {
+		return exe, nil
+	}
+	refuse(r.Version)
+	lctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	b, err := keep.latest(lctx)
+	cancel()
+	if err != nil {
+		log.Printf("Claude Code %s doesn't load magpie's tap (#9445), so its replies are told whole; the release before it couldn't be found: %v", r.Version, err)
+		return exe, nil
+	}
+	if b.Version == r.Version {
+		return exe, nil
+	}
+	held := filepath.Join(Root(), b.Version, exeName(runtime.GOOS))
+	if st, err := os.Stat(held); err != nil || st.IsDir() {
+		if held, err = install(ctx, b, progress); err != nil {
+			log.Printf("Claude Code %s doesn't load magpie's tap (#9445), so its replies are told whole; %s couldn't be downloaded in its place: %v", r.Version, b.Version, err)
+			return exe, nil
+		}
+	}
+	if loads, known := loadsPreload(held); known && !loads {
+		refuse(b.Version)
+		return exe, nil
+	}
+	_ = os.RemoveAll(filepath.Dir(exe))
+	return held, nil
+}
+
+// installing holds this process to one download at a time. KeepCurrent's
+// first look and a download for a Claude account just added (Alex on
+// Discord, in Docker) both put lastLoading in place of a release that
+// doesn't load the tap, and wrote the same .part at once: one rename
+// failed under the other.
+var installing sync.Mutex
+
+// install is Install without removing the versions before it. A version
+// another install put in place while this one waited is taken as it is:
+// only a build that passed the manifest's checks is renamed there.
+func install(ctx context.Context, r Release, progress func(done int64)) (string, error) {
 	dir := filepath.Join(Root(), r.Version)
 	if !versionRe.MatchString(r.Version) {
 		return "", fmt.Errorf("not a version: %q", r.Version)
+	}
+	installing.Lock()
+	defer installing.Unlock()
+	if DownloadOff() {
+		return "", ErrDownloadOff
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
 	exe := filepath.Join(dir, exeName(runtime.GOOS))
-	tmp := exe + ".part"
+	if st, err := os.Stat(exe); err == nil && st.Mode().IsRegular() {
+		return exe, nil
+	}
+	// this process's own: `magpie claude-code install` in a terminal may
+	// download beside the serving magpie
+	tmp := fmt.Sprintf("%s%s%d", exe, partSuffix, os.Getpid())
 	if err := download(ctx, r, tmp, progress); err != nil {
 		os.Remove(tmp)
 		return "", err
+	}
+	// turned off while it downloaded: nothing is kept
+	if DownloadOff() {
+		os.Remove(tmp)
+		os.Remove(dir)
+		return "", ErrDownloadOff
 	}
 	if err := os.Rename(tmp, exe); err != nil {
 		os.Remove(tmp)
 		return "", err
 	}
-	// one version kept: what a run takes is the newest, and each is ~240 MB
-	ents, _ := os.ReadDir(Root())
-	for _, e := range ents {
-		if e.IsDir() && e.Name() != r.Version && versionRe.MatchString(e.Name()) {
-			_ = os.RemoveAll(filepath.Join(Root(), e.Name()))
-		}
-	}
 	return exe, nil
 }
 
+// partSuffix and a process id name a download under way, beside the
+// binary it becomes.
+const partSuffix = ".part-"
+
+// prune removes every version but kept: what a run takes is the newest, and
+// each is ~240 MB. A folder with a download under way (a .part, or the
+// .part-<pid> of a process) stays.
+// Removing the binary of a Claude Code still running is fine on Linux and
+// macOS (the run keeps its file); on Windows that one stays, for the next
+// prune.
+func prune(kept string) {
+	ents, _ := os.ReadDir(Root())
+	for _, e := range ents {
+		if !e.IsDir() || e.Name() == kept || !versionRe.MatchString(e.Name()) {
+			continue
+		}
+		dir := filepath.Join(Root(), e.Name())
+		if downloading(dir) {
+			continue
+		}
+		_ = os.RemoveAll(dir)
+	}
+}
+
+// downloading is whether dir holds a download under way.
+func downloading(dir string) bool {
+	part := exeName(runtime.GOOS) + ".part"
+	ents, _ := os.ReadDir(dir)
+	for _, e := range ents {
+		if n := e.Name(); n == part || strings.HasPrefix(n, part+"-") {
+			return true
+		}
+	}
+	return false
+}
+
+// download fetches r to to, once more over HTTP/1.1 when the connection
+// broke off (netproxy.AgainOverHTTP1): a proxy that cuts HTTP/2 streams
+// part way carries HTTP/1.1 whole.
 func download(ctx context.Context, r Release, to string, progress func(int64)) error {
+	return netproxy.AgainOverHTTP1(ctx, func(ctx context.Context) error { return downloadOnce(ctx, r, to, progress) })
+}
+
+// downloadStall is how long a download waits for its next byte. There is
+// no bound on the whole: a slow link still moving finishes the ~200 MB
+// build (#5572). A var for tests.
+var downloadStall = 60 * time.Second
+
+func downloadOnce(ctx context.Context, r Release, to string, progress func(int64)) (err error) {
+	ctx, w := stall.Start(ctx, downloadStall)
+	defer w.Stop()
+	defer func() { err = w.Err(err) }()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.URL, nil)
 	if err != nil {
 		return err
@@ -260,7 +452,7 @@ func download(ctx context.Context, r Release, to string, progress func(int64)) e
 		return err
 	}
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(out, h, progressWriter(progress)), io.LimitReader(res.Body, r.Size+1))
+	n, err := io.Copy(io.MultiWriter(out, h, progressWriter(progress)), io.LimitReader(w.Reader(res.Body), r.Size+1))
 	if cerr := out.Close(); err == nil {
 		err = cerr
 	}
@@ -293,5 +485,13 @@ func (f progressFunc) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// Remove deletes every Claude Code magpie downloaded.
+// Remove deletes every Claude Code magpie downloaded: its cache folder
+// (Root) and nothing else, never a Claude Code the user installed.
 func Remove() error { return os.RemoveAll(Root()) }
+
+// Kept is whether magpie's cache holds anything of Claude Code's (a
+// download, one under way, its list of refused versions), for Remove.
+func Kept() bool {
+	ents, err := os.ReadDir(Root())
+	return err == nil && len(ents) > 0
+}

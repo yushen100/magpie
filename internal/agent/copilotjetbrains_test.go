@@ -9,7 +9,9 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/yetone/magpie/internal/catalog"
 	"github.com/yetone/magpie/internal/gateway"
+	"github.com/yetone/magpie/internal/provider"
 )
 
 // copilotJBUser is byok.json as the Copilot language server 1.545.1 (in the
@@ -26,11 +28,13 @@ type copilotJBModel struct {
 	IsRegistered      *bool  `json:"isRegistered"`
 	IsCustomModel     *bool  `json:"isCustomModel"`
 	ModelCapabilities struct {
-		Name            string `json:"name"`
-		MaxInputTokens  int    `json:"maxInputTokens"`
-		MaxOutputTokens int    `json:"maxOutputTokens"`
-		ToolCalling     bool   `json:"toolCalling"`
-		Vision          *bool  `json:"vision"`
+		Name                    string   `json:"name"`
+		MaxInputTokens          int      `json:"maxInputTokens"`
+		MaxOutputTokens         int      `json:"maxOutputTokens"`
+		ToolCalling             bool     `json:"toolCalling"`
+		Vision                  *bool    `json:"vision"`
+		Thinking                *bool    `json:"thinking"`
+		SupportsReasoningEffort []string `json:"supportsReasoningEffort"`
 	} `json:"modelCapabilities"`
 }
 
@@ -183,6 +187,71 @@ func TestCopilotJetBrainsNewFile(t *testing.T) {
 	}
 }
 
+func TestCopilotJetBrainsReasoningCapabilities(t *testing.T) {
+	home := syncHome(t)
+	const base = "https://jetbrains.example/v1"
+	if err := provider.Save(provider.Provider{
+		ID: "jb", Name: "JetBrains", Key: "k", Chat: base,
+		Models: []string{"plain", "thinks", "levels", "both"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := catalog.SaveLive("jb", base, []catalog.Model{
+		{ID: "plain", Name: "Plain"},
+		{ID: "thinks", Name: "Thinks", Reasoning: true},
+		{ID: "levels", Name: "Levels", Efforts: []string{"low", "high"}},
+		{ID: "both", Name: "Both", Reasoning: true, Efforts: []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(home, ".config", "github-copilot", "byok.json")
+	a := copilotJetBrainsAt(path, func() bool { return true })
+	if err := a.Apply("provider", magpieID); err != nil {
+		t.Fatal(err)
+	}
+	read := func() map[string]copilotJBModel {
+		t.Helper()
+		var file map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(readFile(path)), &file); err != nil {
+			t.Fatal(err)
+		}
+		var models map[string]copilotJBModel
+		strictJSON(t, file[copilotJBModels], &models)
+		return models
+	}
+	models := read()
+	for _, c := range []struct {
+		id       string
+		thinking bool
+		efforts  []string
+	}{
+		{"jb/plain", false, nil},
+		{"jb/thinks", true, nil},
+		{"jb/levels", true, []string{"low", "high"}},
+		{"jb/both", true, []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}},
+	} {
+		m, ok := models[c.id]
+		if !ok {
+			t.Errorf("%s missing from byok.json", c.id)
+			continue
+		}
+		caps := m.ModelCapabilities
+		if caps.Thinking == nil || *caps.Thinking != c.thinking || !slices.Equal(caps.SupportsReasoningEffort, c.efforts) {
+			t.Errorf("%s capabilities = %+v, want thinking %v, efforts %v", c.id, caps, c.thinking, c.efforts)
+		}
+	}
+	if err := provider.SetModelReasonless("jb/both", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	caps := read()["jb/both"].ModelCapabilities
+	if caps.Thinking == nil || *caps.Thinking || len(caps.SupportsReasoningEffort) != 0 {
+		t.Errorf("reasoning disabled but byok.json still offers it: %+v", caps)
+	}
+}
+
 // byok.json is where the server keeps it: under an absolute
 // XDG_CONFIG_HOME, else ~/.config/github-copilot, or
 // %USERPROFILE%\AppData\Local\github-copilot on Windows.
@@ -231,5 +300,33 @@ func TestCopilotJetBrainsDetected(t *testing.T) {
 	os.MkdirAll(filepath.Join(ide, copilotJBPlugin), 0o755)
 	if !copilotJetBrains(home).Detected() {
 		t.Fatal("not found with the plugin installed")
+	}
+}
+
+// Android Studio keeps its plugins under Google's folder, in
+// AndroidStudio<version>, or AndroidStudioPreview<version> for an RC or a
+// Canary: the plugin installed in either is found.
+func TestCopilotJetBrainsDetectedInAndroidStudio(t *testing.T) {
+	for _, product := range []string{"AndroidStudio2025.1", "AndroidStudioPreview2025.2"} {
+		home := t.TempDir()
+		t.Setenv("APPDATA", filepath.Join(home, "AppData", "Roaming"))
+		t.Setenv("XDG_DATA_HOME", "")
+		var ide string
+		switch runtime.GOOS {
+		case "darwin":
+			ide = filepath.Join(home, "Library", "Application Support", "Google", product, "plugins")
+		case "windows":
+			ide = filepath.Join(home, "AppData", "Roaming", "Google", product, "plugins")
+		default:
+			ide = filepath.Join(home, ".local", "share", "Google", product)
+		}
+		os.MkdirAll(ide, 0o755)
+		if copilotJBInstalled(home) {
+			t.Errorf("%s: found without the plugin", product)
+		}
+		os.MkdirAll(filepath.Join(ide, copilotJBPlugin), 0o755)
+		if !copilotJBInstalled(home) {
+			t.Errorf("%s: not found with the plugin installed", product)
+		}
 	}
 }

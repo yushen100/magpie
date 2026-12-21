@@ -18,6 +18,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"time"
 
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/sessions"
@@ -35,9 +37,12 @@ type cindyEndpoint struct {
 }
 
 // CindyLink is the link that adds the gateway at url to Cindy as the
-// provider Magpie, keyed so that its requests are counted as Cindy's.
+// provider Magpie, keyed and at the address that names it (/agent/cindy,
+// keyedAgentURL, #10918) so that its /v1/models and chat requests are
+// identified and filtered as Cindy's.
 func CindyLink(url string) string {
-	v1 := url + "/v1"
+	base := keyedAgentURL(url, "cindy")
+	v1 := base + "/v1"
 	models := v1 + "/models"
 	payload := struct {
 		Kind      string          `json:"kind"`
@@ -49,7 +54,7 @@ func CindyLink(url string) string {
 		Kind: "custom", Name: "Magpie", ID: magpieID,
 		Auth: map[string]any{"method": "apiKey", "apiKey": agentKeyAt("cindy", url)},
 		Endpoints: []cindyEndpoint{
-			{"anthropic-messages", url, []string{"claude-code"}, models},
+			{"anthropic-messages", base, []string{"claude-code"}, models},
 			{"openai-responses", v1, []string{"codex"}, models},
 			{"openai-chat", v1, []string{"pi"}, models},
 		},
@@ -69,7 +74,8 @@ func cindyHas(path, gw string) (has, known bool) {
 	} else if err != nil {
 		return false, false
 	}
-	db, done, err := sessions.OpenUntouched(path)
+	db, done, err := sessions.OpenLiveReadOnly(path)
+
 	if err != nil {
 		return false, false
 	}
@@ -83,24 +89,148 @@ func cindyHas(path, gw string) (has, known bool) {
 	return n > 0, true
 }
 
-// cindyDirs are where Cindy keeps its data (~/Library/Application
-// Support/Cindy on a Mac, CindyGlobal for its global build), those there
-// first: there once Cindy was installed and opened.
-func cindyDirs() []string {
+// cindyBuilds are Cindy's two builds, each with its own data folder under
+// the user's config folder (Electron's appData: ~/Library/Application
+// Support, %APPDATA%, $XDG_CONFIG_HOME or ~/.config) and its own bundle id
+// (userDataDirNameByRegion and appIdByRegion in maker-shared's
+// brandIdentity.ts, Cindy 0.1.148): the cn build keeps Electron's default
+// folder, Cindy, from productName; the global build moves it to
+// CindyGlobal before anything is read (regionUserData.ts). Both are
+// Cindy.app on a Mac.
+var cindyBuilds = []struct{ dir, id string }{{"Cindy", "com.xd.cindycn"}, {"CindyGlobal", "com.xd.cindy"}}
+
+// CindyFolders are the data folders of both of Cindy's builds, here or not.
+func CindyFolders() []string {
 	d, err := os.UserConfigDir()
 	if err != nil {
 		return nil
 	}
-	var have, not []string
-	for _, n := range []string{"Cindy", "CindyGlobal"} {
-		p := filepath.Join(d, n)
-		if _, err := os.Stat(p); err == nil {
-			have = append(have, p)
-		} else {
-			not = append(not, p)
+	var out []string
+	for _, b := range cindyBuilds {
+		out = append(out, filepath.Join(d, b.dir))
+	}
+	return out
+}
+
+// cindyUsed is when Cindy last wrote its database in d (cindy-local-v1.db
+// before a sign-in, cindy-<account>.db after, and the -wal and -shm beside
+// them), zero when d holds none. That database is what says a build keeps
+// its data in d: the global build makes the cn build's folder too, for
+// what the two share (shared-system-skills, shared-skill-mutation-locks,
+// shared-worktree-recycle-journals: built-in-skill-activation.ts,
+// sharedMutationLease.ts and recycleJournal.ts write them under appData's
+// Cindy whatever the build), and magpie's own writes there made
+// codex-home and pi-agent-home in it.
+func cindyUsed(d string) time.Time {
+	var at time.Time
+	ps, _ := filepath.Glob(filepath.Join(d, "cindy-*.db*"))
+	for _, p := range ps {
+		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() && fi.ModTime().After(at) {
+			at = fi.ModTime()
 		}
 	}
-	return append(have, not...)
+	return at
+}
+
+// CindyData reports whether d is a folder a build of Cindy keeps its data
+// in (cindyUsed), not only one it or magpie made files in.
+func CindyData(d string) bool { return !cindyUsed(d).IsZero() }
+
+// cindyDirs are Cindy's data folders, the one it reads first: those with a
+// build's database in them (cindyUsed) before those without; of two with
+// one, on a Mac the installed build's (Cindy.app's bundle id; only one
+// Cindy.app can be in a folder), else the one written last; then those
+// that are there. Before, the cn build's Cindy came first whenever it was
+// there, and on the global build it always is (cindyUsed), so the Library
+// wrote Cindy's MCP servers into a Cindy/codex-home/config.toml nothing
+// reads, and CindyGlobal's, which the global build's Codex reads, had none.
+func cindyDirs() []string {
+	type folder struct {
+		path  string
+		used  time.Time
+		there bool
+		app   bool
+	}
+	var fs []folder
+	both := 0
+	for _, p := range CindyFolders() {
+		f := folder{path: p, used: cindyUsed(p), there: isDir(p)}
+		if !f.used.IsZero() {
+			both++
+		}
+		fs = append(fs, f)
+	}
+	if both > 1 && removedOS == "darwin" {
+		for i := range fs {
+			fs[i].app = macBundle(desktopApp{id: cindyBuilds[i].id, names: []string{"Cindy.app"}})
+		}
+	}
+	slices.SortStableFunc(fs, func(a, b folder) int {
+		switch {
+		case a.used.IsZero() != b.used.IsZero():
+			return trueFirst(!a.used.IsZero(), !b.used.IsZero())
+		case a.used.IsZero():
+			return trueFirst(a.there, b.there)
+		case a.app != b.app:
+			return trueFirst(a.app, b.app)
+		}
+		return b.used.Compare(a.used)
+	})
+	out := make([]string, len(fs))
+	for i, f := range fs {
+		out[i] = f.path
+	}
+	return out
+}
+
+// trueFirst orders true before false.
+func trueFirst(a, b bool) int {
+	switch {
+	case a == b:
+		return 0
+	case a:
+		return -1
+	}
+	return 1
+}
+
+// cindyClaudeHere reports whether Cindy has its own Claude Code here:
+// <its data folder>/claude-code/<version>/claude, claude.exe on Windows
+// (the claude-code kind's installSubdir and binaryName in
+// apps/desktop/src/main/agent-binaries, Cindy 0.1.146). It runs with the
+// user's ~/.claude and ~/.claude.json, as Claude Code does, and makes them
+// on its first run (T_t__biu on X, #7872).
+func cindyClaudeHere() bool { return cindyBundled("claude-code", exe("claude")) }
+
+// cindyCodexHere reports whether Cindy has its own Codex here:
+// <its data folder>/codex-package/<version>/bin/codex, codex.exe on
+// Windows (the codex kind's installSubdir and binaryName in
+// apps/desktop/src/main/agent-binaries/binaryStatus.ts, Cindy 0.1.148).
+// Cindy runs it with CODEX_HOME at its own codex-home, but Codex makes
+// <CODEX_HOME>/tmp/arg0-<os> on any run (codex-rs/arg0), so a run of it
+// without that variable makes ~/.codex (Cindy 0.1.148 gives even its
+// version read a temporary one so as not to, binary-version-probe.ts),
+// and Cindy installs skills into ~/.codex/skills. It reads
+// ~/.codex/AGENTS.md (copied into codex-home, codex-global-rules.ts) and
+// ~/.codex/skills (linked, codex-global-skills.ts).
+func cindyCodexHere() bool { return cindyBundled("codex-package", "bin", exe("codex")) }
+
+// cindyBundled reports whether either of Cindy's data folders has its own
+// copy of an agent: <folder>/<kind>/<version>/<rel…>, the program itself
+// and not only its version folder (a download not finished).
+func cindyBundled(kind string, rel ...string) bool {
+	for _, d := range cindyDirs() {
+		vs, err := os.ReadDir(filepath.Join(d, kind))
+		if err != nil {
+			continue
+		}
+		for _, v := range vs {
+			if v.IsDir() && isFile(filepath.Join(append([]string{d, kind, v.Name()}, rel...)...)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // cindyAdded reports whether any of Cindy's databases in dirs has magpie:
@@ -138,12 +268,14 @@ func cindy() *Agent {
 		detect: func() bool {
 			for _, d := range dirs {
 				if isDir(d) {
-					return true
+					return !macAppRemoved("cindy")
 				}
 			}
 			return false
 		},
-		Import: func() string { return CindyLink(gateway.URL()) },
-		Added:  func() (bool, bool) { return cindyAdded(dirs, gateway.URL()) },
+		// its picker reads /v1/models filtered by settings.hiddenModels.cindy (#10918)
+		ListsModels: true,
+		Import:      func() string { return CindyLink(gateway.URL()) },
+		Added:       func() (bool, bool) { return cindyAdded(dirs, gateway.URL()) },
 	}
 }

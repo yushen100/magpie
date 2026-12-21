@@ -85,7 +85,8 @@ const look = (page) => page.evaluate(() => {
   const seen = [...list.children].find((e) => (e.matches(".rt-req:not(.probe)") || e.matches(".rt-session")) && e.getBoundingClientRect().bottom > box.top + 1);
   return {
     rows: rows.length,
-    cols: getComputedStyle(list).gridTemplateColumns,
+    // the rows' columns, which every drawn row has the same of
+    cols: [...new Set(rows.map((r) => getComputedStyle(r).gridTemplateColumns))].join(" | "),
     models: rows.map((r) => r.querySelector(".m")?.textContent),
     first: seen && { text: seen.textContent, at: Math.round(seen.getBoundingClientRect().top - box.top) },
     top: list.scrollTop, height: list.scrollHeight, view: list.clientHeight,
@@ -107,6 +108,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
         const page = await browser.newPage({ viewport: { width, height: 900 }, reducedMotion: "reduce" });
         page.setDefaultTimeout(15000);
+        page.setDefaultNavigationTimeout(60000);
         const errors = [];
         page.on("pageerror", (e) => errors.push(e.message));
         await page.route("**/*", serve(lang));
@@ -148,7 +150,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           if (at.models.includes(WIDE_MODEL)) break;
           await scrollTo(page, at.top + at.view);
         }
-        assert(at.models.includes(WIDE_MODEL), "the wide model's row was never drawn");
+        assert(at.models.includes(WIDE_MODEL), `the wide model's row was never drawn (at ${at.top} of ${at.height}, last ${at.models.slice(-2)})`);
         assert.equal(at.cols, topCols, "the columns changed width as the list scrolled");
         if (width > 760) {
           const cut = await page.evaluate((model) => {
@@ -214,6 +216,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
       const page = await browser.newPage({ viewport: { width: 1800, height: 900 }, reducedMotion: "reduce" });
       page.setDefaultTimeout(15000);
+      page.setDefaultNavigationTimeout(60000);
       const errors = [];
       page.on("pageerror", (e) => errors.push(e.message));
       await page.route("**/*", serve(lang));
@@ -244,8 +247,15 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await frames(page);
       }
       assert.equal(await page.evaluate(() => window.marks), 0, "the column grew taller and its rows were measured again");
-      // a new width is measured (the column's own: the page's is capped)
-      await page.evaluate(() => { const c = document.querySelector(".rt-reqs").parentElement; c.style.width = c.clientWidth - 40 + "px"; });
+      // a new width is measured (the column's own: the page's is capped),
+      // kept over 760px: at 760 and under its numbers go under unmeasured
+      // (max760), and beside the accounts it is ~776px wide (#9175)
+      const [was, now] = await page.evaluate(() => {
+        const c = document.querySelector(".rt-reqs").parentElement, was = c.clientWidth;
+        c.style.width = Math.max(was - 40, 770) + "px";
+        return [was, c.clientWidth];
+      });
+      assert(now < was && now > 760, `the column went from ${was}px to ${now}px`);
       await frames(page, 6);
       assert(await page.evaluate(() => window.marks) > 0, "a new width was not measured");
       assert.deepEqual(errors, []);

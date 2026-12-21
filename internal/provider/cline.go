@@ -12,23 +12,64 @@ import (
 	"github.com/yetone/magpie/internal/catalog"
 )
 
-// ClineVersion is the Cline desktop release magpie says it is to the Cline
-// API.
-const ClineVersion = "3.5.54"
+// ClineVersion and ClineCoreVersion are the Cline desktop release magpie
+// says it is to the Cline API, and the @cline/core it was built with:
+// Desktop v0.0.51 and SDK v0.2.2, released together on 2026-11-26
+// (cline/cline apps/examples/desktop-app/package.json and
+// sdk/packages/core/package.json at the desktop-v0.0.51 tag). The
+// desktop's update feed (releases/download/desktop-latest/latest.json)
+// names its own version alone, not the core's beside it, so a version
+// read from it would pair the two as no release of Cline did; both are
+// moved here together.
+const (
+	ClineVersion     = "0.0.51"
+	ClineCoreVersion = "0.2.2"
+)
 
-// clineHeaders are what Cline's desktop app sends the Cline API (cline/cline
-// sdk/packages/llms/src/providers/cline-client-headers.ts, with the
-// desktop's client type). The cline-free/ models are answered 403 "only
-// available via Cline product surfaces" without them, and X-CLIENT-TYPE is
-// what the recommended-models feed keys its free list on: cline-desktop is
-// given the desktop's.
+// clineHeaders are what Cline's desktop app sends the Cline API: its
+// client context (apps/examples/desktop-app/sidecar/client-context.ts:
+// name cline-desktop, platform "Cline Desktop", not multi-root) as
+// resolveProviderRequestHeaders turns it into headers (sdk/packages/llms/
+// src/providers/request-headers.ts, buildClineRequestHeaders). A task id
+// (X-Task-ID) is sent only for a task, and magpie has none to give. The
+// cline-free/ models are answered 403 "only available via Cline product
+// surfaces" without them, and X-CLIENT-TYPE is what the recommended-models
+// feed keys its free list on: cline-desktop is given the desktop's. None
+// of them is what lets a key in: Cline's own docs send ClinePass a key
+// with no client headers at all (docs/getting-started/clinepass.mdx).
 var clineHeaders = map[string]string{
-	"HTTP-Referer":     "https://cline.bot",
-	"X-Title":          "Cline",
-	"X-IS-MULTIROOT":   "false",
-	"X-CLIENT-TYPE":    "cline-desktop",
-	"X-CLIENT-VERSION": ClineVersion,
-	"User-Agent":       "Cline/" + ClineVersion,
+	"HTTP-Referer":       "https://cline.bot",
+	"X-Title":            "Cline",
+	"X-IS-MULTIROOT":     "false",
+	"X-CLIENT-TYPE":      "cline-desktop",
+	"X-CLIENT-VERSION":   ClineVersion,
+	"User-Agent":         "Cline/" + ClineVersion,
+	"X-PLATFORM":         "Cline Desktop",
+	"X-PLATFORM-VERSION": ClineVersion,
+	"X-CORE-VERSION":     ClineCoreVersion,
+}
+
+// ClineKeyHint is what a 401 from the Cline API means for a provider with
+// a key of its own: Cline doesn't take the key. Cline's words for it
+// ("Please make sure you're using the latest version of Cline and
+// re-authenticate your Cline account") are written for its own app, whose
+// runtime reads any 401 as a sign-in to refresh (isLikelyAuthError, then
+// onAuthError in sdk/packages/core/src/runtime/orchestration/
+// session-runtime-orchestrator.ts). Nothing in Cline gates on a version:
+// its client sends "unknown" when it can't tell its own (request-headers.ts,
+// resolveClineClientVersion). So a newer version doesn't help; a new key
+// does, made where Cline's docs make one (docs/getting-started/
+// clinepass.mdx: app.cline.bot, Settings › API Keys).
+const ClineKeyHint = "Cline didn't take this provider's API key: it is mistyped, deleted, or not a Cline API key. Its advice to update applies to Cline's own app, not to magpie; make a key at app.cline.bot under Settings › API Keys and paste it into this provider"
+
+// clineKeyRefused is ClineKeyHint when status is the Cline API's refusal
+// of p's own key, else "". A plugin's or a signed-in account's 401 (an
+// Account) is about its sign-in, which its own code renews and words.
+func (p Provider) clineKeyRefused(status int) string {
+	if status != http.StatusUnauthorized || p.Account != nil || !p.IsCline() {
+		return ""
+	}
+	return ClineKeyHint
 }
 
 // ClineClient makes a request to the Cline API carry the desktop app's
@@ -52,6 +93,10 @@ func (p Provider) IsCline() bool {
 // clineFreePrefix is what the ids of Cline's free models start with; one
 // the feed's free list names may not (stealth/space-bunny-alpha).
 const clineFreePrefix = "cline-free/"
+
+// clinePassPrefix is what the ids of ClinePass's models start with: the
+// ones its 5-hour, weekly and monthly limits count (clinePassOnly).
+const clinePassPrefix = "cline-pass/"
 
 // clineFeed is the list Cline's own clients take their pickers from:
 // GET {base}/ai/cline/recommended-models, asked with the client's headers
@@ -154,9 +199,11 @@ func isClineFree(id string) bool {
 // clineFreeModel reports whether model is one of Cline's free models on
 // p: one the fetched list marks free, else one free by its id.
 func (p Provider) clineFreeModel(model string) bool {
-	if !p.IsCline() {
-		return false
-	}
+	return p.IsCline() && p.clineFree(model)
+}
+
+// clineFree is clineFreeModel on a provider known to be Cline's.
+func (p Provider) clineFree(model string) bool {
 	if strings.HasPrefix(model, clineFreePrefix) {
 		return true
 	}
@@ -184,7 +231,8 @@ func (p Provider) ClinePinnable() bool {
 // sdytman (#feedback, 10-20) found glm-5.3-flash among them, and
 // deepseek-v4.1-flash and deepseek-v4.1-flash-1017 going through Vercel.
 // An exact entry is a model name; the others match a name's start, the
-// first match winning.
+// first match winning. Only the OpenRouter entries are pinned now: Cline
+// refuses providerOptions since 2026-11-06 (ClinePin).
 var clineMakers = []struct {
 	name       string
 	exact      bool
@@ -197,75 +245,44 @@ var clineMakers = []struct {
 }
 
 // ClinePin is the upstream a request for model is pinned to on p
-// (PinUpstream), and whether Cline sends the model through OpenRouter
-// (pinned by provider.only) rather than Vercel's AI Gateway (pinned by
-// providerOptions.gateway.only): "deepseek" for a DeepSeek model of the
-// Cline API, "zai" for a GLM one, "z-ai" through OpenRouter for
-// glm-5.3-flash, "" for anything else. Cline's free models are served
-// where Cline puts them, so they never are.
+// (PinUpstream), and whether Cline sends the model through OpenRouter:
+// "z-ai" through OpenRouter for glm-5.3-flash, "" for anything else.
+// Since 2026-11-06 the Cline API answers a request carrying
+// providerOptions with 403 "client-supplied \"providerOptions\" model
+// routing is not supported" (#5442: the same request, the same key, 403
+// with the field and 200 without), so a model Cline sends through
+// Vercel's AI Gateway (DeepSeek's, GLM's but glm-5.3-flash), which only
+// providerOptions.gateway.only could pin, goes unpinned whatever the
+// tick says: the tick would fail every such request. OpenRouter's
+// top-level provider.only is still taken, so glm-5.3-flash keeps it.
+// Cline's free models are served where Cline puts them, so they never
+// are.
 func (p Provider) ClinePin(model string) (upstream string, openRouter bool) {
 	if !p.PinUpstream || !p.ClinePinnable() || strings.HasPrefix(model, clineFreePrefix) {
-		return "", false
-	}
-	// the Cline plugin pins ClinePass's DeepSeek models itself, by default,
-	// with ClinePassHas's filter and a way back when the pin can't be
-	// served (opencode-cline-auth 0.1.11). It keeps a body's own
-	// providerOptions, so magpie's only alone would stand in its place.
-	if p.PluginProvider() == "cline" && clinePassDeepSeek(model) {
 		return "", false
 	}
 	name := strings.ToLower(model[strings.LastIndex(model, "/")+1:])
 	for _, m := range clineMakers {
 		if m.exact && name == m.name || !m.exact && strings.HasPrefix(name, m.name) {
-			return m.upstream, m.openRouter
+			if !m.openRouter {
+				return "", false
+			}
+			return m.upstream, true
 		}
 	}
 	return "", false
 }
 
-// ClinePassAsked is the upstream a request for model asks the Cline API
-// to serve it from on p, "" when it asks for none: ClinePin's, sent with
-// the Upstream tick, or, on the Cline plugin's provider, DeepSeek for a
-// ClinePass DeepSeek model, which opencode-cline-auth 0.1.11 pins by
-// itself unless its pinUpstream option is set off. The Routing page says
-// it beside a reply that names no provider, so a route ClinePass picked
-// reads as asked for DeepSeek or not (zRain on Discord, 10-24).
+// ClinePassAsked is the upstream a request for model asked the Cline
+// API to serve it from on p, "" when it asked for none: what magpie
+// wrote into it (ClinePin). The Routing page says it beside a reply that
+// names no provider, so a route ClinePass picked reads as asked for an
+// upstream or not (zRain on Discord, 10-24). The Cline plugin's own
+// pinUpstream option is not counted: 0.1.13 pins nothing without it,
+// and a pin it writes (0.1.12 by default, or the option on) is
+// providerOptions, which Cline refuses with a 403, so no reply is ever
+// served on it.
 func (p Provider) ClinePassAsked(model string) string {
-	if up, _ := p.ClinePin(model); up != "" {
-		return up
-	}
-	if p.PluginProvider() == "cline" && clinePassDeepSeek(model) {
-		return "deepseek"
-	}
-	return ""
-}
-
-// clinePassDeepSeek is a ClinePass DeepSeek model: cline-pass/deepseek-…
-func clinePassDeepSeek(model string) bool {
-	return strings.HasPrefix(strings.ToLower(model), "cline-pass/deepseek")
-}
-
-// ClinePassHas is the capability filter (providerOptions.gateway.has) a
-// pinned request for model carries beside only, or nil. On ClinePass the
-// server's own routing for a DeepSeek model wins over only alone, and a
-// fake upstream in only was served all the same; with has beside it the
-// request went to DeepSeek and a fake upstream was refused "no matching
-// upstream" (hy125245 on X, 10-23). The upstream must cache a repeated
-// prefix by itself, and, for a model that takes images (images: the
-// fetched list says so, or the request carries one), take them: a
-// text-only model asked "vision" (deepseek-v4-pro) would have no upstream
-// left. The Cline plugin's provider has none here: the plugin writes it.
-func (p Provider) ClinePassHas(model string, images bool) []string {
-	if up, _ := p.ClinePin(model); up == "" || !clinePassDeepSeek(model) {
-		return nil
-	}
-	if !images {
-		if ms := p.liveByID(model); len(ms) > 0 {
-			images = ms[0].Images
-		}
-	}
-	if images {
-		return []string{"vision", "implicit-caching"}
-	}
-	return []string{"implicit-caching"}
+	up, _ := p.ClinePin(model)
+	return up
 }

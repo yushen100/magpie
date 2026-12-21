@@ -1,8 +1,8 @@
 // Run with Node's test runner and Playwright on the module path; see README.md.
 // sunset on Discord: skills from GitLab, and from a company's own GitLab.
 // The add box says any git repository's address works. A skill from one
-// (kind "git") shows where it came from (a link for an https address, the
-// address as text for an SSH one), has its own Update naming the
+// (kind "git") shows where it came from in its sheet and its row's tooltip
+// (a link for an https address, the address as text for an SSH one), has its own Update naming the
 // repository, and Check for updates is offered for it. A probe of one
 // names the repository. In English and Chinese, in Chromium and WebKit,
 // wide and narrow. No backend: the API is faked here.
@@ -36,6 +36,7 @@ function server(lang, posts) {
     if (url.pathname === "/wails/runtime.js") return route.fulfill({ contentType: "text/javascript", body: "export const Window = {};" });
     if (url.pathname === "/api/state") return route.fulfill({ json: { agents: [], profiles: [], settings: { lang, theme: "light" } } });
     if (url.pathname === "/api/library") return route.fulfill({ json: lib() });
+    if (url.pathname === "/api/library/skill") return route.fulfill({ json: { file: "SKILL.md", files: ["SKILL.md"], text: "# x\n", path: `${HOME}/.magpie/library/skills/x` } });
     if (url.pathname === "/api/library/skills/probe") { posts.push(req.postDataJSON()); return route.fulfill({ json: probe }); }
     if (url.pathname.startsWith("/api/library/skills/")) { posts.push(url.pathname.split("/").pop()); return route.fulfill({ json: { ...lib(), result: { changed: [] } } }); }
     if (url.pathname === "/api/plugins") return route.fulfill({ json: { plugins: [] } });
@@ -57,6 +58,67 @@ const words = {
 };
 
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
+  test(engine + ": git skill groups show short names and initial avatars", async (t) => {
+    const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    const repos = [
+      ["codeup.aliyun.com/65e1650223114c851047f13c/zoy-agent-skills", "65e1650223114c851047f13c/zoy-agent-skills", "6"],
+      ["gitlab.corp.example/company/team/skills", "team/skills", "T"],
+      ["another.example/team/skills", "team/skills", "T"],
+      ["git.example/solo", "solo", "S"],
+      ["owner/repo", "owner/repo", ""],
+      ["git.example/broken/picture", "broken/picture", "B"],
+    ];
+    const avatar = "https://avatars.example/owner.svg";
+    const fixture = { ...lib(), skills: repos.map(([repo], i) => ({
+      name: "skill-" + i, kind: i === 4 ? "github" : "git", repo,
+      source: i === 4 ? "https://github.com/owner/repo/tree/main/skill" : "https://" + repo,
+      icon: i === 4 ? avatar : i === 5 ? "https://icons.example/missing.png" : null, agents: ["claude"],
+    })) };
+    for (const width of [900, 400]) for (const lang of ["en", "zh", "zh-TW", "ja", "de"]) {
+      await t.test(`${lang} at ${width}px`, async () => {
+        const ctx = await browser.newContext({ viewport: { width, height: 1200 }, reducedMotion: "reduce" });
+        try {
+          await ctx.addInitScript(() => { localStorage.setItem("magpie.libTab", "skills"); localStorage.setItem("magpie.skillPart", "library"); });
+          const page = await ctx.newPage();
+          page.setDefaultTimeout(5000);
+          page.setDefaultNavigationTimeout(60000);
+          const errors = [];
+          page.on("pageerror", (e) => errors.push(e.message));
+          const serve = server(lang, []);
+          await page.route("**/*", async (route) => {
+            const url = route.request().url();
+            if (new URL(url).pathname === "/api/library") return route.fulfill({ json: fixture });
+            if (new URL(url).pathname === "/api/library/icon") {
+              if (new URL(url).searchParams.get("u") !== avatar) return route.fulfill({ status: 404, body: "" });
+              return route.fulfill({ contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><circle cx="8" cy="8" r="8"/></svg>' });
+            }
+            return serve(route);
+          });
+          await page.goto("http://magpie.test/");
+          await page.locator('button[data-view="library"]').click();
+          const view = page.locator("#view-library");
+          for (const [repo, label, initial] of repos) {
+            const row = view.locator(`[data-group=${JSON.stringify("gh:" + repo.toLowerCase())}] > .lib-grouphead`);
+            await row.waitFor();
+            assert.equal(await row.locator(".who > .name").textContent(), label, repo);
+            assert.ok((await row.locator(".lib-rowacts button").first().getAttribute("title")).includes(repo), "the link keeps the full repository");
+            if (initial) assert.equal(await row.locator(".lib-logo .mk-mono").textContent(), initial, repo);
+            else {
+              const image = row.locator(".lib-logo img");
+              assert.match(await image.getAttribute("src"), /avatars\.example/);
+              await page.waitForFunction((img) => img.complete && img.naturalWidth > 0, await image.elementHandle());
+            }
+          }
+          assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, "no sideways scroll");
+          assert.deepEqual(errors, []);
+        } finally {
+          await ctx.close();
+        }
+      });
+    }
+  });
+
   test(engine + ": a skill from a git repository shows it, updates from it, and the add box says so", async (t) => {
     assert(["chromium", "webkit"].includes(engine), "BROWSER must be chromium or webkit");
     const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
@@ -69,9 +131,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await t.test(`${lang} at ${width}px`, async () => {
         const w = words[lang], posts = [];
         const ctx = await browser.newContext({ viewport: { width, height: 900 } });
-        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); } catch {} });
+        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); localStorage.setItem("magpie.skillPart", "library"); } catch {} });
         const page = await ctx.newPage();
         page.setDefaultTimeout(5000);
+        page.setDefaultNavigationTimeout(60000);
         page.on("pageerror", (e) => errors.push(e.message));
         await page.route("**/*", server(lang, posts));
         await page.goto("http://magpie.test/");
@@ -83,16 +146,34 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
         const row = (name) => v.locator(".lib-skill", { has: page.locator(".name", { hasText: new RegExp("^" + name) }) });
         await row("pdf").waitFor();
-        const link = row("pdf").locator("a.lib-srclink");
+        // where it came from: a line of the row's tooltip, and its sheet
+        assert.equal((await row("pdf").getAttribute("title")).split("\n")[1], HTTPS.replace("https://", ""));
+        assert.equal((await row("review").getAttribute("title")).split("\n")[1], SSH);
+        const sheet = page.locator("#modal .lib-skillfile");
+        const read = async (n) => {
+          await row(n).locator(".name").click();
+          await sheet.locator(".lib-mdview").waitFor();
+        };
+        await read("pdf");
+        const link = sheet.locator(".lib-skillsrc a.lib-srclink");
         assert.equal(await link.getAttribute("href"), HTTPS);
         assert.equal((await link.textContent()).trim(), HTTPS.replace("https://", ""));
-        const ssh = row("review").locator(".lib-src .lib-srclink");
+        await page.keyboard.press("Escape");
+        await sheet.waitFor({ state: "detached" });
+        await read("review");
+        const ssh = sheet.locator(".lib-skillsrc .lib-srclink");
         assert.equal(await ssh.evaluate((e) => e.tagName), "SPAN", "an SSH address isn't a link");
         assert.equal((await ssh.textContent()).trim(), SSH);
+        await page.keyboard.press("Escape");
+        await sheet.waitFor({ state: "detached" });
         assert.equal(await row("pdf").locator(".lib-rowacts button.lib-icon").first().getAttribute("title"), w.upd);
         assert.equal((await row("review").locator(".lib-rowacts button.lib-icon").first().getAttribute("title")).split("\n")[0], w.updSSH);
-        const check = v.locator(".row-head button.lib-updall", { hasText: w.check });
+        // under the heading's ⋯ (library-bar-more)
+        await v.locator(".lib-skillshead .lib-barmore").click();
+        const check = page.locator(".row-menu .rm-item.lib-check", { hasText: w.check });
         assert.equal(await check.count(), 1, "Check for updates is offered");
+        await page.keyboard.press("Escape");
+        await page.locator(".row-menu").waitFor({ state: "detached" });
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, "no sideways scroll");
 
         await row("pdf").locator(".lib-rowacts button.lib-icon").first().click();

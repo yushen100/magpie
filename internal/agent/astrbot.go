@@ -92,7 +92,7 @@ func astrbotRoot(at place) string {
 	if d := strings.TrimSpace(at.getenv("ASTRBOT_ROOT")); d != "" {
 		return d
 	}
-	desktop := filepath.Join(at.home, ".astrbot")
+	desktop := at.join(".astrbot")
 	if isFile(filepath.Join(desktop, "data", "cmd_config.json")) {
 		return desktop
 	}
@@ -100,7 +100,7 @@ func astrbotRoot(at place) string {
 		return at.home
 	}
 	for _, d := range []string{"astrbot", "AstrBot"} {
-		root := filepath.Join(at.home, d)
+		root := at.join(d)
 		if isFile(filepath.Join(root, "data", "cmd_config.json")) || isFile(filepath.Join(root, ".astrbot")) {
 			return root
 		}
@@ -302,7 +302,7 @@ func astrbotAt(at place) *Agent {
 				return setPick(v)
 			},
 			Options: func(cur map[string]string) []Option {
-				return append(astrbotOwn(path, cur["model"]), viaMagpie("astrbot", magpieID+"/")...)
+				return withVia(astrbotOwn(path, cur["model"]), "astrbot", magpieID+"/")
 			},
 		}},
 	}, path)
@@ -345,7 +345,7 @@ func astrbotWired(raw []byte, on bool, gw, key string) ([]byte, error) {
 	var wantModels []map[string]any
 	if on {
 		wantSource = astrbotSourceJSON(gw, key)
-		for _, m := range magpieModels("astrbot") {
+		for _, m := range sharedModels("astrbot") {
 			wantModels = append(wantModels, astrbotModelJSON(m))
 		}
 	}
@@ -470,12 +470,20 @@ func astrbotSourceJSON(gw, key string) map[string]any {
 // provider list. Every one is said to take tools: AstrBot drops a model's
 // tools when tool_use isn't in its modalities (modalities.py), and the
 // gateway hands a tool call on whatever the model. Images are what magpie
-// knows the model sees, or describes to it. A window magpie doesn't know is
-// 0, which has AstrBot look it up itself.
+// knows the model sees, or describes to it. Audio is said of a model whose
+// source lists it (InputModalities): AstrBot turns a recording sent to a
+// model without "audio" into a placeholder (sanitize_contexts_by_modalities
+// in modalities.py), and sends one as Chat Completions' input_audio, which
+// the gateway carries to a model that takes it (ZtqLoXBN9yuE on X: GPT-6.3
+// Astra takes audio). Its enum has no video. A window magpie doesn't know
+// is 0, which has AstrBot look it up itself.
 func astrbotModelJSON(m catalog.Model) map[string]any {
 	mods := []string{"text"}
 	if m.Images {
 		mods = append(mods, "image")
+	}
+	if slices.Contains(m.InputModalities, "audio") {
+		mods = append(mods, "audio")
 	}
 	mods = append(mods, "tool_use")
 	return map[string]any{

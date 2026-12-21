@@ -5,8 +5,13 @@
 // while it still has something magpie gave it, so that can be taken out:
 // its chip is on the rows of what it has, lit, and a click takes it away;
 // it is on no other row, All leaves it out, and By agent lists it as Not
-// installed with nothing to turn on. Chromium and WebKit, 1100px and
-// 390px, in en, zh, zh-TW, ja and de. No backend: the API is faked here.
+// installed with nothing to turn on. One that holds only some kinds is on
+// the rows of those alone (windy on Discord: uninstalled agents, their
+// folders deleted, stayed on every row): Hermes, its skills folder gone,
+// is listed with no skills place and is on no skill's row though notes is
+// still ticked for it, and on fs's server row; WorkBuddy, its MCP file
+// gone, is on no server's row. Chromium and WebKit, 1100px and 390px, in
+// en, zh, zh-TW, ja and de. No backend: the API is faked here.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -22,8 +27,10 @@ const local = (name, agents) => ({ name, description: name + " does a thing", ki
 const lib = (skills) => ({
   dir: `${HOME}/.magpie/library`, backups: `${HOME}/.magpie/backups`, home: HOME,
   agents: [agent("claude", "Claude Code"), agent("codex", "Codex"),
-    ...(skills.some((s) => s.agents.includes("workbuddy")) ? [agent("workbuddy", "WorkBuddy", { gone: true })] : [])],
-  instructions: { agents: [] }, servers: [], skills, foundServers: [], projects: [], foundSkills: [], problems: [],
+    ...(skills.some((s) => s.agents.includes("workbuddy")) ? [agent("workbuddy", "WorkBuddy", { gone: true, mcp: "", holds: ["skills"] })] : []),
+    agent("hermes", "Hermes Agent", { gone: true, skills: "", holds: ["mcp"] })],
+  instructions: { agents: [] }, skills, foundServers: [], projects: [], foundSkills: [], problems: [],
+  servers: [{ name: "fs", transport: "stdio", command: "npx", args: ["-y", "@mcp/fs"], agents: ["claude", "hermes", "workbuddy"] }],
 });
 
 let I18N;
@@ -85,12 +92,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     for (const width of [1100, 390]) for (const lang of ["en", "zh", "zh-TW", "ja", "de"]) {
       await t.test(`${lang} at ${width}px`, async () => {
         const w = (key, vars) => tr(lang, key, vars);
-        const state = { skills: [local("pdf", ["claude", "workbuddy"]), local("csv", ["claude"]), local("notes", ["claude", "codex"])] };
+        const state = { skills: [local("pdf", ["claude", "workbuddy"]), local("csv", ["claude"]), local("notes", ["claude", "codex", "hermes"])] };
         const posts = [], errors = [];
         const ctx = await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: "reduce" });
-        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); } catch {} });
+        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); localStorage.setItem("magpie.skillPart", "library"); localStorage.setItem("magpie.mcpPart", "servers"); } catch {} });
         const page = await ctx.newPage();
         page.setDefaultTimeout(5000);
+        page.setDefaultNavigationTimeout(60000);
         page.on("pageerror", (e) => errors.push(e.message));
         page.on("dialog", (d) => { errors.push("a browser dialog: " + d.message()); d.dismiss(); });
         await page.route("**/*", server(lang, state, posts));
@@ -104,7 +112,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         // WorkBuddy is on pdf's row alone, lit, saying it isn't installed
         assert.deepEqual(await chips("pdf"), ["claude", "codex", "workbuddy"]);
         assert.deepEqual(await chips("csv"), ["claude", "codex"], "a chip for an agent not installed on a row it has nothing on");
-        assert.deepEqual(await chips("notes"), ["claude", "codex"]);
+        assert.deepEqual(await chips("notes"), ["claude", "codex"], "a chip for an agent holding no skills, its skills folder gone");
         const wb = row("pdf").locator('.lib-ag[data-agent="workbuddy"]');
         assert.match(await wb.getAttribute("class"), /\bgone\b/);
         assert.equal(await wb.getAttribute("aria-pressed"), "true");
@@ -117,7 +125,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         // By agent: WorkBuddy as Not installed, nothing to turn on, its one
         // skill to take out
         const sheet = page.locator("#modal .lib-editor");
-        await v.locator(".lib-byagent").first().click();
+        await v.locator(".lib-skillshead .lib-barmore").click(); // By agent waits under ⋯ (library-bar-more)
+        await page.locator(".row-menu .rm-item.lib-byagent").click();
         await sheet.waitFor();
         const ids = await sheet.locator(".lib-byagent-row").evaluateAll((rs) => rs.map((r) => r.dataset.agent));
         assert.deepEqual(ids, ["claude", "codex", "workbuddy"]);
@@ -131,9 +140,24 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
         // its chip clicked: pdf is taken from it, the others keep theirs
         await row("pdf").locator(":scope > .lib-agents").hover();
+        const saved = page.waitForResponse((r) => r.url().endsWith("/skills/agents"));
         await wb.click();
-        await page.waitForTimeout(300);
+        await saved;
         assert.deepEqual(posts, [{ what: "skills/agents", body: { name: "pdf", agents: ["claude"] } }]);
+
+        assert.equal(await wb.getAttribute("aria-pressed"), "false", "still in place for a second click");
+        await page.mouse.move(2, 2);
+        await wb.waitFor({ state: "detached" });
+
+        // MCP: fs's row has Hermes, which still holds the server, and not
+        // WorkBuddy, whose MCP file is gone
+        await page.evaluate(() => document.querySelector('#view-library .lib-tabs .opt[data-seg="mcp"]').click());
+        const fs = v.locator('.lib-server[data-server="fs"]');
+        await fs.waitFor();
+        const srv = await fs.locator(".lib-agents > .lib-ag[data-agent]").evaluateAll((cs) => cs.map((c) => c.dataset.agent));
+        assert.deepEqual(srv, ["claude", "codex", "hermes"]);
+        assert.match(await fs.locator('.lib-ag[data-agent="hermes"]').getAttribute("class"), /\bgone\b/);
+        assert.deepEqual(await sideways(page), [], "sideways with the servers");
         assert.deepEqual(errors, []);
         await ctx.close();
       });

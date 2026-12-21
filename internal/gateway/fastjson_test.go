@@ -63,6 +63,25 @@ type fjEmbed struct {
 	Extra string `json:"extra"`
 }
 
+type fjNums struct {
+	I   int      `json:"i"`
+	I8  int8     `json:"i8"`
+	I64 int64    `json:"i64"`
+	U   uint     `json:"u"`
+	U8  uint8    `json:"u8"`
+	F32 float32  `json:"f32"`
+	F   float64  `json:"f"`
+	P   *int     `json:"p"`
+	PF  *float64 `json:"pf"`
+	Arr []int    `json:"arr"`
+	Map map[string]float64
+	In  *struct {
+		N  int     `json:"n"`
+		Up uint16  `json:"up"`
+		F  float64 `json:"f"`
+	} `json:"in"`
+}
+
 type fjNumStr struct {
 	N int `json:"n,string"`
 }
@@ -96,6 +115,19 @@ var fjSeeds = []string{
 	`"a long string with no escapes at all, past eight bytes"`, `"sevené then \"quoted\" \\ and \t past eight"`,
 	"\"a control byte \x1f deep in a long string\"", "\"\x7f\x80 high bytes \xc3\xa9 \xe2\x82\xac in a long string\"",
 	`{"strs":["a",null,"b"]}`, `{"strs":"notarray"}`, `{"metadata":null}`, `{"metadata":[]}`,
+	`{"i":1,"i8":-128,"i64":9223372036854775807,"u":0,"u8":255,"f32":1.5,"f":-0,"p":7,"pf":1e-300,"arr":[1,-2,3],"Map":{"a":1.25,"b":-1e10},"in":{"n":-0,"up":65535,"f":0.1}}`,
+	`{"i8":128}`, `{"i8":-129}`, `{"u8":256}`, `{"u":-1}`, `{"u":-0}`, `{"i":1.5}`, `{"i":1e3}`, `{"i":1E0}`, `{"i":-0.0}`,
+	`{"i64":9223372036854775808}`, `{"i64":-9223372036854775808}`, `{"i64":-9223372036854775809}`, `{"u":18446744073709551615}`, `{"u":18446744073709551616}`,
+	`{"f32":3.5e38}`, `{"f32":3.4028235e38}`, `{"f32":1e-46}`, `{"f":1e309}`, `{"f":-1e309}`, `{"f":2.2250738585072011e-308}`, `{"f":4.9e-324}`, `{"f":1e-400}`,
+	`{"f":0.30000000000000004441}`, `{"f":123456789012345678901234567890}`, `{"f32":16777217}`,
+	`{"i":null,"f":null,"p":null,"pf":null,"arr":null,"in":null}`, `{"i":"1"}`, `{"f":true}`, `{"u8":[]}`, `{"f":{}}`, `{"arr":[1,"2"]}`, `{"arr":[1.5]}`,
+	`{"i":1,"i":2}`, `{"I":3}`, `{"F32":2}`, `{"in":{"N":1,"n":2}}`,
+	`{"max_tokens":64000,"thinking":{"type":"enabled","budget_tokens":32000},"generationConfig":{"maxOutputTokens":8192,"x":[1,{"y":null}]}}`,
+	`{"MAX_TOKENS":1.5}`, `{"max_tokens":1,"Max_Tokens":99999}`, `{"thinking":null,"generationConfig":null}`, `{"generationConfig":{"maxOutputTokens":"8"}}`,
+	`{"thinking":{"type":"enabled","budget_tokens":"9"}}`, `{"generationConfig":[]}`, `{"max_completion_tokens":-1,"max_output_tokens":1e3}`,
+	`{"tools":[{"type":"namespace","name":"collaboration","tools":[{"type":"function","name":"spawn_agent","parameters":{"type":"object"},"strict":false}]},{"type":"custom","name":"apply_patch","format":{"type":"grammar","syntax":"lark","definition":"x"}}],"input":[{"type":"function_call","name":"spawn_agent","namespace":"collaboration","call_id":"c"},{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}`,
+	`{"tools":[{"type":"namespace","name":"n","tools":"x"}],"input":"just text"}`, `{"tools":{},"input":[]}`, `[{"name":1,"namespace":"a"},{"name":"b"},null,"s"]`,
+	`{"input":[{"name":"a","namespace":["x"]},{"name":"b","namespace":"y"}]}`, `{"Tools":[{"Type":"namespace","NAME":"n"}],"INPUT":[{"Namespace":"z","NAME":"f"}]}`,
 	`{"modèl":"a non-ASCII key","Ｍodel":"fullwidth","MODEL":"b","Model":"c"}`, "{\"mo\x7fdel\":\"d\",\"mo\x1fdel\":1}",
 }
 
@@ -121,7 +153,15 @@ func fjCompare(t *testing.T, data []byte) {
 		func() any { return new(rArgs) },
 		func() any { return new(fjEmbed) },
 		func() any { return new(fjNumStr) },
+		func() any { return new(fjNums) },
+		func() any { return &fjNums{I: 9, F: 2.5, P: new(int), Arr: []int{4, 5, 6}} },
+		func() any { return new(float64) },
+		func() any { return new(uint8) },
+		func() any { return new([]float32) },
 		func() any { return new(fjClash) },
+		func() any { return new(maxOutputAsk) },
+		func() any { return new(nsAsk) },
+		func() any { return new([]nsItem) },
 		func() any { return new(*fjBody) },
 		func() any {
 			return &fjBody{Model: "old", Strs: []string{"a", "b", "c"}, Ptrs: []*fjBlock{{Type: "old"}}}
@@ -179,12 +219,12 @@ func TestDecodeJSONKeyTwice(t *testing.T) {
 	}
 	// the fast path's own refusal, which encoding/json then decodes
 	for _, s := range []string{`{"f66":"a","f66":"b"}`, `{"f3":"a","F3":"b"}`} {
-		if err := fillJSON([]byte(s), reflect.New(wide).Elem(), false); err != errSlowJSON {
+		if err := fillJSON([]byte(s), reflect.New(wide).Elem(), copyAll); err != errSlowJSON {
 			t.Fatalf("%s: fillJSON %v, want errSlowJSON", s, err)
 		}
 	}
 	for _, s := range []string{`{"model":"a","model":"b"}`, `{"Model":"a","MODEL":"b"}`} {
-		if err := fillJSON([]byte(s), reflect.ValueOf(new(fjBody)).Elem(), false); err != errSlowJSON {
+		if err := fillJSON([]byte(s), reflect.ValueOf(new(fjBody)).Elem(), copyAll); err != errSlowJSON {
 			t.Fatalf("%s: fillJSON %v, want errSlowJSON", s, err)
 		}
 	}
@@ -233,4 +273,31 @@ func FuzzDecodeJSON(f *testing.F) {
 		f.Add([]byte(s))
 	}
 	f.Fuzz(func(t *testing.T, data []byte) { fjCompare(t, data) })
+}
+
+// TestDecodeJSONSliceAllocatesItsArray: a slice decoded takes one
+// allocation, its array. reflect.MakeSlice boxed its header in a second,
+// and every Chat chunk's choices was such a slice, twice a chunk.
+func TestDecodeJSONSliceAllocatesItsArray(t *testing.T) {
+	type el struct {
+		X int `json:"x"`
+	}
+	type two struct {
+		A []int `json:"a"`
+		B []el  `json:"b"`
+	}
+	b := []byte(`{"a":[1,2,3],"b":[{"x":1},{"x":2}]}`)
+	v := new(two)
+	n := testing.AllocsPerRun(50, func() {
+		*v = two{}
+		if err := decodeJSON(b, v); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if !reflect.DeepEqual(*v, two{A: []int{1, 2, 3}, B: []el{{1}, {2}}}) {
+		t.Fatalf("decoded %+v", *v)
+	}
+	if n > 2 {
+		t.Fatalf("two slices took %.0f allocations, want their two arrays", n)
+	}
 }

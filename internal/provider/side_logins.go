@@ -37,7 +37,7 @@ func sideLogins(agent, ownUser string, usable func(savedLogin) bool) []sideLogin
 	// logins.json.lock all the same (#1665: every page's read lists a
 	// dozen agents' accounts, each a lock). logins.json is only ever
 	// replaced whole (writePrivate), so the read is one write's file.
-	ls := readLogins()
+	ls := sharedLogins() // only looked at: a change reads its own copy
 	if _, change := keepSideLogins(ls, agent, ownUser, true); change {
 		loginsMu.Lock()
 		ls, _ = keepSideLogins(readLogins(), agent, ownUser, false)
@@ -140,7 +140,7 @@ func listSideLogins(ls []savedLogin, agent, ownUser string, usable func(savedLog
 			first = len(out)
 		}
 		// a sign-in its vendor revoked shows on the account (signin_revoked.go)
-		out = append(out, sideLogin{Login{Agent: agent, User: l.User, Plan: l.Plan, Seen: l.Seen, On: l.On, Own: l.own(), Lapsed: revokedLapse(l)}, l})
+		out = append(out, sideLogin{Login{Agent: agent, User: l.User, Plan: l.Plan, Seen: l.Seen, On: l.On, Own: l.own(), Lapsed: revokedLapse(l), OffUntil: offUntilOf(l, l.On)}, l})
 	}
 	if len(out) == 0 {
 		return nil
@@ -148,7 +148,7 @@ func listSideLogins(ls []savedLogin, agent, ownUser string, usable func(savedLog
 	if first < 0 {
 		first = 0
 	}
-	out[first].Active, out[first].On = true, true
+	out[first].Active, out[first].On, out[first].OffUntil = true, true, nil
 	return append([]sideLogin{out[first]}, append(out[:first:first], out[first+1:]...)...)
 }
 
@@ -256,9 +256,36 @@ func switchSideLogin(agent, user string, ls []sideLogin) error {
 	})
 }
 
+// setSideLoginOn ticks an account on or off. First is only the gateway's
+// order here, so the first ticked off hands first to the next ticked
+// account (Rime_Nan on X: it could be ticked off only after dragging it
+// down the list); with no other ticked, it stays, as one account is used.
 func setSideLoginOn(agent, user string, on bool, ls []sideLogin) error {
 	if !on && strings.EqualFold(activeOf(ls), user) {
-		return fmt.Errorf("magpie uses %s first; put another account first to stop using it", user)
+		next := ""
+		for _, l := range ls {
+			if !l.Active && l.On && l.Lapsed == "" {
+				next = l.User
+				break
+			}
+		}
+		if next == "" {
+			return fmt.Errorf("%s is the only account in use; tick another to stop using it", user)
+		}
+		isNext := listedMatch(agent, next, ls)
+		return editListedLogin(agent, user, ls, func(saved []savedLogin, i int) ([]savedLogin, error) {
+			n := pickSaved(saved, isNext)
+			if n < 0 {
+				return nil, fmt.Errorf("no %s account %q", agent, next)
+			}
+			for j := range saved {
+				if saved[j].Agent == agent {
+					saved[j].First = j == n
+				}
+			}
+			saved[i].On = false
+			return saved, nil
+		})
 	}
 	return editListedLogin(agent, user, ls, func(saved []savedLogin, i int) ([]savedLogin, error) {
 		saved[i].On = on
@@ -349,15 +376,25 @@ func ownMark(agent string) string {
 // new sign-in rather than letting it go — let go, it was listed nowhere
 // (#155). The account's kept usage reading goes (StaleAllowance): it
 // was read under the old sign-in.
-func addSideLogin(l savedLogin, ownUser string, dup func(savedLogin)) (err error) {
+func addSideLogin(l savedLogin, ownUser string, dup func(savedLogin)) error {
+	return addSideLoginNamed(&l, ownUser, dup)
+}
+
+// addSideLoginNamed is addSideLogin that gives back in in.User the name
+// the account is kept by: a ChatGPT API registration of an email another
+// one goes by already is kept beside it under a name of its own (siwcName).
+func addSideLoginNamed(in *savedLogin, ownUser string, dup func(savedLogin)) (err error) {
+	l := *in
 	defer func() { // after loginsMu is let go: Grok's is read by its accounts
 		if err == nil {
+			in.User = l.User
 			StaleAllowance(l.Agent, l.User)
 		}
 	}()
 	loginsMu.Lock()
 	defer loginsMu.Unlock()
 	ls := readLogins()
+	l.User = siwcName(ls, l)
 	l.Seen = time.Now().UTC().Truncate(time.Second)
 	for i := range ls {
 		if ls[i].Agent == l.Agent && strings.EqualFold(ls[i].User, l.User) {

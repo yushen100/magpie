@@ -201,7 +201,8 @@ func TestTUIChecksPluginsIn(t *testing.T) {
 	})
 	m := press(t, usagePage, "c")
 	wantFlash(t, m, true, "FakeCo a@x")
-	wantFlash(t, m, true, "FakeCo b@x asks for a captcha: check in in its own app")
+	// the plugin's message says where, in place of "in its own app" (plugins#2220)
+	wantFlash(t, m, true, "FakeCo b@x asks for a captcha · slide the puzzle")
 	if *calls != 1 {
 		t.Fatalf("checked in %d times", *calls)
 	}
@@ -239,5 +240,22 @@ func TestCheckinAgainNotShownAsToday(t *testing.T) {
 	}
 	if c := checkinCell(provider.SubscriptionQuota{Checkins: true, Checkin: &r}, now); !strings.Contains(c, "✓") {
 		t.Errorf("settled cell: %q", c)
+	}
+}
+
+// #9907: the TUI's c is a Check in all, so what the user left out of it
+// stays out (provider.ForCheckinAll).
+func TestCheckinKeyIsCheckInAll(t *testing.T) {
+	stubCheckin(t, []provider.WorkBuddyCheckin{{User: "ann", Outcome: provider.CheckinClaimed}})
+	stubMiniMax(t, nil)
+	old := checkinHere
+	var all bool
+	checkinHere = func(ctx context.Context) []provider.WorkBuddyCheckin {
+		all = provider.InCheckinAll(ctx)
+		return old(ctx)
+	}
+	checkinCmd()
+	if !all {
+		t.Fatal("c's run isn't Check in all's")
 	}
 }

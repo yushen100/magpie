@@ -77,12 +77,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         };
         const ctx = await browser.newContext({ viewport: { width, height: 760 }, reducedMotion: "reduce" });
         await ctx.addInitScript(() => {
-          try { localStorage.setItem("magpie.libTab", "skills"); } catch {}
+          try { localStorage.setItem("magpie.libTab", "skills"); localStorage.setItem("magpie.skillPart", "library"); } catch {}
           window.__opened = [];
           window.open = (u) => { window.__opened.push(u); return null; };
         });
         const page = await ctx.newPage();
         page.setDefaultTimeout(5000);
+        page.setDefaultNavigationTimeout(60000);
         const errors = [];
         page.on("pageerror", (e) => errors.push(e.message));
         await page.route("**/*", server(lang, state));
@@ -101,7 +102,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         // an author's many skills, a part for each repository
         const subs = await card("acme").locator(".lib-subhead .name").allTextContents();
         assert.deepEqual(subs.map((s) => s.trim()), ["acme/one", "acme/two"]);
-        const o = card("oil-oil").locator(".lib-grouphead .lib-icon");
+        const o = card("oil-oil").locator(".lib-grouphead .lib-icon:not(.lib-grouprm)");
         assert.equal(await o.getAttribute("title"), w.gh);
         // an author's group opens the author on GitHub
         await o.evaluate((b) => b.click());

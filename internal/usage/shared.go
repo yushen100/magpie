@@ -11,6 +11,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -31,10 +32,16 @@ const SharedDays = 90
 
 // SharedDay is one computer's calls of one day, as it puts them on the server.
 type SharedDay struct {
-	Computer string       `json:"computer"` // its id
-	Name     string       `json:"name"`     // what it is called, its host name
-	Day      string       `json:"day"`      // 2006-01-02, the day where it is
+	Computer string       `json:"computer"`       // its id
+	Name     string       `json:"name"`           // what it is called, its host name or hand-set name
+	Host     string       `json:"host,omitempty"` // OS host name up to the first dot, when Name differs (#10790)
+	Day      string       `json:"day"`            // 2006-01-02, the day where it is
 	Calls    []SharedCall `json:"calls"`
+	// Served are the rids of the calls its gateway served through a
+	// plugin that lists its account's calls (auth.calls), the plugin's
+	// own: a copy another computer read of the account's listing is
+	// counted already, by this computer's own row (plugins#1835)
+	Served []string `json:"served,omitempty"`
 }
 
 // SharedCall is a call as the ledger has it: Source "log" for one read from
@@ -98,6 +105,14 @@ func validID(id string) bool {
 	return true
 }
 
+// HostName returns this computer's OS host name up to its first dot
+// (matching gateway's X-Magpie-Via), or "" if unavailable. Swapped in tests.
+var HostName = func() string {
+	h, _ := os.Hostname()
+	h, _, _ = strings.Cut(strings.TrimSpace(h), ".")
+	return strings.TrimSpace(h)
+}
+
 // ValidComputer is whether id can be another computer's id: a folder name
 // and a file name's first part, nothing else.
 func ValidComputer(id string) bool { return validID(id) }
@@ -112,13 +127,16 @@ func OwnDays(since time.Time) map[string][]SharedCall {
 		reader = sessions.Calls
 	}
 	rows, _, _, _ := ledgerWith(since, Filter{}, gatewayRecords(since.Add(-24*time.Hour)), reader(since))
+	// a session file's call whose twin was written from CC Switch: the
+	// other computers count the record (ccswitch.go)
+	held := ccsHeldAs.Load()
 	out := map[string][]SharedCall{}
 	for i := len(rows) - 1; i >= 0; i-- { // oldest first
 		r := rows[i]
-		if r.Via != "" {
+		if r.Via != "" || held.holds(&r.Record) {
 			continue
 		}
-		r.Archive, r.Computer = "", ""
+		r.Archive, r.Computer, r.ClientIP, r.ClientFwd = "", "", "", "" // the address a call came from stays here
 		if len(r.Error) > 300 {
 			r.Error = r.Error[:300]
 		}
@@ -133,8 +151,12 @@ func sharedFile(computer, day string) string {
 	return filepath.Join(OthersDir(), computer, day+".json")
 }
 
-// KeepShared keeps another computer's day here, over the one kept before.
+// KeepShared keeps another computer's day here, over the one kept before,
+// as it came: SettleShared, after the days a sync brought in, holds back
+// the copies of a reported call counted elsewhere.
 func KeepShared(d SharedDay) error {
+	settleMu.Lock()
+	defer settleMu.Unlock()
 	if !validID(d.Computer) {
 		return os.ErrInvalid
 	}
@@ -155,6 +177,13 @@ func KeepShared(d SharedDay) error {
 	if d.Name != "" && d.Day >= latestDay(d.Computer) {
 		edit.WriteAtomic(nameFile(d.Computer), []byte(d.Name))
 	}
+	// Keep unchanged days cached even when sync replaces a single day.
+	next := make(passedFrom)
+	if prev := passedAs.Load(); prev != nil {
+		next = maps.Clone(*prev)
+		delete(next, f)
+	}
+	passedAs.Store(&next)
 	return os.Chmod(f, 0o600)
 }
 
@@ -218,6 +247,8 @@ func DropShared(computer, day string) {
 	if !validID(computer) {
 		return
 	}
+	settleMu.Lock()
+	defer settleMu.Unlock()
 	os.Remove(sharedFile(computer, day))
 	if latestDay(computer) == "" {
 		os.Remove(nameFile(computer))
@@ -227,7 +258,11 @@ func DropShared(computer, day string) {
 
 // DropAllShared lets every other computer's usage go: sync, or its sharing
 // of usage, was turned off.
-func DropAllShared() { os.RemoveAll(OthersDir()) }
+func DropAllShared() {
+	settleMu.Lock()
+	defer settleMu.Unlock()
+	os.RemoveAll(OthersDir())
+}
 
 // sharedSource is one kept day, for the request page to read when it changed.
 type sharedSource struct {

@@ -25,18 +25,22 @@ import (
 // the command. A doubled " is read back as one by programs built with
 // Microsoft's C runtime since 2008, node among them; Go's own parser reads
 // it the older way.
-func batch(cmd *exec.Cmd) {
+func batch(cmd *exec.Cmd) string {
 	if cmd.Err != nil || cmd.Path == "" {
-		return
+		return cmd.Path
 	}
+	if strings.EqualFold(filepath.Ext(cmd.Path), ".ps1") {
+		powerShellScript(cmd)
+	}
+	target := cmd.Path
 	switch strings.ToLower(filepath.Ext(cmd.Path)) {
 	case ".cmd", ".bat":
 	default:
-		return
+		return target
 	}
 	if strings.ContainsAny(cmd.Path, "\"\r\n") {
 		cmd.Err = errBatchArg
-		return
+		return target
 	}
 	var b strings.Builder
 	b.WriteString(`/d /e:ON /v:OFF /s /c ""`)
@@ -45,7 +49,7 @@ func batch(cmd *exec.Cmd) {
 	for _, a := range cmd.Args[1:] {
 		if strings.ContainsAny(a, "\r\n\x00") {
 			cmd.Err = errBatchArg
-			return
+			return target
 		}
 		b.WriteByte(' ')
 		quoteBatchArg(&b, a)
@@ -58,6 +62,7 @@ func batch(cmd *exec.Cmd) {
 	cmd.SysProcAttr.CmdLine = `"` + shell + `" ` + b.String()
 	cmd.Args = append([]string{shell, "/d", "/e:ON", "/v:OFF", "/s", "/c", cmd.Path}, cmd.Args[1:]...)
 	cmd.Path = shell
+	return target
 }
 
 var errBatchArg = errors.New("cmd.exe can't be handed a batch file with a quote in its path, or a line break or NUL in an argument")
@@ -111,4 +116,36 @@ func comSpec() string {
 		root = `C:\Windows`
 	}
 	return filepath.Join(root, "System32", "cmd.exe")
+}
+
+// powerShellScript has a .ps1 run as a program can be. A PATHEXT that
+// lists .PS1 before .CMD has the lookup name npm's claude.ps1 rather than
+// the claude.cmd beside it (#9190), and Windows can't start a script
+// itself ("%1 is not a valid Win32 application"). The shim's .exe, .cmd
+// or .bat sibling runs instead, as a terminal would run it, with no
+// PowerShell to start and no execution policy to meet; a script on its
+// own is run by Windows PowerShell.
+func powerShellScript(cmd *exec.Cmd) {
+	stem := strings.TrimSuffix(cmd.Path, filepath.Ext(cmd.Path))
+	for _, x := range []string{".exe", ".cmd", ".bat"} {
+		if fi, err := os.Stat(stem + x); err == nil && fi.Mode().IsRegular() {
+			cmd.Path = stem + x
+			if len(cmd.Args) > 0 {
+				cmd.Args[0] = cmd.Path
+			}
+			return
+		}
+	}
+	ps := powerShellExe()
+	cmd.Args = append([]string{ps, "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", cmd.Path}, cmd.Args[1:]...)
+	cmd.Path = ps
+}
+
+// powerShellExe is Windows PowerShell, which every Windows since 7 has.
+func powerShellExe() string {
+	root := os.Getenv("SystemRoot")
+	if root == "" {
+		root = `C:\Windows`
+	}
+	return filepath.Join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
 }

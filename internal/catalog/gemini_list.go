@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -21,6 +22,25 @@ import (
 // Veo's (predictLongRunning), which no agent can talk to (#1346). It
 // answers the URL it asked first.
 func FetchGemini(ctx context.Context, base, key string, headers map[string]string) ([]Model, string, error) {
+	return FetchGeminiAs(ctx, base, key, headers, GeminiAuth{})
+}
+
+// GeminiAuth is how FetchGeminiAs sends the key to a relay's Gemini API
+// (#9764: GMI Cloud's answers x-goog-api-key "401 missing_token" and
+// takes the key as a Bearer token alone). The zero value is Google's
+// own: x-goog-api-key, never asked again.
+type GeminiAuth struct {
+	// Bearer sends the key as Authorization: Bearer, not x-goog-api-key
+	Bearer bool
+	// Retry asks a list refused 401 under x-goog-api-key again with the
+	// key as a Bearer token, and the rest of its pages so; Learned is
+	// told when that was answered
+	Retry   bool
+	Learned func()
+}
+
+// FetchGeminiAs is FetchGemini, the key sent as auth says.
+func FetchGeminiAs(ctx context.Context, base, key string, headers map[string]string, auth GeminiAuth) ([]Model, string, error) {
 	base = strings.TrimRight(strings.TrimSpace(base), "/")
 	if base == "" {
 		return nil, "", errors.New("no base URL")
@@ -28,12 +48,44 @@ func FetchGemini(ctx context.Context, base, key string, headers map[string]strin
 	at := base + "/models"
 	var out []Model
 	token := ""
+	// the page size asked: Google's most, 1000, lowered for a relay that
+	// takes fewer (smallerPage), 0 for none asked
+	size := 1000
 	for range 20 {
-		u := at + "?pageSize=1000"
-		if token != "" {
-			u += "&pageToken=" + url.QueryEscape(token)
+		var page []Model
+		var next string
+		var status int
+		var err error
+		var u string
+		for {
+			q := url.Values{}
+			if size > 0 {
+				q.Set("pageSize", strconv.Itoa(size))
+			}
+			if token != "" {
+				q.Set("pageToken", token)
+			}
+			u = at
+			if len(q) > 0 {
+				u += "?" + q.Encode()
+			}
+			page, next, status, err = geminiPage(ctx, u, key, headers, auth.Bearer)
+			smaller, ok := smallerPage(err, size)
+			if !ok {
+				break
+			}
+			size = smaller
 		}
-		page, next, err := geminiPage(ctx, u, key, headers)
+		if err != nil && status == http.StatusUnauthorized && auth.Retry && !auth.Bearer && key != "" && !userAuthorization(headers) {
+			// a relay that takes the key as a Bearer token alone
+			var again error
+			if page, next, _, again = geminiPage(ctx, u, key, headers, true); again == nil {
+				err, auth.Bearer = nil, true
+				if auth.Learned != nil {
+					auth.Learned()
+				}
+			}
+		}
 		if err != nil {
 			return nil, at, err
 		}
@@ -57,16 +109,31 @@ type geminiModel struct {
 	Output      int      `json:"outputTokenLimit"`
 }
 
-func geminiPage(ctx context.Context, u, key string, headers map[string]string) ([]Model, string, error) {
+// userAuthorization is that the user's own headers carry an
+// Authorization, which is theirs.
+func userAuthorization(headers map[string]string) bool {
+	for k := range headers {
+		if strings.EqualFold(k, "Authorization") {
+			return true
+		}
+	}
+	return false
+}
+
+// geminiPage is one page of a Gemini API's list, with the status it was
+// answered (0 when none came), the key sent as a Bearer token when bearer.
+func geminiPage(ctx context.Context, u, key string, headers map[string]string, bearer bool) ([]Model, string, int, error) {
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
-		return nil, "", err
+		return nil, "", 0, err
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "magpie")
-	if key != "" {
+	if key != "" && bearer {
+		req.Header.Set("Authorization", "Bearer "+key)
+	} else if key != "" {
 		req.Header.Set("x-goog-api-key", key)
 	}
 	for k, v := range headers {
@@ -74,22 +141,19 @@ func geminiPage(ctx context.Context, u, key string, headers map[string]string) (
 	}
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return nil, "", err
+		return nil, "", 0, err
 	}
 	defer res.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(res.Body, 8<<20))
 	if res.StatusCode != http.StatusOK {
-		if msg := errorMessage(b); msg != "" {
-			return nil, "", fmt.Errorf("%s: %s (%s)", u, res.Status, msg)
-		}
-		return nil, "", fmt.Errorf("%s: %s", u, res.Status)
+		return nil, "", res.StatusCode, &ListError{URL: u, Status: res.StatusCode, StatusText: res.Status, Msg: errorMessage(b)}
 	}
 	var v struct {
 		Models []geminiModel `json:"models"`
 		Next   string        `json:"nextPageToken"`
 	}
 	if err := json.Unmarshal(b, &v); err != nil {
-		return nil, "", fmt.Errorf("%s: not a model list", u)
+		return nil, "", res.StatusCode, fmt.Errorf("%s: not a model list", u)
 	}
 	var out []Model
 	for _, r := range v.Models {
@@ -103,5 +167,5 @@ func geminiPage(ctx context.Context, u, key string, headers map[string]string) (
 		}
 		out = append(out, m)
 	}
-	return out, v.Next, nil
+	return out, v.Next, res.StatusCode, nil
 }

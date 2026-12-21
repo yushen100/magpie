@@ -76,8 +76,8 @@ function fixture(lang) {
 }
 
 const W = {
-  en: { said: "Connected · 3 models in Claude Desktop's model menu", after: "Connected · 2 models in Claude Desktop's model menu", title: "Claude Desktop's model list", restart: "quit and reopen it", last: "Its last pick", details: "Details" },
-  zh: { said: "已接入 · Claude Desktop 的模型菜单里有 3 个模型", after: "已接入 · Claude Desktop 的模型菜单里有 2 个模型", title: "Claude Desktop 的模型列表", restart: "退出重开", last: "上次的选择", details: "详情" },
+  en: { said: "3 models in Claude Desktop's model menu", after: "2 models in Claude Desktop's model menu", title: "Claude Desktop's model list", restart: "quit and reopen it", last: "Its last pick", details: "Details" },
+  zh: { said: "Claude Desktop 的模型菜单里有 3 个模型", after: "Claude Desktop 的模型菜单里有 2 个模型", title: "Claude Desktop 的模型列表", restart: "退出重开", last: "上次的选择", details: "详情" },
 };
 const cd = '.row.agent[data-id="claude-desktop"]';
 
@@ -89,6 +89,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
         const page = await browser.newPage({ viewport: where === "panel" ? { width: 420, height: 640 } : { width: 1100, height: 700 } });
         page.setDefaultTimeout(5000);
+        page.setDefaultNavigationTimeout(60000);
         const errors = [];
         page.on("pageerror", (e) => errors.push(e.message));
         const fx = fixture(lang);
@@ -104,14 +105,14 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           assert.equal(await page.locator(`${cd} .ag-start`, { hasText: w.last }).count(), 0, "the opus tier still stands as the row's model");
           menu = page.locator(`${cd} > .ag-menu`);
         } else {
-          assert.equal(await page.locator(`${cd} .ag-sum .vt`).textContent(), "DeepSeek V4.1 Flash, grok-4.6 +1");
+          assert.equal(await page.locator(`${cd} .ag-sum .vt`).textContent(), await page.evaluate(() => t("Showing {shown} / {listed} models", { shown: 3, listed: 4 })));
           await page.locator(`${cd} .ag-sum`).click();
           menu = page.locator(`${cd} .ag-open .ag-menu`);
           await page.waitForFunction((sel) => document.querySelector(sel)?.getBoundingClientRect().height > 0, `${cd} .ag-open .ag-menu`);
           assert.equal(await page.locator(`${cd} .ag-conn-said`).textContent(), w.said);
         }
         assert.equal(await menu.count(), 1, "no model button");
-        assert.equal(await menu.locator(".v").textContent(), "DeepSeek V4.1 Flash, grok-4.6 +1");
+        assert.equal(await menu.locator(".v").textContent(), await page.evaluate(() => t("Showing {shown} / {listed} models", { shown: 3, listed: 4 })));
         assert.ok((await menu.getAttribute("title")).includes(w.restart), await menu.getAttribute("title"));
 
         const y = await page.evaluate(() => scrollY);
@@ -135,7 +136,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         if (where === "panel") assert.equal(await page.locator(`${cd} .ag-sum .vt`).textContent(), "DeepSeek V4.1 Flash, grok-4.6");
         // and Kimi K3 back in
         await box.locator(".am-mr", { hasText: "Kimi K3" }).click();
-        await page.waitForFunction(() => document.querySelector(".ag-menu .v")?.textContent === "DeepSeek V4.1 Flash, grok-4.6 +1");
+        await page.waitForFunction(() => document.querySelector(".ag-menu .v")?.textContent === t("Showing {shown} / {listed} models", { shown: 3, listed: 4 }));
         await page.waitForTimeout(150);
         assert.equal(fx.posts.length, 2);
         assert.deepEqual(fx.posts.at(-1), ["relay/glm-5"]);

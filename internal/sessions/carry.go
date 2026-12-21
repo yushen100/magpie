@@ -8,9 +8,12 @@ package sessions
 // Pi session (its version-3 entries, messages, tool calls and results,
 // thinking; the model from its assistant messages, as omp names models
 // provider/id) and writes a new omp session from it, the Pi file untouched.
-// The other way doesn't work: Pi opens a file only when its first line is
-// the session header, and omp's first line is its title. Claude Code's and
-// Codex's sessions are converted for each other (carry_convert.go).
+// The other way Pi can't: it opens a file only when its first line is the
+// session header, and omp's first line is its title, so an omp session is
+// converted for Pi. Claude Code's, Codex's, OpenCode's, Grok Build's, Pi's
+// and omp's sessions are converted for each other (carry_convert.go), and
+// Raft's, Cindy's and Qoder's for them. Plain claude and claude-magpie
+// read each other's as they are (carry_claude.go).
 
 import (
 	"os"
@@ -42,20 +45,30 @@ var ompThere = func() bool {
 
 // carries are the other agents a session can be carried on in.
 func carries(s Session) []Carry {
-	if s.ReadOnly || s.WSL != "" || s.Path == "" || s.Cwd == "" {
+	if s.WSL != "" || s.Path == "" || s.Gateway {
 		return nil
 	}
-	switch s.Agent {
-	case "pi":
-		if !ompThere() {
+	// Crew can only be copied, never resumed in place. The desktop
+	// asks for a project at conversion time if Crew saved none.
+	if s.Agent == "kirocrew" {
+		if !s.crewHasPrompt {
 			return nil
 		}
-		return []Carry{{Agent: "omp", Command: inFolder(s.Cwd, "omp --fork "+argQuote(s.Path))}}
+	} else if s.ReadOnly || s.Cwd == "" {
+		return nil
 	}
-	if to := convertsTo[s.Agent]; to != "" && agentThere(to) {
-		return []Carry{{Agent: to, Convert: true}}
+	// plain claude's and claude-magpie's the same file (carry_claude.go)
+	out := claudeCarry(s)
+	// Raft's and Cindy's agents keep Pi's own files
+	if (s.Agent == "pi" || s.Agent == "raft" || s.Agent == "cindy") && ompThere() {
+		out = append(out, Carry{Agent: "omp", Command: inFolder(s.Cwd, "omp --fork "+argQuote(s.Path))})
 	}
-	return nil
+	for _, to := range convertsTo[s.Agent] {
+		if agentThere(to) {
+			out = append(out, Carry{Agent: to, Convert: true})
+		}
+	}
+	return out
 }
 
 // inFolder is a shell line running run in the folder cwd.

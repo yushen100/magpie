@@ -29,7 +29,7 @@ const crew = (on) => ({
 
 function server(lang, answers) {
   let on = false;
-  const st = () => ({ agents: [crew(on)], profiles: [], settings: { lang, theme: "light" } });
+  const st = () => ({ agents: [crew(on)], profiles: [], settings: { lang, theme: "light", guideHidden: true } });
   return async (route) => {
     const url = new URL(route.request().url());
     if (url.pathname === "/boot.js") return route.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = {lang:"${lang}",theme:"light",web:true};` });
@@ -66,6 +66,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await t.test(`${lang} at ${width}px`, async () => {
           const page = await (await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: "reduce" })).newPage();
           page.setDefaultTimeout(5000);
+          page.setDefaultNavigationTimeout(60000);
           page.on("pageerror", (e) => errors.push(e.message));
           await page.route("**/*", server(lang, [NO_HARNESS, PINNED]));
           await page.goto("http://magpie.test/?view=agents");
@@ -85,7 +86,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           await sw.click();
           await page.waitForFunction(() => document.querySelector('.row.agent[data-id="kirocrew"] .ag-conn')?.getAttribute("aria-checked") === "true", null, { timeout: 30000 });
           await page.waitForFunction(() => document.querySelector("#status")?.textContent.trim(), null, { timeout: 30000 });
-          const said = (await page.locator("#status").textContent()).trim();
+          // past a short line, the notice is kept in its Details (keshen754041 on X)
+          const more = page.locator("#status .status-act");
+          const said = await more.count() ? (await more.click(), (await page.locator('.row.agent[data-id="kirocrew"] .ag-said p').last().textContent()).trim()) : (await page.locator("#status").textContent()).trim();
           const want = await page.evaluate((n) => tNotice(n), CONNECTED);
           assert.ok(said.endsWith(want), said);
           if (lang !== "en") assert.ok(!said.includes("sessions already open") && !said.includes("magpie connected"), said);

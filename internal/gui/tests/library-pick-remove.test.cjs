@@ -11,6 +11,8 @@
 // the change refuses stays too. Chromium and WebKit, 1100px and 390px, in
 // en, zh, zh-TW, ja and de; no click moves the page, nothing runs off it
 // sideways. No backend: the API is faked here.
+// The Skills tab opens on its library's part (the Library's tabs are in
+// parts).
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -99,9 +101,19 @@ const press = async (page, loc) => {
 const reach = async (page, loc) => {
   for (let i = 0; i < 20; i++) {
     const b = await loc.boundingBox();
-    if (b && await loc.evaluate((e, [x, y]) => e.contains(document.elementFromPoint(x, y)), [b.x + b.width / 2, b.y + b.height / 2])) return;
-    await page.mouse.move(b.x + b.width / 2, Math.max(b.y - 40, 10));
-    await page.mouse.wheel(0, 120);
+    if (b && await loc.evaluate((e, [x, y]) => e.contains(document.elementFromPoint(x, y)), [b.x + b.width / 2, b.y + b.height / 2])) {
+      // the wheel's scroll has come to rest before the reader clicks
+      await page.evaluate(() => new Promise((done) => {
+        const at = () => [...document.querySelectorAll("*")].filter((e) => e.scrollTop).map((e) => e.scrollTop).join(" ");
+        let last = at(), still = 0;
+        const tick = () => { const now = at(); still = now === last ? still + 1 : 0; last = now; still >= 5 ? done() : requestAnimationFrame(tick); };
+        requestAnimationFrame(tick);
+      }));
+      return;
+    }
+    const vh = page.viewportSize().height, up = b.y + b.height / 2 < vh / 2;
+    await page.mouse.move(b.x + b.width / 2, Math.min(Math.max(up ? b.y + b.height + 20 : b.y - 40, 10), vh - 10));
+    await page.mouse.wheel(0, up ? -120 : 120);
     await page.waitForTimeout(80);
   }
   assert.fail(`${loc} is never out from under the bar`);
@@ -133,9 +145,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const state = { skills: [gh("pack-a"), gh("pack-b"), gh("pack-c"), local("keep-me"), local("notes"), local("stuck")] };
         const posts = [], errors = [];
         const ctx = await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: "reduce" });
-        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); } catch {} });
+        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); localStorage.setItem("magpie.skillPart", "library"); } catch {} });
         const page = await ctx.newPage();
         page.setDefaultTimeout(5000);
+        page.setDefaultNavigationTimeout(60000);
         page.on("pageerror", (e) => errors.push(e.message));
         page.on("dialog", (d) => { errors.push("a browser dialog: " + d.message()); d.dismiss(); });
         await page.route("**/*", server(lang, state, posts));

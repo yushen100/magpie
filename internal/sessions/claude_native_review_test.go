@@ -62,7 +62,7 @@ func TestClaudeNativeReplayAcrossReadersAndRestart(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			shard := loadCalls(file{path: path, agent: "claude", size: info.Size(), mod: info.ModTime()})
+			shard := loadCalls(file{path: path, agent: "claude", size: info.Size(), mod: modOf(info.ModTime())})
 			if shard == nil || shard.Claude != nil {
 				t.Fatal("call shard persisted block/tool maps")
 			}
@@ -119,7 +119,7 @@ func TestEvictedClaudeRevisionsReleasedAndRebuilt(t *testing.T) {
 	want := Tokens{10338, 37363, 281066, 63398, 0}
 	List(0)
 	var got Tokens
-	for _, v := range cache[path].Models {
+	for _, v := range cache[path].Models.all() {
 		got.add(v)
 	}
 	if got != want {
@@ -133,6 +133,16 @@ func TestEvictedClaudeRevisionsReleasedAndRebuilt(t *testing.T) {
 	}
 	if n != 2 {
 		t.Fatal("reopened calls counted replay", n)
+	}
+	// a poll scans a file it does not hold and leaves its window on disk
+	// (scanKeptCalls); a file read in, as a changed one is, brings it back
+	for i := 0; i < revisionFiles; i++ {
+		p := filepath.Join(filepath.Dir(path), fmt.Sprintf("larger-%d.jsonl", i))
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		readCalls(file{path: p, agent: "claude", size: info.Size(), mod: modOf(info.ModTime())})
 	}
 	mu.Lock()
 	trimSummaryRevisions(time.Now().Add(revisionIdle + time.Second))

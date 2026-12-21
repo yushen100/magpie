@@ -31,7 +31,7 @@ func TestClaudeCompactWindow(t *testing.T) {
 	path := filepath.Join(home, ".claude", "settings.json")
 	writeFile(t, path, `{}`)
 	a := claude(home)
-	compact := func() string { v, _ := edit.GetJSON(path, "env."+claudeCompactEnv); return v }
+	compact := func() string { return claudeHeld(path) }
 	must := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -105,7 +105,7 @@ func TestClaudeCompactAt(t *testing.T) {
 	path := filepath.Join(home, ".claude", "settings.json")
 	writeFile(t, path, `{}`)
 	a := claude(home)
-	compact := func() string { v, _ := edit.GetJSON(path, "env."+claudeCompactEnv); return v }
+	compact := func() string { return claudeHeld(path) }
 	must := func(err error) {
 		t.Helper()
 		if err != nil {
@@ -122,9 +122,23 @@ func TestClaudeCompactAt(t *testing.T) {
 	must(provider.SetCompactAt(400000))
 	must(a.Field("model").Set("v/big"))
 	expect("every model at 400K", "400000")
+	// the Usage page's card reads that as Long conversations, one value
+	// with the agent's settings sheet (7eleven); a provider's own is not it
+	tuned := func() TuneSetting {
+		t.Helper()
+		s, err := TuneRead(home, "claude", TuneCompact, "claude-opus-5-5")
+		must(err)
+		return s
+	}
+	if s := tuned(); s.Value != "400000" || s.Source != TuneLong || s.Locked != "" {
+		t.Fatalf("tune reads magpie's 400K as %+v", s)
+	}
 	must(provider.SetModelCompacts("v", map[string]int{"*": 600000, "flash": 200000}))
 	must(a.Sync())
 	expect("the provider's", "600000")
+	if s := tuned(); s.Locked != claudeCompactEnv || s.Value != "600000" {
+		t.Fatalf("tune reads the provider's 600K as %+v", s)
+	}
 	must(a.Field("model").Set("v/flash[1m]"))
 	expect("the model's own", "200000")
 	must(a.Field("model").Set("v/claude-opus-5-5[1m]"))
@@ -137,6 +151,23 @@ func TestClaudeCompactAt(t *testing.T) {
 	expect("full window, the model's own", "200000")
 	must(a.Field("model").Set("v/big"))
 	expect("full window", "")
+	// Claude Code's own Long conversations (molianyin4227) over every
+	// agent's Full window; Codex's own is not Claude Code's
+	must(provider.SetAgentCompact("codex", &settings.AgentCompact{At: 700000}))
+	must(a.Sync())
+	expect("codex's own", "")
+	must(provider.SetAgentCompact("claude", &settings.AgentCompact{At: 300000}))
+	must(a.Sync())
+	expect("claude's own 300K", "300000")
+	if s := tuned(); s.Value != "300000" || s.Source != TuneLong {
+		t.Fatalf("tune reads claude's own 300K as %+v", s)
+	}
+	must(a.Field("model").Set("v/flash"))
+	expect("claude's own, the model's first", "200000")
+	must(a.Field("model").Set("v/big"))
+	must(provider.SetAgentCompact("claude", nil))
+	must(a.Sync())
+	expect("back to every agent's full window", "")
 }
 
 // An auto-compact window the user set in Claude Code (autoCompactWindow,
@@ -196,6 +227,18 @@ func TestClaudeCompactYieldsToOwnSetting(t *testing.T) {
 	must(provider.SetCompactAt(400000))
 	must(a.Sync())
 	expect("typed in magpie", "400000")
+	// 272K typed is typed, not magpie's default (Brian on Discord)
+	must(provider.SetCompactAt(settings.WorkingWindow))
+	must(a.Sync())
+	expect("272K typed in magpie", "272000")
+	// emptied, magpie's default gives way again
+	must(provider.SetCompactAt(0))
+	must(a.Sync())
+	expect("magpie's default again", "")
+	// so does Claude Code's own Compact at, on its Agents page sheet
+	must(provider.SetAgentCompact("claude", &settings.AgentCompact{}))
+	must(a.Sync())
+	expect("Claude Code's own 272K", "272000")
 }
 
 // A routing group made only of Claude models runs as a Claude model does,
@@ -230,7 +273,7 @@ func TestClaudeGroupCompactWindow(t *testing.T) {
 	path := filepath.Join(home, ".claude", "settings.json")
 	writeFile(t, path, `{}`)
 	a := claude(home)
-	compact := func() string { v, _ := edit.GetJSON(path, "env."+claudeCompactEnv); return v }
+	compact := func() string { return claudeHeld(path) }
 	expect := func(what, want string) {
 		t.Helper()
 		if got := compact(); got != want {
@@ -293,7 +336,7 @@ func TestClaudeCompactWindowBedrockClaude(t *testing.T) {
 	path := filepath.Join(home, ".claude", "settings.json")
 	writeFile(t, path, `{}`)
 	a := claude(home)
-	compact := func() string { v, _ := edit.GetJSON(path, "env."+claudeCompactEnv); return v }
+	compact := func() string { return claudeHeld(path) }
 	must := func(err error) {
 		t.Helper()
 		if err != nil {

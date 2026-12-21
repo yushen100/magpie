@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -18,6 +19,7 @@ import (
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/budget"
 	"github.com/yetone/magpie/internal/catalog"
+	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/usage"
 	"github.com/yetone/magpie/internal/usageapi"
 )
@@ -348,7 +350,10 @@ func TestUsageIngestConcurrent(t *testing.T) {
 // grok-4.7 reply that reasoned, tells its answer's speed from its first
 // text; without first_text_ms it told none. A reply let go in a burst
 // tells none, whether its flow_ms says so (HeldShare) or its answer came
-// over 20 times faster than its reasoning before it (ThinkPace).
+// over 20 times faster than its reasoning before it (ThinkPace). The
+// reporter's own record, all of it 403 ms after a 4.6 s first token, now
+// tells none either (HeldWindowMs, pluviophile714 on Discord); the same
+// record after a 0.3 s first token tells its answer's.
 func TestUsageIngestTellsSpeed(t *testing.T) {
 	do := ingestServer(t)
 	repro := `{
@@ -357,13 +362,14 @@ func TestUsageIngestTellsSpeed(t *testing.T) {
 	at := time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
 	// a reply that didn't reason, its 601 tokens let go in the last 109 ms
 	// (its flow, scaled as the gateway scales it, 136 ms) of a 4 s window
+	quick := strings.NewReplacer(`"ttft_ms":4632,"first_text_ms":4700`, `"ttft_ms":232,"first_text_ms":300`, `"ms":5035`, `"ms":635`, "repro-1", "quick-1").Replace(repro)
 	burst := `{"t":"` + at + `","agent":"my-app","provider":"xai","model":"grok-4.7","rid":"burst-1","in":1000,"out":601,"ms":5035,"ttft_ms":1000,"flow_ms":136,"status":200}`
 	// the same reply, streamed as it was written
 	even := strings.Replace(strings.Replace(burst, `"flow_ms":136`, `"flow_ms":4000`, 1), "burst-1", "even-1", 1)
 	// 22 reasoning tokens over 4.4 s, then 528 answer tokens in 335 ms
 	held := `{"t":"` + at + `","agent":"my-app","provider":"xai","model":"grok-4.7","rid":"held-1","in":1000,"out":550,"reasoning":22,"ms":5035,"ttft_ms":300,"first_text_ms":4700,"status":200}`
-	c, out, b := do("127.0.0.1:5000", "["+repro+","+burst+","+even+","+held+"]")
-	if c != 200 || out.Accepted != 4 {
+	c, out, b := do("127.0.0.1:5000", "["+repro+","+quick+","+burst+","+even+","+held+"]")
+	if c != 200 || out.Accepted != 5 {
 		t.Fatal(c, b)
 	}
 
@@ -382,8 +388,9 @@ func TestUsageIngestTellsSpeed(t *testing.T) {
 		speed[row.RequestID] = [2]int64{int64(n), w}
 	}
 	want := map[string][2]int64{
-		"repro-1": {307 - 129, 5035 - 4700}, // its answer, from its first text
-		"burst-1": {0, 0},                   // held: its content came in under a quarter of its window
+		"repro-1": {0, 0},                 // held: all of it under half a second after 4.6 s
+		"quick-1": {307 - 129, 635 - 300}, // its answer, from its first text
+		"burst-1": {0, 0},                 // held: its content came in under a quarter of its window
 		"even-1":  {601, 5035 - 1000},
 		"held-1":  {0, 0}, // held: its answer came over 20 times its reasoning's pace
 	}
@@ -429,5 +436,149 @@ func TestUsageIngestTimesChecked(t *testing.T) {
 		if code, out, b := do("127.0.0.1:5000", reportedRecord(fmt.Sprintf("ok-%d", i), extra)); code != 200 || out.Accepted != 1 {
 			t.Errorf("%s: %d %s", extra, code, b)
 		}
+	}
+}
+
+// #3534 (Lemonawa): a reported call carries the model the client asked
+// for (req) and the one its vendor's reply said answered (served), and
+// the Requested and Served columns show them; a record without served
+// keeps it unknown, never filled from model. Each is a name, checked as
+// model is.
+func TestUsageIngestRequestedAndServed(t *testing.T) {
+	do := ingestServer(t)
+	both := reportedRecord("named-1", `,"req":"friendly-alias","served":"claude-opus-5-5-20261101"`)
+	none := reportedRecord("plain-1", "")
+	if c, out, b := do("127.0.0.1:5000", "["+both+","+none+"]"); c != 200 || out.Accepted != 2 {
+		t.Fatal(c, b)
+	}
+	h := lanGuard(New().Handler())
+	r := httptest.NewRequest("GET", "/v1/magpie/usage/requests?period=all&via=reported", nil)
+	r.RemoteAddr = "127.0.0.1:5000"
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	var l usageapi.Ledger
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &l) != nil {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	got := map[string][3]string{}
+	for _, row := range l.Rows {
+		got[row.RequestID] = [3]string{row.Model, row.Requested, row.Served}
+	}
+	want := map[string][3]string{
+		"named-1": {"claude-opus-5-5", "friendly-alias", "claude-opus-5-5-20261101"},
+		"plain-1": {"claude-opus-5-5", "", ""},
+	}
+	for rid, w := range want {
+		if got[rid] != w {
+			t.Errorf("%s: model, req, served %q, want %q", rid, got[rid], w)
+		}
+	}
+
+	long := strings.Repeat("m", ingestMaxText+1)
+	cases := []struct{ extra, field string }{
+		{`,"req":` + `"` + long + `"`, "req"},
+		{`,"served":` + `"` + long + `"`, "served"},
+		{`,"req":42`, "req"},
+		{`,"served":"a\u0007b"`, "served"},
+	}
+	for _, c := range cases {
+		code, out, b := do("127.0.0.1:5000", "["+reportedRecord("ok-x", "")+","+reportedRecord("bad-x", c.extra)+"]")
+		if code != 400 || out.Error == nil || out.Error.Param != c.field || out.Error.Index == nil || *out.Error.Index != 1 {
+			t.Errorf("%s: %d %s", c.extra, code, b)
+		}
+	}
+	if n := reportedLines(t); n != 2 {
+		t.Fatal("a refused batch wrote; lines:", n)
+	}
+}
+
+// An app's own history names the account and key each call went out as,
+// so the Usage page's Account filter finds it among the gateway's calls.
+// Both are labels only: the row spends nothing from that account's
+// windows, the provider's budget or any key, and a key id is never taken.
+func TestUsageIngestAccountIsALabel(t *testing.T) {
+	do := ingestServer(t)
+	now := time.Now()
+	// the gateway's own call on the account, long enough ago for its week
+	// to be reckoned from the log
+	usage.Append(usage.Record{Time: now.Add(-20 * 24 * time.Hour), Agent: "claude", Provider: "claude", ProviderAccount: "dee@example.com", Model: "claude-opus-5-5", Input: 1, Output: 1, Status: 200})
+	usage.Append(usage.Record{Time: now.Add(-24 * time.Hour), Agent: "claude", Provider: "claude", ProviderAccount: "dee@example.com", Model: "claude-opus-5-5", Input: 1, Output: 1, Status: 200})
+	reset := now.Add(3 * 24 * time.Hour)
+	qs := []provider.SubscriptionQuota{{Provider: "claude", User: "dee@example.com", Windows: []provider.QuotaWindow{
+		{Name: "7 days", Used: 40, ResetsAt: &reset, Span: 7 * 24 * time.Hour}}}}
+	holds := func() string { return fmt.Sprintf("%+v", usage.WithWindowHolds(qs, now)[0].Windows[0].Holds) }
+	before := holds()
+	if !strings.Contains(before, "Routed:{Calls:1 ") {
+		t.Fatal("the week isn't reckoned from the gateway's call:", before)
+	}
+
+	c, out, b := do("127.0.0.1:5000", reportedRecord("r-acct", `,"providerAccount":"dee@example.com","providerKeyName":"work"`))
+	if c != 200 || out.Accepted != 1 {
+		t.Fatal(c, b)
+	}
+	if c, _, b := do("127.0.0.1:5000", reportedRecord("r-id", `,"providerKeyId":"k-1"`)); c != 400 {
+		t.Fatal("a key id was taken:", c, b)
+	}
+	h := lanGuard(New().Handler())
+	r := httptest.NewRequest("GET", "/v1/magpie/usage/requests?period=all&via=reported&account=dee@example.com", nil)
+	r.RemoteAddr = "127.0.0.1:5000"
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	var l usageapi.Ledger
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &l) != nil {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if l.Total != 1 || l.Rows[0].RequestID != "r-acct" || l.Rows[0].ProviderAccount != "dee@example.com" || l.Rows[0].ProviderKeyName != "work" || l.Rows[0].ProviderKeyID != "" {
+		t.Fatalf("the account's reported rows: %d %+v", l.Total, l.Rows)
+	}
+
+	if after := holds(); after != before {
+		t.Fatalf("the reported call moved the account's week:\n%s\n%s", before, after)
+	}
+	// read first now, so the log is read, not a sum Append kept up
+	if spent, n, _ := usage.ProviderSpent("claude", now.Add(-2*time.Hour)); spent != 0 || n != 0 {
+		t.Fatalf("the reported call spent from the provider's budget: %v in %d calls", spent, n)
+	}
+	// no key: a reported line that names one, by hand, spends from it neither
+	usage.Append(usage.Record{Time: now, Agent: "my-app", Provider: "claude", ProviderAccount: "dee@example.com", ProviderKeyID: "k-1", Model: "claude-opus-5-5", Input: 5000, Output: 5000, Status: 200, RequestID: "r-hand", Source: usage.SourceReported})
+	if s := usage.KeySpent("k-1", now.Add(-time.Hour)); s != 0 {
+		t.Fatal("a reported call spent from a key:", s)
+	}
+	if after := holds(); after != before {
+		t.Fatalf("a reported call naming a key moved the account's week:\n%s\n%s", before, after)
+	}
+}
+
+// A reported call's account is a label in the served-model check too:
+// another app's rows naming a ChatGPT account never stand in the
+// account's "which model it served" numbers, which are of magpie's own
+// calls on it, so a reported call can't mark the account moved.
+func TestUsageIngestAccountNotInServedStats(t *testing.T) {
+	do := ingestServer(t)
+	resetServed := func() {
+		servedStatsMemo.Lock()
+		servedStatsMemo.at, servedStatsMemo.out = nil, nil
+		servedStatsMemo.Unlock()
+	}
+	resetServed()
+	t.Cleanup(resetServed)
+	now := time.Now()
+	usage.Append(usage.Record{Time: now.Add(-time.Hour), Agent: "codex", Provider: "codex", ProviderAccount: "own@example.com", Model: "gpt-5.5", Output: 300, Millis: 5000, Status: 200})
+	at := now.Add(-time.Hour).UTC().Format(time.RFC3339Nano)
+	var recs []string
+	for i := range 4 {
+		recs = append(recs, `{"t":"`+at+`","agent":"my-app","provider":"codex","model":"gpt-5.5","served":"gpt-5.2","in":10,"out":300,"ms":5000,"status":200,"rid":"r-served-`+strconv.Itoa(i)+`","providerAccount":"dee@example.com"}`)
+	}
+	if c, out, b := do("127.0.0.1:5000", "["+strings.Join(recs, ",")+"]"); c != 200 || out.Accepted != 4 {
+		t.Fatal(c, b)
+	}
+	res := ServedStats("codex")
+	for _, a := range res.Accounts {
+		if strings.EqualFold(a.Account, "dee@example.com") {
+			t.Fatalf("a reported call stands in the account's served-model numbers: %+v", a)
+		}
+	}
+	if len(res.Accounts) != 1 || res.Accounts[0].Account != "own@example.com" {
+		t.Fatalf("magpie's own call on its account: %+v", res.Accounts)
 	}
 }

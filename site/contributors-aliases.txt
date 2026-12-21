@@ -1,0 +1,49 @@
+# X accounts on the contributors page (usemagpie.ai/docs/contributors)
+# whose owners say a GitHub login is theirs:
+# "x-handle github-login" a line. Lines after # are comments.
+#
+# A line joins nothing by itself. At each deploy the build reads that
+# login's public GitHub profile, and the X account's credits go under
+# the login only while the profile names that X account (its X link in
+# Social accounts, or the Twitter username). A login a commit already
+# credits has its profile read anyway, so its line is the claim's record.
+#
+# A line is added on the X account owner's word and reviewed like code;
+# the proof is the profile, never the line.
+#
+# "discord:<id> github-login name…" joins a Discord account the same way:
+# its id (Copy User ID), the login, and the names that account is credited
+# under. Its credits on Discord, or on no platform, under those names go
+# under the login only while the profile's Social accounts list
+# https://discord.com/users/<id>. It is added on that Discord account's
+# word, said from it in magpie's server, which shows its id; each name is
+# checked as contributors-same.txt's are.
+ZhouYimingsjtu dreamfarer-space  # said on X, 11-28
+elis_pina LoveEcho1145           # said on X, 11-28 (their issues #6582, #6584)
+zysicyj zysicyj                  # said on X, 11-29
+biubiubiuzone biubiubiu-max      # said in #general by Discord biubiubiuzone, 12-02 (1577525183227498496); joins once the profile names the X account
+discord:952071310140387338 YangHonghang Young young02036  # said in #general, 12-01 (1577257257840681021)
+discord:757316977567203358 constare chen chen2652  # said in #general, 12-02 (1577498670377476226), as ccyin; chen2652 added 12-07: the popout of 757316977567203358 shows display name chen, username chen2652, and chen asked for it in #general (1579423490686193664); moved from ccyin to constare 12-19: chen asked in #general (1583614331499843714, the message's author is that id by its avatar URL), and constare's Social accounts list discord.com/users/757316977567203358
+discord:1090460875606982737 biubiubiu-max biubiubiuzone  # said in #general, 12-02 (1577525183227498496)
+gandli gandli                    # said in #general by Discord gandli, 12-02 (1577583853969739796)
+discord:650161150121738250 gandli gandli  # said in #general, 12-02 (1577583853969739796)
+SadApple235141 VenusLuna        # said on X, 12-02 (2128110765848826096); VenusLuna's Twitter username is SadApple235141
+lzy1eo linziyanleo              # said in #feedback by Discord lzyleo., 12-04 (1578235925601984598); the profile names x.com/lzy1eo
+discord:1532611082781458442 CaiSre CyberCaius  # said in #help, 12-03 (1577861464763535421)
+equinox0253 binam05              # said in #help by Discord equinox0253, 12-03 (1577894578848006286)
+discord:1217059448208490526 binam05 equinox0253  # said in #help, 12-03 (1577894578848006286)
+discord:326954505881255948 linziyanleo lzyleo  # said in #feedback, 12-03 (1578024337875673221); joins once the profile lists the Discord account
+discord:907146909783851049 rocona lx_78654  # said in a DM to yetone, 12-04 (1578332078783733801); joins once the profile links discord.com/users/907146909783851049 (it links /users/lx_78654 today)
+discord:1051074665000480848 MiFaZhan 歧路亡羊  # asked for by 歧路亡羊 through yetone, 12-08; the profile's Social accounts list discord.com/users/1051074665000480848 and x.com/MiFaZhan; that the id is 歧路亡羊's was not checked in Discord
+discord:1481460163977416925 Aertox aetroxxx aetrox333  # said in #general, 12-09 (1580034721767883075); the profile's Social accounts list discord.com/users/1481460163977416925 and x.com/aetr0x; the message's author is that id (its avatar URL), display name aetroxxx, username aetrox333
+discord:1259685942780887060 xiaoyumuxi xiaoyumuxi  # said in #general, 12-10 (1580474486170591283, 1580490585234473013); the profile's Social accounts list discord.com/users/1259685942780887060 and blog.csdn.net/fancyfor; the message's author is that id (its avatar URL), display name xiaoyumuxi
+discord:1469044729705664604 isdoge 小八  # said in #general, 12-10 (1580496717571166271); the profile's Social accounts list discord.com/users/1469044729705664604; the message's author is that id, Discord name 小八
+enocxzlw cxzlw                   # said on X, 2026-12-12 (2131689618596855839); the profile's Twitter username is enocxzlw
+niuniu_8964 IceCodeNew              # said on X by new_niu_ma, 12-12 (2131716407683682587): niuniu_8964 and new_niu_ma are both IceCodeNew; joins once the profile names the X account
+new_niu_ma IceCodeNew               # said on X, 12-12 (2131716407683682587); joins once the profile names the X account
+wxkwxk666 wxk66                     # said on X, 12-12, issue #9907 (wxk66 its author); joins once the profile names the X account
+UHk175F94117434 sdfsjagfdgas                # said on X, 12-14 (2132512033199607963); joins once the profile names the X account
+HeavenZhi HeavenZhi                 # said on X, 12-15 (2132681234140762280); the profile's Twitter username is HeavenZhi
+discord:1364810835544772658 HeavenZhi HeavenZhi  # said in #general, 12-15 (1582240373458079815); the profile's Social accounts list discord.com/users/1364810835544772658 and x.com/HeavenZhi; the message's author is that id (checked in the Discord client), display name HeavenZhi, username heavenzhi
+discord:729569795707502594 cxzlw cxzlw  # said in #feedback, 12-18 (1583471110891110420); the profile's Social accounts list discord.com/users/729569795707502594 and x.com/enocxzlw; the message's author is that id (its avatar URL), display name cxzlw
+discord:766845460551565354 LingyeSoul 泠夜Soul  # said in #feedback, 12-18 (1583494846784610307); the message's author is that id (its avatar URL), Discord name 泠夜Soul; joins once the profile's Social accounts list discord.com/users/766845460551565354 (none listed today)

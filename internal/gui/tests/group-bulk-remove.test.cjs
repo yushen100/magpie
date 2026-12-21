@@ -79,10 +79,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await browser.close();
       });
       page.setDefaultTimeout(5000);
+      page.setDefaultNavigationTimeout(60000);
       const errors = [], posts = [];
       page.on("pageerror", (e) => errors.push(e.message));
       await page.route("**/*", serve(lang, posts));
-      await page.goto("http://magpie.test/?view=routing");
+      // the found groups shown, not folded below the user's (group-pin-found.test.cjs)
+      await page.addInitScript(() => localStorage.setItem("magpie.routingFoundOpen", "1"));
+      await page.goto("http://magpie.test/?view=groups");
       const card = (name) => page.locator(".rt-groups .rt-group", { hasText: name });
       await card("Model M").waitFor();
 
@@ -124,7 +127,8 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await rm.click();
       await confirm.locator("button").last().click();
       await bar.waitFor({ state: "detached" });
-      assert.deepEqual(posts, [["delete", { ids: ["auto-m", "mine"] }]]);
+      // in the page's order: the user's own first, the found after them
+      assert.deepEqual(posts, [["delete", { ids: ["mine", "auto-m"] }]]);
       await card("Model M").waitFor({ state: "detached" });
       assert.equal(await card("Mine").count(), 0);
       assert.equal(await card("Model N").count(), 1);

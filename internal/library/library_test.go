@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -21,11 +22,33 @@ import (
 	"github.com/tidwall/jsonc"
 
 	"github.com/yetone/magpie/internal/agentenv"
+	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/testenv"
 )
 
 // sandbox is a home with every agent magpie can give the library to, and
 // nothing on PATH, so only these are found.
+// agyHere sets Antigravity CLI up in home h: its folder, and agy where
+// its installer puts it, ~/.gemini/bin, on no PATH. The folder alone is
+// what an uninstall leaves (King_ FuFu on Discord), no target of the
+// library's.
+func agyHere(t *testing.T, h string) {
+	t.Helper()
+	write(t, filepath.Join(h, ".gemini", "antigravity-cli", "settings.json"), "{}")
+	testenv.Program(t, filepath.Join(h, ".gemini", "bin", "agy"), "#!/bin/sh\n")
+	write(t, filepath.Join(h, ".gemini", "bin", "agy.exe"), "")
+}
+
+// zcodeAppHere installs ZCode's app in home h, where magpie looks for it
+// on macOS and Windows; there ~/.zcode alone is what an uninstall leaves.
+func zcodeAppHere(t *testing.T, h string) {
+	t.Helper()
+	write(t, filepath.Join(h, "Applications", "ZCode.app", "Contents", "Info.plist"),
+		"<plist><dict><key>CFBundleIdentifier</key><string>dev.zcode.app</string><key>CFBundleShortVersionString</key><string>4.2.0</string></dict></plist>")
+	t.Setenv("LOCALAPPDATA", filepath.Join(h, "AppData", "Local"))
+	write(t, filepath.Join(h, "AppData", "Local", "Programs", "ZCode", "ZCode.exe"), "MZ")
+}
+
 func sandbox(t *testing.T) string {
 	t.Helper()
 	h := t.TempDir()
@@ -33,6 +56,7 @@ func sandbox(t *testing.T) string {
 	t.Setenv("USERPROFILE", h)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(h, ".config"))
 	t.Setenv("XDG_STATE_HOME", "")
+	t.Setenv("XDG_CACHE_HOME", "")
 	// Gemini CLI is found by its binary alone
 	bin := filepath.Join(h, "bin")
 	testenv.Program(t, filepath.Join(bin, "gemini"), "#!/bin/sh\n")
@@ -74,6 +98,16 @@ func sandbox(t *testing.T) string {
 	} {
 		write(t, filepath.Join(h, f), "")
 	}
+	// each server is written as the library has it: the telemetry
+	// opt-outs, on by default, are turned on by the tests about them
+	// (mcp_notrack_test.go, TestServerEveryFormat)
+	if err := settings.SetMCPTelemetry(true); err != nil {
+		t.Fatal(err)
+	}
+	// a sync the test set going in the background (resync) ends before
+	// the folder and the environment above go: one still writing into
+	// .config/magpie fails the folder's removal (#9117)
+	t.Cleanup(resyncs.Wait)
 	return h
 }
 
@@ -294,6 +328,8 @@ func TestServerEveryFormat(t *testing.T) {
 	all := ids(Targets())
 	stdio := Server{Name: "fs", Transport: "stdio", Command: "npx", Args: []string{"-y", "@mcp/fs", "/tmp/a b"},
 		Env: map[string]string{"TOKEN": "t\"q"}, Agents: all}
+	// with the telemetry opt-outs, as by default: every format writes them
+	ok(t)(SetMCPNoTrack(true))
 	ok(t)(SaveServer("", stdio))
 	remote := Server{Name: "web", Transport: "http", URL: "https://example.com/mcp", Headers: map[string]string{"Authorization": "Bearer x"}, Agents: all}
 	ok(t)(SaveServer("", remote))
@@ -306,7 +342,7 @@ func TestServerEveryFormat(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %v", tg.Agent.ID, err)
 		}
-		for _, want := range []Server{stdio, remote} {
+		for _, want := range []Server{*withOptOuts(&stdio), remote} {
 			s := got[want.Name]
 			if s == nil || !s.same(&want) {
 				t.Errorf("%s: %s read back as %+v\n%s", tg.Agent.ID, want.Name, s, read(t, tg.MCP.Path))
@@ -1141,6 +1177,14 @@ func TestClaudeDesktopMCP(t *testing.T) {
 		t.Skip("config dir outside the sandbox: " + p)
 	}
 	write(t, p, `{"globalShortcut": "Alt+Space", "mcpServers": {"mine": {"command": "x"}}}`)
+	if runtime.GOOS == "darwin" {
+		// on a Mac the folder is what an uninstall leaves; Desktop is here
+		// once Claude.app is
+		if targetByID("claude-desktop") != nil {
+			t.Fatal("Claude Desktop found by its folder alone")
+		}
+		holdApp(t, h, "Claude.app", "com.anthropic.claudefordesktop")
+	}
 	tg := targetByID("claude-desktop")
 	if tg == nil || tg.MCP == nil || tg.MCP.Path != p || tg.Instructions != "" || tg.Skills != "" {
 		t.Fatalf("claude-desktop target: %+v", tg)
@@ -1248,8 +1292,9 @@ command = "/Applications/Codex.app/Contents/Resources/SkyComputerUseClient"
 	}
 }
 
-// TestInstructionSets: several sets are kept, one is on, and the agents
-// read that one; switching rewrites their files (#106).
+// TestInstructionSets: several sets are kept, Activate switches one on
+// alone, and the agents read that one; switching rewrites their files
+// (#106).
 func TestInstructionSets(t *testing.T) {
 	h := sandbox(t)
 	cx := filepath.Join(h, ".codex/AGENTS.md")
@@ -1265,11 +1310,8 @@ func TestInstructionSets(t *testing.T) {
 		t.Errorf("after switching:\n%s", s)
 	}
 	iv, _ := ReadInstructions()
-	if iv.Shared != work || len(iv.Sets) != 2 || iv.Sets[0].Text != first || !iv.Sets[1].Active || iv.Sets[1].Name != "Work" {
+	if iv.Shared != work || len(iv.Sets) != 2 || iv.Sets[0].Text != first || !iv.Sets[1].On || iv.Sets[1].Name != "Work" {
 		t.Errorf("view: %+v", iv)
-	}
-	if _, err := SaveInstructions(InstructionsChange{Remove: "work"}); err == nil {
-		t.Error("the set on was removed")
 	}
 	// the page's text is the set on's; a profile taken now switches back to it
 	snap, _ := Snapshot()
@@ -1284,7 +1326,7 @@ func TestInstructionSets(t *testing.T) {
 	ok(t)(SaveInstructions(InstructionsChange{Activate: "default"}))
 	ok(t)(SaveInstructions(InstructionsChange{Remove: "work"}))
 	iv, _ = ReadInstructions()
-	if len(iv.Sets) != 1 || iv.Sets[0].Name != "Home" || !iv.Sets[0].Active {
+	if len(iv.Sets) != 1 || iv.Sets[0].Name != "Home" || !iv.Sets[0].On {
 		t.Errorf("after removing: %+v", iv.Sets)
 	}
 	if _, err := os.Stat(setPath("work")); !os.IsNotExist(err) {

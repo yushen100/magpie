@@ -4,12 +4,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
 )
@@ -56,7 +56,7 @@ func isClaudeScience(r *http.Request) bool {
 
 // scienceSlug is a name Claude Science takes for an internal model's id
 // and leaves out of its picker (kor in its bundle).
-var scienceSlug = regexp.MustCompile(`^[a-z][a-z0-9]*(?:-[a-z0-9]+)+$`)
+var scienceSlug = lazyre.New(`^[a-z][a-z0-9]*(?:-[a-z0-9]+)+$`)
 
 // scienceName is a model's name as Claude Science is shown it: a slug's
 // first letter in upper case, which its picker keeps.
@@ -84,7 +84,7 @@ func scienceObject(e provider.Entry, name string) map[string]any {
 // picked for it (provider.CatalogFor) by its alias, named as Claude
 // Desktop's are (desktopNames), no two alike.
 func scienceModels(entries []provider.Entry) []map[string]any {
-	names := desktopNames(entries)
+	names := desktopNames(ScienceID, entries)
 	data := make([]map[string]any, 0, len(entries))
 	for i, e := range entries {
 		data = append(data, scienceObject(e, names[i]))
@@ -104,8 +104,8 @@ func sciencePickedPath() string { return filepath.Join(settings.Dir(), "claude-s
 
 // scienceTurn is the model a Claude Science request for asked is served
 // by: asked when magpie serves it, a turn's (it carries tools) noted as
-// the one picked; else the model picked last, else the first one listed
-// to it.
+// the one picked; else, for a Claude id of its own, the model picked
+// last, else the first one listed to it.
 func scienceTurn(asked string, body []byte) string {
 	sciencePicked.Lock()
 	defer sciencePicked.Unlock()
@@ -114,7 +114,9 @@ func scienceTurn(asked string, body []byte) string {
 		sciencePicked.model, sciencePicked.from = strings.TrimSpace(string(b)), path
 	}
 	picked := sciencePicked.model
-	if unserved(asked) {
+	// only a Claude id of its own: an alias from its picker that names no
+	// model now is refused with why (desktopOwnName, menuStale)
+	if unserved(asked) && desktopOwnName(asked) {
 		if picked != "" && !unserved(picked) {
 			return picked
 		}
@@ -123,7 +125,8 @@ func scienceTurn(asked string, body []byte) string {
 		}
 		return asked
 	}
-	if asked != picked && hasTools(body) {
+	// one refused (it serves no model) is no turn's model
+	if asked != picked && hasTools(body) && !unserved(asked) {
 		sciencePicked.model = asked
 		if os.MkdirAll(settings.Dir(), 0o755) == nil {
 			os.WriteFile(sciencePickedPath(), []byte(asked+"\n"), 0o600)

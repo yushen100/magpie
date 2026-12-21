@@ -51,6 +51,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         t.after(() => browser.close());
         const page = await browser.newPage({ viewport: { width, height: 800 } });
         page.setDefaultTimeout(5000);
+        page.setDefaultNavigationTimeout(60000);
         const errors = [];
         page.on("pageerror", (e) => errors.push(e.message));
         await page.route("**/*", serve(lang));
@@ -89,11 +90,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 // has each copy whole. The reporter's case first: one editor's Codex.
 const folded = {
   ide: { copies: [{ kind: "ide", since: days(1) }],
-    say: { en: "reload the editor's window", zh: "重新加载编辑器窗口", "zh-TW": "重新載入編輯器視窗", ja: "エディタのウィンドウを再読み込み", de: "Editorfenster neu laden" } },
+    say: { en: "Reload the editor's window", zh: "重新加载编辑器窗口", "zh-TW": "重新載入編輯器視窗", ja: "エディタのウィンドウを再読み込み", de: "Editorfenster neu laden" } },
   app: { copies: [{ kind: "app", since: days(1) }],
-    say: { en: "quit and reopen the Codex app", zh: "退出并重开 Codex 应用", "zh-TW": "結束並重開 Codex 應用程式", ja: "Codex アプリを終了", de: "Codex-App beenden" } },
+    say: { en: "Quit and reopen the Codex app", zh: "退出并重开 Codex 应用", "zh-TW": "結束並重開 Codex 應用程式", ja: "Codex アプリを終了", de: "Codex-App beenden" } },
   embedded: { copies: [{ kind: "embedded", app: "Agents Anywhere", since: days(1) }],
-    say: { en: "reopen Agents Anywhere", zh: "重开 Agents Anywhere", "zh-TW": "重開 Agents Anywhere", ja: "Agents Anywhere を開き直す", de: "Agents Anywhere neu öffnen" } },
+    say: { en: "Reopen Agents Anywhere", zh: "重开 Agents Anywhere", "zh-TW": "重開 Agents Anywhere", ja: "Agents Anywhere を開き直す", de: "Agents Anywhere neu öffnen" } },
   several: { copies: codex.staleCopies,
     say: { en: "3 copies of Codex", zh: "3 个运行中的 Codex", "zh-TW": "3 個執行中的 Codex", ja: "Codex 3 件", de: "3 Codex-Instanzen" } },
 };
@@ -105,6 +106,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         t.after(() => browser.close());
         const page = await browser.newPage({ viewport: { width, height: 800 } });
         page.setDefaultTimeout(5000);
+        page.setDefaultNavigationTimeout(60000);
         const errors = [];
         page.on("pageerror", (e) => errors.push(e.message));
         for (const [name, c] of Object.entries(folded)) {
@@ -155,6 +157,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         t.after(() => browser.close());
         const page = await browser.newPage({ viewport: { width, height: 800 } });
         page.setDefaultTimeout(5000);
+        page.setDefaultNavigationTimeout(60000);
         const errors = [];
         page.on("pageerror", (e) => errors.push(e.message));
         let agent = { ...codex, stale: 2, staleCopies: [{ kind: "app", since: days(3) }, { kind: "daemon", since: days(1) }] };
@@ -194,18 +197,21 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 }
 
 // the Codex app's line has a Restart of its own (the owner, 10-23): magpie
-// asks, then quits the app named by its bundle and opens it again
+// asks, then restarts only the app-server of the app named by its bundle,
+// and says its window stays (yoshi037070: a quit and open opened a new one)
 const appName = { en: "The Codex app", zh: "Codex 应用", "zh-TW": "Codex 應用", ja: "Codex アプリ", de: "Die Codex-App" };
 const cancelSays = { en: "Cancel", zh: "取消", "zh-TW": "取消", ja: "キャンセル", de: "Abbrechen" };
-const reopened = { en: "The Codex app reopened", zh: "Codex 应用已重新打开", "zh-TW": "Codex 應用已重新打開", ja: "Codex アプリを開き直しました", de: "Codex-App neu geöffnet" };
+const reopened = { en: "Codex app-server restarted", zh: "Codex 的 app-server 已重启", "zh-TW": "Codex 的 app-server 已重新啟動", ja: "Codex の app-server を再起動しました", de: "App-Server von Codex neu gestartet" };
+const windowStays = { en: "window stays", zh: "窗口保持不变", "zh-TW": "視窗保持不變", ja: "ウィンドウはそのまま", de: "Fenster bleibt offen" };
 for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium", "webkit"])) {
   for (const lang of ["en", "zh", "zh-TW", "ja", "de"]) {
     for (const width of [980, 440]) {
-      test(`${engine} ${lang} ${width}px: the app's line reopens it`, async (t) => {
+      test(`${engine} ${lang} ${width}px: the app's line restarts its app-server`, async (t) => {
         const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
         t.after(() => browser.close());
         const page = await browser.newPage({ viewport: { width, height: 800 } });
         page.setDefaultTimeout(5000);
+        page.setDefaultNavigationTimeout(60000);
         const errors = [];
         page.on("pageerror", (e) => errors.push(e.message));
         let agent = { ...codex, stale: 1, staleCopies: [{ kind: "app", bundle: "/Applications/Codex.app", since: days(3) }] };
@@ -235,6 +241,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const ask = page.locator("dialog.action-confirm[open]");
         await ask.waitFor();
         assert.ok((await ask.locator("h2").textContent()).includes(appName[lang]), await ask.locator("h2").textContent());
+        assert.ok((await ask.textContent()).includes(windowStays[lang]), await ask.textContent());
         await ask.locator("button", { hasText: cancelSays[lang] }).click();
         await ask.waitFor({ state: "detached" });
         assert.deepEqual(asked, []);

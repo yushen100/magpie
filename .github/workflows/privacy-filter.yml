@@ -1,4 +1,4 @@
-# Builds pf-serve, the program that runs Settings → Privacy's local
+# Builds pf-serve, the program that runs Settings → Privacy & Security's local
 # masking model (native/privacy-filter, internal/pii), for each system.
 # A change to it is built on every push; a pf-v* tag publishes the zips as
 # a prerelease of this repo, never Latest, whose sha256s internal/pii pins.
@@ -44,13 +44,15 @@ jobs:
       - name: build
         run: native/privacy-filter/build.sh ${{ matrix.target }} pf-serve-${{ matrix.target }}.zip
       - name: starts
-        # each program the runner can start runs to its usage line
+        # each program the runner can start runs to its usage line, and
+        # lists the GPUs it sees (none on most runners)
         if: matrix.target != 'windows-amd64' && matrix.target != 'darwin-amd64'
         run: |
           mkdir t && cd t && unzip -q ../pf-serve-${{ matrix.target }}.zip
-          for p in pf-serve pf-serve-vulkan; do
+          for p in pf-serve pf-serve-vulkan pf-serve-base; do
             [ -f "$p" ] || continue
             ./"$p" | tee out.txt; grep -q usage out.txt
+            ./"$p" --devices | tee out.txt; grep -q '^{"devices":\[' out.txt
           done
       - uses: actions/upload-artifact@v4
         with:
@@ -74,5 +76,5 @@ jobs:
           sha256sum pf-serve-*.zip | tee SHA256SUMS
           gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --prerelease --latest=false \
             --title "pf-serve $GITHUB_REF_NAME" \
-            --notes "pf-serve, which runs the local masking model of Settings → Privacy (native/privacy-filter). Not a magpie release: magpie downloads these itself, checked against the sha256s in internal/pii." \
+            --notes "pf-serve, which runs the local masking model of Settings → Privacy & Security (native/privacy-filter). Not a magpie release: magpie downloads these itself, checked against the sha256s in internal/pii." \
             pf-serve-*.zip SHA256SUMS

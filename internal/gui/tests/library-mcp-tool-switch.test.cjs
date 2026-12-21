@@ -6,7 +6,9 @@
 // agents given the server that can't leave out a single tool (toolsOff
 // unset in their view) are named under the list, never shown as following
 // the switches. In every language, both engines, a wide and a narrow window.
-// No backend: the API is faked here.
+// Opening the list leaves the row's chips and switch where they were
+// (the owner), and it goes under them. No backend: the API is faked here.
+// The MCP tab opens on its servers' part (the Library's tabs are in parts).
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -86,9 +88,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         t.after(async () => { await browser.close(); });
         const w = words[lang], sends = [];
         const ctx = await browser.newContext({ viewport: { width, height: width < 600 ? 820 : 500 } });
-        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "mcp"); } catch {} });
+        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "mcp"); localStorage.setItem("magpie.mcpPart", "servers"); } catch {} });
         const page = await ctx.newPage();
         page.setDefaultTimeout(5000);
+        page.setDefaultNavigationTimeout(60000);
         page.on("pageerror", (e) => errors.push(e.message));
         await page.route("http://magpie.test/**", server(lang, sends));
         await page.goto("http://magpie.test/");
@@ -97,8 +100,35 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const pill = page.locator('#view-library .lib-health[data-server="filesystem"]');
         await page.waitForFunction(() => document.querySelector('#view-library .lib-health[data-server="filesystem"]')?.classList.contains("has-list"));
         const list = page.locator('#view-library .lib-tools[data-server="filesystem"]');
+        // the row's chips and switch: where each is, from the row's top
+        const marks = () => page.evaluate(async () => {
+          // after the frame's layout and resize observers, as it is painted
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          const row = document.querySelector('#view-library .lib-row[data-server="filesystem"]'), who = row.querySelector(":scope > .who");
+          const r = row.getBoundingClientRect(), box = row.querySelector(":scope > .lib-tools");
+          return { list: box.hidden ? null : box.getBoundingClientRect().top - r.top, at: [...row.children].filter((c) => c !== who && c !== box && c.getClientRects().length).map((c) => {
+            const b = c.getBoundingClientRect();
+            return { cls: c.className, top: b.top - r.top, bottom: b.bottom - r.top };
+          }) };
+        });
+        const closed = await marks();
+        assert.ok(closed.at.length >= 2, "the row has its chips and switch");
+        const level = (now, why) => closed.at.forEach((c, i) => {
+          // beside the name or on a line under it, they stay put, and the
+          // list is under them
+          assert.ok(Math.abs(now.at[i].top - c.top) <= 1, `${why}: ${c.cls} moved from ${c.top} to ${now.at[i].top}`);
+          if (now.list != null) assert.ok(now.list >= now.at[i].bottom - 1, `${why}: ${c.cls} (to ${now.at[i].bottom}) is over the list (from ${now.list})`);
+        });
         await pill.click();
         await list.waitFor();
+        level(await marks(), "opened");
+        // closed again, all back where they were; then open for the rest
+        await pill.click();
+        await list.waitFor({ state: "hidden" });
+        level(await marks(), "closed again");
+        await pill.click();
+        await list.waitFor();
+        level(await marks(), "opened again");
 
         // a switch beside each tool, off for the one the library turned off
         const sw = (name) => list.locator(`.lib-switch[data-tool="${name}"]`);

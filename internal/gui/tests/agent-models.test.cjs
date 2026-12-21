@@ -8,6 +8,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { saved } = require("./agent-models-waits.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const models = () => [
@@ -75,6 +76,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
       const page = await browser.newPage({ viewport: { width: 1000, height: 700 } });
       page.setDefaultTimeout(5000);
+      page.setDefaultNavigationTimeout(60000);
       const errors = [];
       page.on("pageerror", (e) => errors.push(e.message));
       const fx = fixture(lang);
@@ -91,14 +93,14 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await row.locator(".ag-link").click();
       const entry = row.locator(".ag-exp .ag-chips .ag-quiet");
       const hidden = async () => (await row.locator(".ag-exp .ag-chips .ag-hint").allInnerTexts()).join("").trim();
-      const chips = async () => (await row.locator(".ag-chip").allInnerTexts()).map((s) => s.replace(/\s+/g, " "));
+      const chips = async () => (await row.locator(".ag-chip").allInnerTexts()).map((s) => s.replace(/\s+/g, " ").trim());
       await entry.waitFor();
       // the row has slid open (its slide is agent-expand-steady's)
       await page.waitForFunction(() => document.getAnimations().length === 0);
       assert.equal(await hidden(), w.entry);
       assert.deepEqual(await chips(), ["Routing groups 1", "OpenAI 6", "OpenRouter 1"].map((c) => lang === "zh" ? c.replace("Routing groups", "路由组") : c));
       // the line under the name counts them too
-      assert.match(await row.locator(".who .ag-st-t").innerText(), /^(Connected|已接入) · (8 models|.* 里有 8 个模型)/);
+      assert.match(await row.locator(".who .ag-st-t").innerText(), /^(8 models|.* 里有 8 个模型)/);
 
       const scroll = () => page.evaluate(() => [scrollY, document.scrollingElement.scrollTop, $("#view-agents").scrollTop]);
       const was = await scroll();
@@ -134,7 +136,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.waitForFunction(() => document.querySelector(".ag-chips .ag-hint")?.innerText.includes("24"));
       assert.equal(await hidden(), w.after);
       assert.equal((await chips())[1], "OpenAI 5");
-      await page.waitForTimeout(150);
+      await saved(page);
       assert.equal(fx.posts.length, 1);
       assert(fx.posts[0].includes("openai/o4-mini") && fx.posts[0].includes("openrouter/m5"), "the whole list goes");
       assert.equal(await mini.locator(".ck svg").count(), 0);
@@ -143,8 +145,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
       // a search opens a folded group to what it finds
       const q = pop.locator(".am-search input");
-      await q.fill("router model 7");
-      assert.equal(await pop.locator(".am-mr").count(), 1);
+      // each word found, in any order (#9274): Router Model 17 has a 7 too
+      for (const w of ["router model 7", "7 router model"]) {
+        await q.fill(w);
+        assert.deepEqual(await pop.locator(".am-mr .n").allInnerTexts(), ["Router Model 7", "Router Model 17"]);
+      }
       await q.fill("");
 
       // "Shown": only those shown, one turned off there stays till it changes
@@ -157,7 +162,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const gh = pop.locator(".am-gh").nth(2);
       assert.equal(await gh.locator(".am-all").evaluate((e) => getComputedStyle(e).opacity), "0");
       await gh.hover();
-      await page.waitForTimeout(250);
+      await page.waitForFunction((e) => getComputedStyle(e).opacity === "1", await gh.locator(".am-all").elementHandle());
       assert.equal(await gh.locator(".am-all").evaluate((e) => getComputedStyle(e).opacity), "1");
       assert.equal(await gh.locator(".am-all").innerText(), w.showAll);
 
@@ -166,13 +171,14 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const hideAll = pop.locator(".am-hide"), showAll = pop.locator(".am-reset:not(.am-hide)");
       assert.equal(await hideAll.innerText(), w.hideAll);
       assert.equal(await showAll.innerText(), w.showAll);
+      await saved(page);
       const sent = fx.posts.length;
       await hideAll.click();
-      await page.waitForTimeout(150);
+      await saved(page);
       assert.equal(fx.posts.length, sent, "a first click changes nothing");
       assert.match(await hideAll.innerText(), w.armHide);
       await hideAll.click();
-      await page.waitForTimeout(150);
+      await saved(page);
       assert.equal(await hideAll.innerText(), w.hideAll);
       assert.equal(fx.posts.at(-1).length, 30);
       assert(!fx.posts.at(-1).includes("openai/gpt-5.5"));
@@ -182,11 +188,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
 
       // back to all shown, at a second click too
       await showAll.click();
-      await page.waitForTimeout(150);
       assert.equal(await showAll.innerText(), w.armShow);
       assert.equal(await hidden(), w.one, "a first click changes nothing");
       await showAll.click();
-      await page.waitForTimeout(150);
+      await saved(page);
       assert.deepEqual(fx.posts.at(-1), []);
       assert.equal(await hidden(), w.all);
       assert(await showAll.isDisabled());
@@ -208,7 +213,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await hideAll.click();
       assert.match(await hideAll.innerText(), w.armHide);
       await pop.locator(".am-mr", { hasText: "Router model 7" }).click();
-      await page.waitForTimeout(150);
+      await saved(page);
       assert.equal(await rail.nth(3).locator(".c").innerText(), "23/24", "the rail counts what's shown");
       assert.equal(await hideAll.innerText(), w.hideAll, "a click in the list takes back the first one");
       assert.equal(fx.posts.length, before + 1, "only the row's own change");

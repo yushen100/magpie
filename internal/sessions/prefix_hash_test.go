@@ -6,12 +6,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 )
 
-// oldPrefixHash is prefixHash as it was, through io.CopyN: a stored hash
-// must still match after the change, or every cache is read again.
+// oldPrefixHash is prefixHash as it was, through io.CopyN and written in
+// full: a stored hash must still match after the change, or every cache
+// is read again.
 func oldPrefixHash(path string, n int64) string {
 	f, err := os.Open(path)
 	if err != nil {
@@ -45,13 +45,13 @@ func TestPrefixHashUnchangedAndUnbuffered(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, n := range []int64{0, 1, 4095, 4096, 65535, 65536, 65537, 1 << 20, 3 << 20} {
-		if got, want := prefixHash(path, n), oldPrefixHash(path, n); got != want || got == "" {
+		if got, want := prefixHash(path, n), parseDigest(oldPrefixHash(path, n)); got != want || got == (digest{}) {
 			t.Fatalf("n=%d: %q, was %q", n, got, want)
 		}
 	}
 	// Past the file's end is unknown, as it was.
 	for _, n := range []int64{3<<20 + 1, 4 << 20} {
-		if got := prefixHash(path, n); got != "" {
+		if got := prefixHash(path, n); got != (digest{}) {
 			t.Fatalf("n=%d past the end: %q", n, got)
 		}
 		if old := oldPrefixHash(path, n); old != "" {
@@ -59,18 +59,9 @@ func TestPrefixHashUnchangedAndUnbuffered(t *testing.T) {
 		}
 	}
 
-	prefixHash(path, 1<<20)
-	var a, z runtime.MemStats
-	runtime.GC()
-	runtime.ReadMemStats(&a)
-	const runs = 50
-	for i := 0; i < runs; i++ {
-		prefixHash(path, 1<<20)
-	}
-	runtime.ReadMemStats(&z)
 	// io.CopyN's buffers came to 65 KB a call. Under -race the pool drops
 	// some of what it is given (13 KB a call), so the bar sits between.
-	if per := (z.TotalAlloc - a.TotalAlloc) / runs; per > 24<<10 {
+	if per := allocated(50, func() { prefixHash(path, 1<<20) }); per > 24<<10 {
 		t.Fatalf("hashing a long log allocated %d KB", per>>10)
 	}
 }

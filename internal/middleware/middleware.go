@@ -1,7 +1,8 @@
 // Package middleware runs the gateway middleware plugins declare: a
-// module with onRequest, onProvider, onEvent and onResponse hooks that the
-// gateway calls on every request an agent sends it, each provider it tries
-// the request on, every event of the reply's stream and every whole reply.
+// module with onRequest, onAccount, onProvider, onEvent and onResponse
+// hooks that the gateway calls on every request an agent sends it, each
+// account and provider it tries the request on, every event of the reply's
+// stream and every whole reply.
 //
 // It runs in the gateway's own process, in moejs, a JavaScript engine
 // written in Go: a hook on one streamed event costs about a microsecond,
@@ -16,7 +17,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -24,18 +24,42 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Calcium-Ion/moejs"
+	"github.com/MoeForge/moejs"
 	"github.com/yetone/magpie/internal/filememo"
 	"github.com/yetone/magpie/internal/jsmod"
 	"github.com/yetone/magpie/internal/plugin"
 )
 
 // How long a hook may run before it is stopped and its input kept as it
-// was: a request or a whole reply, and one event of a stream.
+// was. They are wall-clock, so they are far past what a hook takes: on a
+// busy machine a hook waits for a CPU as well as running, and one cut
+// short sends the request as the agent wrote it. A middleware that
+// rewrites the prompt then breaks the vendor's prompt cache for that turn,
+// so every hook that ran out under load was a cache miss (ZoeCats on
+// Discord: plugins failing under high CPU, cache hits to 0%). Measured on
+// Windows (32 threads, 64 busy processes), history-trim on a 6 MB body
+// took 118ms median and 1.4s at most; idle, 74ms and 111ms. A hook that
+// does run out sits out the rest of its request (Run.out), so a stuck one
+// costs a request one limit, not one per try or event.
+//
+// requestLimit is for the hooks that decide what is sent and to whom:
+// onRequest and onProvider shape the body that goes upstream, and
+// onAccount which account it goes to. A request would rather wait than
+// miss the cache: one of these cut short changes the prompt's prefix or
+// the account whose cache it is (and an onAccount cut short also leaves
+// its middleware's onProvider out of the request), so a missed turn is
+// paid in full input tokens. loadLimit is as long, as a runtime is loaded
+// on the request's path whenever the middleware's pool has none ready
+// (concurrent requests, or a GC that emptied it), and a load cut short
+// fails those hooks open the same way. responseLimit (a whole reply) and
+// eventLimit (one event of a stream) change only what the agent is given
+// back, never the prefix the vendor has cached, and hold the reply while
+// they run.
 var (
-	requestLimit = 250 * time.Millisecond
-	eventLimit   = 50 * time.Millisecond
-	loadLimit    = time.Second
+	requestLimit  = 15 * time.Second
+	responseLimit = 5 * time.Second
+	eventLimit    = time.Second
+	loadLimit     = 15 * time.Second
 )
 
 var errTimeout = errors.New("took too long")
@@ -46,10 +70,12 @@ type mw struct {
 	mod        *moejs.Module
 	onReq      moejs.Hook
 	onProv     moejs.Hook
+	onAcct     moejs.Hook
 	onEv       moejs.Hook
 	onResp     moejs.Hook
 	hasReq     bool
 	hasProv    bool
+	hasAcct    bool
 	hasEv      bool
 	hasResp    bool
 	// events are the stream events onEvent is called for, by name; nil
@@ -75,8 +101,8 @@ type set struct {
 	stamp string
 	list  []*mw
 	errs  map[string]string // by spec: why it didn't load
-	// hooked: some module of list has onRequest, onProvider, onEvent or
-	// onResponse
+	// hooked: some module of list has onRequest, onAccount, onProvider,
+	// onEvent or onResponse
 	hooked      bool
 	droppedSaid atomic.Int64
 }
@@ -146,7 +172,7 @@ func stamp() string {
 	b.WriteString(plugin.ListStamp())
 	for _, f := range middlewares() {
 		b.WriteString("|" + f.file)
-		if fi, err := os.Stat(f.file); err == nil {
+		if fi, err := plugin.StatAt(plugin.Target(f.e.Spec), f.file); err == nil {
 			fmt.Fprint(&b, ":", fi.ModTime().UnixNano(), ":", fi.Size())
 		}
 	}
@@ -163,7 +189,7 @@ func load(st string) *set {
 			continue
 		}
 		s.list = append(s.list, m)
-		s.hooked = s.hooked || m.hasReq || m.hasProv || m.hasEv || m.hasResp
+		s.hooked = s.hooked || m.hasReq || m.hasAcct || m.hasProv || m.hasEv || m.hasResp
 	}
 	return s
 }
@@ -176,7 +202,11 @@ func compile(e plugin.Entry, file string) (*mw, error) {
 	if t := plugin.Target(e.Spec); t != file {
 		root = t
 	}
-	mod, err := jsmod.Compile(root, file, "a middleware")
+	// through plugin.OnPath: a plugin of the user's own whose files
+	// can't be read now keeps the module last compiled from them
+	mod, err := plugin.OnPath(plugin.Target(e.Spec), "middleware:"+file, func() (*moejs.Module, error) {
+		return jsmod.Compile(root, file, "a middleware")
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -193,13 +223,14 @@ func compile(e plugin.Entry, file string) (*mw, error) {
 	}
 	m.onReq, m.hasReq = in.hook("onRequest")
 	m.onProv, m.hasProv = in.hook("onProvider")
+	m.onAcct, m.hasAcct = in.hook("onAccount")
 	m.onEv, m.hasEv = in.hook("onEvent")
 	m.onResp, m.hasResp = in.hook("onResponse")
 	if err := m.discover(in); err != nil {
 		return nil, err
 	}
-	if !m.hasReq && !m.hasProv && !m.hasEv && !m.hasResp && len(m.strats) == 0 && !m.hasUse {
-		return nil, errors.New("exports none of onRequest, onProvider, onEvent, onResponse, strategies and onUsage")
+	if !m.hasReq && !m.hasAcct && !m.hasProv && !m.hasEv && !m.hasResp && len(m.strats) == 0 && !m.hasUse {
+		return nil, errors.New("exports none of onRequest, onAccount, onProvider, onEvent, onResponse, strategies and onUsage")
 	}
 	if names, ok := in.strings("events"); ok {
 		m.events = map[string]bool{}
@@ -219,18 +250,30 @@ type inst struct {
 	mu    sync.Mutex
 	armed bool // a call is running, which the timer may stop
 	fired bool
-	run   *Run // the request it serves
+	// done is closed by the timer's func once it has said whether it
+	// fired; disarm waits on it, so no interrupt outlives the call its
+	// timer was set for (#3742)
+	done chan struct{}
+	run  *Run // the request it serves
 }
+
+// afterFunc is time.AfterFunc; a test holds the func it runs.
+var afterFunc = time.AfterFunc
 
 func (m *mw) newInst() (*inst, error) {
 	in := &inst{m: m, rt: moejs.NewRuntime(moejs.Options{})}
-	in.timer = time.AfterFunc(time.Hour, func() {
+	in.timer = afterFunc(time.Hour, func() {
 		in.mu.Lock()
 		if in.armed {
 			in.fired = true
 			in.rt.Interrupt(errTimeout)
 		}
+		done := in.done // the func the timer runs closes it, once it has
+		// said whether it fired: disarm waits on it (#3742)
 		in.mu.Unlock()
+		if done != nil {
+			close(done)
+		}
 	})
 	in.timer.Stop()
 	if err := in.rt.SetGlobal("console", in.console()); err != nil {
@@ -263,17 +306,25 @@ func (m *mw) put(in *inst) {
 func (in *inst) arm(d time.Duration) {
 	in.mu.Lock()
 	in.armed, in.fired = true, false
+	in.done = make(chan struct{})
 	in.mu.Unlock()
 	in.timer.Reset(d)
 }
 
-// disarm ends what arm began, and says whether the timer stopped it.
+// disarm ends what arm began, and says whether the timer stopped it. The
+// timer's func can be on its way to Interrupt as the call it was set for
+// ends, and Stop doesn't wait for it; an interrupt that lands then would
+// stop the runtime's next call, which had its own time left (#3742). So
+// disarm waits for the func once Stop says it has begun, then clears the
+// interrupt it gave.
 func (in *inst) disarm() bool {
+	if !in.timer.Stop() {
+		<-in.done
+	}
 	in.mu.Lock()
 	in.armed = false
 	fired := in.fired
 	in.mu.Unlock()
-	in.timer.Stop()
 	if fired {
 		in.rt.ClearInterrupt()
 	}
@@ -451,7 +502,7 @@ func States() map[string]State {
 		for _, h := range []struct {
 			ok   bool
 			name string
-		}{{m.hasReq, "onRequest"}, {m.hasProv, "onProvider"}, {m.hasEv, "onEvent"}, {m.hasResp, "onResponse"}} {
+		}{{m.hasReq, "onRequest"}, {m.hasAcct, "onAccount"}, {m.hasProv, "onProvider"}, {m.hasEv, "onEvent"}, {m.hasResp, "onResponse"}} {
 			if h.ok {
 				st.Hooks = append(st.Hooks, h.name)
 			}

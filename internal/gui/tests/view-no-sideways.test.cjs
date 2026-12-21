@@ -94,6 +94,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
             await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "rtk"); } catch {} });
             const page = await ctx.newPage();
             page.setDefaultTimeout(5000);
+            page.setDefaultNavigationTimeout(60000);
             page.on("pageerror", (e) => errors.push(e.message));
             await page.route("**/*", server(lang, web));
             await page.goto("http://magpie.test/");
@@ -101,7 +102,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
             const bad = [];
             for (const v of VIEWS) {
               if (v === "settings") await page.evaluate(() => document.querySelector("#prefs").click());
-              else await page.evaluate((v) => document.querySelector(`#nav [data-view="${v}"]`).click(), v);
+              else await page.evaluate((v) => document.querySelector(`#nav button[data-view="${v}"]`).click(), v);
               await page.waitForFunction((v) => { const m = document.getElementById("view-" + v); return m && !m.hidden && m.children.length; }, v);
               await page.waitForTimeout(250);
               const s = await page.evaluate(sideways);

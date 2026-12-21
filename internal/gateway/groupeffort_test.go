@@ -77,7 +77,9 @@ func TestFixedMemberEffort(t *testing.T) {
 	if sent := sentBody(t, b); !strings.Contains(out, "from kb") || sent["model"] != "big" || sent["reasoning_effort"] != "medium" {
 		t.Fatalf("fallback sent %v (%s)", sent, out)
 	}
-	if len(r.Tries) != 2 || r.Tries[0].Fixed != "low" || r.Tries[1].Fixed != "" || r.Tries[1].Effort != "medium" {
+	// the conversation was kept on a for its cache, so a's 500 is asked
+	// of it once more before it moves (keptAgain)
+	if len(r.Tries) != 3 || !r.Tries[0].Kept || r.Tries[0].Fixed != "low" || r.Tries[1].Fixed != "low" || r.Tries[2].Fixed != "" || r.Tries[2].Effort != "medium" {
 		t.Fatalf("fallback traced %+v", r.Tries)
 	}
 }
@@ -298,5 +300,164 @@ func TestGroupUltra(t *testing.T) {
 	live("b", catalog.Model{ID: "big", Efforts: all})
 	if got := levels(); !slices.Equal(got, all) {
 		t.Fatalf("group levels without an ultra %v", got)
+	}
+}
+
+// A member given several levels ("a/small:low+high", Garydesu on X)
+// follows the agent among them: the agent's level when the member has it,
+// else the nearest of them; no reasoning when the agent asks for none.
+// The vendor is asked for the model's own id, and the group lists the
+// member's levels as its own.
+func TestMemberSeveralLevelsFollowAgent(t *testing.T) {
+	s, a, _ := ruled(t)
+	if err := provider.SetModelEfforts("a/small", []string{"low", "medium", "high", "xhigh"}); err != nil {
+		t.Fatal(err)
+	}
+	setMembers(t, []string{"a/small:low+xhigh", "b/big"})
+	for _, c := range []struct{ asked, want string }{
+		{"low", "low"},
+		{"xhigh", "xhigh"},
+		{"high", "xhigh"}, // the nearest of the member's
+		{"minimal", "low"},
+		{"", ""}, // asked for no reasoning: none given
+	} {
+		extra := ""
+		if c.asked != "" {
+			extra = `,"reasoning_effort":"` + c.asked + `"`
+		}
+		out, r := postOK(t, s, "", chat("hi", nil, 0, extra))
+		sent := sentBody(t, a)
+		got, _ := sent["reasoning_effort"].(string)
+		if !strings.Contains(out, "from ka") || sent["model"] != "small" || got != c.want {
+			t.Fatalf("asked %q: sent %v (%s)", c.asked, sent, out)
+		}
+		if len(r.Tries) != 1 || r.Tries[0].Fixed != "" || r.Tries[0].Effort != c.want {
+			t.Fatalf("asked %q: traced %+v", c.asked, r.Tries)
+		}
+		if r.Group == nil || r.Group.Members[0] != "a/small:low+xhigh" {
+			t.Fatalf("group %+v", r.Group)
+		}
+	}
+	// what agents are offered: the member's own levels, within those
+	// b/big has in common with them
+	if err := provider.SetModelEfforts("b/big", []string{"low", "medium", "high", "xhigh"}); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/v1/models", nil))
+	var list struct {
+		Data []struct {
+			ID     string `json:"id"`
+			Levels []struct {
+				Effort string `json:"effort"`
+			} `json:"supported_reasoning_levels"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatalf("%v: %s", err, rec.Body)
+	}
+	var got []string
+	for _, m := range list.Data {
+		if m.ID == "group/r" {
+			for _, l := range m.Levels {
+				got = append(got, l.Effort)
+			}
+		}
+	}
+	if !slices.Equal(got, []string{"low", "xhigh"}) {
+		t.Fatalf("group offers %v, want low and xhigh", got)
+	}
+}
+
+// Codex's Persistent mode (持续模式), asked of a routing group (YUZZ and
+// caowuli on Discord: GPT-6.3 Astra through magpie had no Persistent in
+// Codex): the group offers it when a member's vendor lists it, as a
+// ChatGPT account's gpt-6.3-astra does, after the levels the members
+// share. Codex sends it as reasoning effort "disabled"; a member without
+// it is sent the most it has instead, and one whose levels aren't known
+// high. No member listing it: no Persistent.
+func TestGroupPersistent(t *testing.T) {
+	s, _, b := ruled(t)
+	all := []string{"low", "medium", "high", "xhigh", "max"}
+	live := func(id string, m catalog.Model) {
+		t.Helper()
+		p, err := provider.Find(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := catalog.SaveLive(id, p.Chat, []catalog.Model{m}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	levels := func() []string {
+		t.Helper()
+		for _, e := range provider.Catalog() {
+			if e.ID == "group/r" {
+				return e.Efforts
+			}
+		}
+		t.Fatal("group/r not listed")
+		return nil
+	}
+	live("a", catalog.Model{ID: "small", Efforts: append(slices.Clone(all), "ultra", "persistent")})
+	live("b", catalog.Model{ID: "big", Efforts: all})
+	if got := levels(); !slices.Equal(got, append(slices.Clone(all), "ultra", "persistent")) {
+		t.Fatalf("group levels %v", got)
+	}
+	setMembers(t, []string{"b/big"})
+	code, out := postTo(t, s, "/v1/responses", `{"model":"group/r","stream":false,"reasoning":{"effort":"disabled"},"input":"hi"}`)
+	if code != 200 {
+		t.Fatalf("%d %s", code, out)
+	}
+	if sent := sentBody(t, b); sent["reasoning_effort"] != "max" {
+		t.Errorf("persistent to b/big: sent %v", sent["reasoning_effort"])
+	}
+	live("b", catalog.Model{ID: "big", Efforts: []string{"low", "medium", "high"}})
+	postTo(t, s, "/v1/responses", `{"model":"group/r","stream":false,"reasoning":{"effort":"disabled"},"input":"hi"}`)
+	if sent := sentBody(t, b); sent["reasoning_effort"] != "high" {
+		t.Errorf("persistent to b/big up to high: sent %v", sent["reasoning_effort"])
+	}
+	// a level other than Persistent goes as it did
+	postTo(t, s, "/v1/responses", `{"model":"group/r","stream":false,"reasoning":{"effort":"medium"},"input":"hi"}`)
+	if sent := sentBody(t, b); sent["reasoning_effort"] != "medium" {
+		t.Errorf("medium to b/big: sent %v", sent["reasoning_effort"])
+	}
+	setMembers(t, []string{"a/small", "b/big"})
+	live("a", catalog.Model{ID: "small", Efforts: append(slices.Clone(all), "ultra")})
+	live("b", catalog.Model{ID: "big", Efforts: all})
+	if got := levels(); slices.Contains(got, "persistent") {
+		t.Fatalf("group levels with no member listing persistent %v", got)
+	}
+}
+
+// persistentFor: Persistent, as Codex sends it ("disabled", in the body or
+// in the thread's last configuration_update), goes to a member without it
+// at the most it has below Ultra, high when its levels aren't known; to a
+// member that lists it, and any other level or API, as it is.
+func TestPersistentFor(t *testing.T) {
+	body := func(e string) []byte { return []byte(`{"reasoning":{"effort":"` + e + `"},"input":"hi"}`) }
+	upToUltra := []string{"low", "medium", "high", "xhigh", "max", "ultra"}
+	for _, c := range []struct {
+		proto  provider.Protocol
+		body   []byte
+		levels []string
+		want   string
+	}{
+		{provider.Responses, body("disabled"), upToUltra, "max"},
+		{provider.Responses, body("persistent"), upToUltra, "max"},
+		{provider.Responses, body("disabled"), []string{"low", "medium", "high", "xhigh"}, "xhigh"},
+		{provider.Responses, body("disabled"), nil, "high"},
+		{provider.Responses, body("disabled"), append(slices.Clone(upToUltra), "persistent"), "disabled"},
+		{provider.Responses, body("xhigh"), upToUltra, "xhigh"},
+		{provider.Chat, []byte(`{"reasoning_effort":"disabled"}`), upToUltra, "disabled"},
+	} {
+		got := agentEffort(c.proto, persistentFor(c.proto, c.body, c.levels))
+		if got != c.want {
+			t.Errorf("%s %s %v: %q, want %q", c.proto, c.body, c.levels, got, c.want)
+		}
+	}
+	updated := []byte(`{"reasoning":{"effort":"medium"},"input":[{"type":"configuration_update","reasoning":{"effort":"disabled"}}]}`)
+	if got := effortUpdated(persistentFor(provider.Responses, updated, upToUltra)); got != "max" {
+		t.Errorf("configuration_update: %q", got)
 	}
 }

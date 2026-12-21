@@ -11,6 +11,12 @@ semantic change description, and review rules.
 
 Write and review changes against the [code standards](docs/code-standards.md).
 
+## Translations
+
+Before adding or changing a string the user sees, read
+[translating](docs/translating.md): where each language's words live,
+what checks them, and the Korean glossary.
+
 ## Community PRs
 
 Before reviewing a community PR, read [contributors](docs/contributors.md):
@@ -31,6 +37,7 @@ the same job:
 
 | Subscription | id | Plugin (npm) | Mover |
 | --- | --- | --- | --- |
+| Antigravity | `antigravity` | `@magpie-community/opencode-antigravity-auth` | `internal/provider/migrate_antigravity.go` |
 | Command Code | `commandcode-plan` | `@magpie-community/opencode-commandcode-auth` | `internal/provider/migrate_side.go` |
 | Cursor | `cursor` | `@magpie-community/opencode-cursor-auth` | `internal/provider/migrate_side.go` |
 | Devin | `devin` | `@magpie-community/opencode-devin-auth` | `internal/provider/migrate_side.go` |
@@ -76,8 +83,33 @@ Two cases decide it:
   nothing; a line over the Providers list says so, with why and a Move
   (`providers.unmoved`, `unmovedLine` in app.js). With no row of its own,
   the Add sheet leaves it to the Plugins page (`unusedSub`). Every
-  subscription in the table above is retired (10-17); gates ask
-  `provider.PluginServes(id)` (moved or retired).
+  subscription in the table above is retired (10-17; Antigravity 11-15);
+  gates ask `provider.PluginServes(id)` (moved or retired). Gemini CLI
+  (`gemini`) and the agy agent stay built in.
+- **Antigravity's plugin is withdrawn for anyone new** (the owner, 11-15:
+  正在使用的继续正常，加个提示，新用户不让下载): Google bans accounts it
+  sees on Code Assist through Antigravity's own client. The built-in's code
+  is still in the tree, but `googleLogins` lists nothing once the plugin
+  serves it, so it asks Google for nothing; the mover reads
+  `googleSavedLogins`. The plugin (0.2.1, the mover's min) serves as
+  before for whoever has it, and the Providers page tells them the risk
+  and points to Antigravity (agy TUI),
+  `@magpie-community/opencode-agy-tui-auth`, the only plugin magpie
+  suggests for Antigravity (the owner, 12-11; `withdrawn` in
+  `/api/providers`). Antigravity (local agy CLI),
+  `@magpie-community/opencode-agy-cli-auth`, isn't on npm: it is held
+  back (`plugin.HeldBack`), so Discover lists it and Add installs it only
+  for a user who has it listed, and the withdrawn plugin's accounts move
+  into an agy-cli the user has, never one installed for the move
+  (`provider.MoveToAgy`). `internal/plugin/testdata/npm_published.txt`
+  lists the packages npm has, and the guard tests fail on a package
+  magpie names that isn't there. `plugin.Add` turns it away
+  for anyone who doesn't have it listed (`plugin.RefuseWithdrawn`); the
+  mover installs it for the user's own accounts under
+  `plugin.KeepWithdrawn`, and it left the registry. Don't offer it to
+  anyone new. The built-in route's tests serve it again through
+  `provider.AntigravityBuiltinForTest()` until its code is taken out
+  (#6723).
 
 The plugin does everything: sign-in, refresh, models, requests, usage and
 errors. It runs in the plugin host (`internal/plugin`). The built-ins'
@@ -97,7 +129,8 @@ plugin:
    (`packages/<name>`, provider id = the built-in's id; checked out locally
    at `~/workspace/projects/magpie-commuity-plugins`). Publish a new version.
 3. Raise the mover's `min` to that version. `keepMovedCurrent` then updates
-   every moved user's plugin.
+   every moved user's plugin. Replace the comment beside `min` with what
+   that version brings; don't prepend to the old one.
 
 This magpie-side code still runs for moved subscriptions:
 

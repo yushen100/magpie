@@ -119,10 +119,12 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const posts = [], errors = [];
         const ctx = await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: "reduce" });
         // the tab the page opens on: MCP servers, then Hooks after a reload (at
-        // 1100px the tabs are in the side bar)
-        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", sessionStorage.getItem("tab") || "mcp"); } catch {} });
+        // 1100px the tabs are in the side bar); MCP on its servers part, not
+        // the router part it opens on
+        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", sessionStorage.getItem("tab") || "mcp"); localStorage.setItem("magpie.mcpPart", "servers"); } catch {} });
         const page = await ctx.newPage();
         page.setDefaultTimeout(5000);
+        page.setDefaultNavigationTimeout(60000);
         page.on("pageerror", (e) => errors.push(e.message));
         page.on("dialog", (d) => { errors.push("a browser dialog: " + d.message()); d.dismiss(); });
         await page.route("**/*", server(lang, state, posts));

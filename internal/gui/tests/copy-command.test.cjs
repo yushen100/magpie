@@ -48,6 +48,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const page = await (await browser.newContext({ viewport: { width: 900, height: 800 }, reducedMotion: "reduce" })).newPage();
       t.after(() => browser.close());
       page.setDefaultTimeout(5000);
+      page.setDefaultNavigationTimeout(60000);
       // a page over plain http from another computer: no clipboard API, and
       // the copy command is noted with what was selected when it ran
       await page.addInitScript(() => {
@@ -66,7 +67,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.goto("http://magpie.test/?view=providers");
       await page.locator("#addProvider").click();
       const sheet = page.locator("#addSheet");
-      await sheet.locator('.tile[data-pick="Factory"]').click();
+      await sheet.locator('.tile[data-pick="Factory"] .n').click();
       const box = sheet.locator(".signing");
       await box.locator("button", { hasText: w.anyway }).click();
       const cp = box.locator(".signlink button.copy");

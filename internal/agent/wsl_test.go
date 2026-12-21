@@ -182,12 +182,25 @@ func TestWSLAgentsElsewhere(t *testing.T) {
 // whose files were opened.
 func fakeWSL(t *testing.T, installed, running string, probes, roots map[string]string) (asked, opened *[]string) {
 	t.Helper()
+	// the fake stands in for wsl.exe, so there is WSL to look in: the
+	// stand-in and classifier paths of a request are gated on wslLooks
+	// (#4872) and must run here as they do on Windows
+	on := wslOn
+	wslOn = true
 	run, root := wslRun, wslRoot
+	// a refresh an earlier test left running in the background would
+	// write its listing over the reset (#10083): it is waited for, and
+	// the reset is made under the locks a refresh takes
 	reset := func() {
+		wslSettle()
+		wslRefreshMu.Lock()
+		defer wslRefreshMu.Unlock()
+		wsl.Lock()
+		defer wsl.Unlock()
 		wsl.seen, wsl.at, wsl.runAt, wsl.names, wsl.running, wsl.dirty = nil, time.Time{}, time.Time{}, nil, nil, false
 		wsl.runOK = false
 	}
-	t.Cleanup(func() { wslRun, wslRoot = run, root; reset() })
+	t.Cleanup(func() { wslRun, wslRoot, wslOn = run, root, on; reset() })
 	reset()
 	asked, opened = &[]string{}, &[]string{}
 	wslRun = func(_ time.Duration, args ...string) ([]byte, error) {
@@ -196,6 +209,9 @@ func fakeWSL(t *testing.T, installed, running string, probes, roots map[string]s
 			return utf16le(installed, true), nil
 		case "-l --running -q":
 			return utf16le(running, true), nil
+		}
+		if len(args) > 4 && args[0] == "-d" && args[2] == "-e" && args[3] == "chmod" {
+			return nil, nil // a key store made owner-only after a write: not a start nor a probe
 		}
 		if len(args) > 2 && args[0] == "-d" {
 			*asked = append(*asked, args[1])
@@ -208,6 +224,44 @@ func fakeWSL(t *testing.T, installed, running string, probes, roots map[string]s
 		return roots[name]
 	}
 	return asked, opened
+}
+
+// TestFakeWSLWaitsForARefreshOut: wslDistrosWithin answers before the
+// refresh it started in the background ends. One an earlier test left
+// out wrote its listing (no distro) and a fresh time after the next
+// fakeWSL had reset, so that test didn't list again and found none:
+// TestWSLAgentIDFound's [] on macOS CI (#10083). The earlier refresh is
+// held inside wsl.exe until the reset has run, or for a moment when the
+// reset waits for it.
+func TestFakeWSLWaitsForARefreshOut(t *testing.T) {
+	fakeWSL(t, "", "", nil, nil)
+	entered, release := make(chan struct{}), make(chan struct{})
+	none := wslRun
+	wslRun = func(d time.Duration, args ...string) ([]byte, error) {
+		if strings.Join(args, " ") == "-l -q" {
+			close(entered)
+			<-release
+		}
+		return none(d, args...)
+	}
+	wslDistrosWithin(0)
+	<-entered
+	go func() {
+		defer close(release)
+		for end := time.Now().Add(300 * time.Millisecond); time.Now().Before(end); time.Sleep(time.Millisecond) {
+			wsl.Lock()
+			reset := wsl.seen == nil
+			wsl.Unlock()
+			if reset {
+				return
+			}
+		}
+	}()
+	root, _ := claudeDistroHome(t, "")
+	fakeWSL(t, "Debian\r\n", "Debian\r\n", map[string]string{"Debian": "home:/home/me\ndir:.claude\n"}, map[string]string{"Debian": root})
+	if ds := wslDistros(); len(ds) != 1 || ds[0].Name != "Debian" {
+		t.Fatalf("distros after an earlier refresh ended: %v", ds)
+	}
 }
 
 // A stopped distro is never asked anything nor opened: one Codex was found
@@ -319,7 +373,7 @@ func TestWSLListFails(t *testing.T) {
 // requests it made. None of them opens the stopped distro, which would
 // start it: its fields read as last seen, and the next look neither probes
 // #2341: wsl.exe failing to say which distros run (a hung WSL times out
-// after 10s, under wsl's lock) is asked again only after
+// after 10s) is asked again only after
 // wslRunningFailedAge, not every wslRunningAge; an answer still lasts only
 // wslRunningAge.
 func TestWSLRunningFailedKept(t *testing.T) {

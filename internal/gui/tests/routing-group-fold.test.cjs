@@ -16,7 +16,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
-const { reach } = require("./reader.cjs");
+const { reach, recordNavigationErrors } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const now = new Date();
@@ -74,14 +74,18 @@ async function open(t, engine, lang, width = 1100) {
   t.after(() => browser.close());
   const page = await browser.newPage({ viewport: { width, height: 900 }, reducedMotion: "reduce" });
   page.setDefaultTimeout(5000);
+  page.setDefaultNavigationTimeout(60000);
   const errors = [];
-  page.on("pageerror", (error) => errors.push(error.message));
+  recordNavigationErrors(page, engine, errors);
   const live = { pending: [], queued: [], seq: 1 };
   await page.route("**/*", serve(lang, live));
   const ready = async () => {
     await page.goto("http://magpie.test/?view=routing");
     await page.locator(".rt-accts li.rt-sub").first().waitFor();
-    await page.waitForFunction(() => document.querySelector(".rt-accts li.rt-fold em")?.textContent.trim());
+    // drawn once the route has been read: the row that answered it is lit
+    // (a fold of accounts all free to take requests says nothing beside
+    // its count, chen on Discord)
+    await page.waitForFunction(() => document.querySelector(".rt-accts li.on"));
   };
   await ready();
   const send = (...routes) => {

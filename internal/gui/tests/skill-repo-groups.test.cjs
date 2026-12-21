@@ -67,12 +67,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         };
         const ctx = await browser.newContext({ viewport: { width: 1100, height: 760 }, reducedMotion: "reduce" });
         await ctx.addInitScript(() => {
-          try { localStorage.setItem("magpie.libTab", "skills"); } catch {}
+          try { localStorage.setItem("magpie.libTab", "skills"); localStorage.setItem("magpie.skillPart", "library"); } catch {}
           window.__opened = [];
           window.open = (u) => { window.__opened.push(u); return null; };
         });
         const page = await ctx.newPage();
         page.setDefaultTimeout(5000);
+        page.setDefaultNavigationTimeout(60000);
         const errors = [];
         page.on("pageerror", (e) => errors.push(e.message));
         await page.route("**/*", server(lang, state));
@@ -83,16 +84,16 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const heads = await v.locator(".lib-grouphead").evaluateAll((hs) => hs.map((h) => [h.querySelector(".name").textContent, h.querySelector(".sub").textContent.replace(/\D+/g, "")]));
         // the first spelling met names the group; one only traced to a
         // repository is with this computer's, below those from GitHub (#1031)
-        assert.deepEqual(heads, [["mattpocock/skills", "3"], ["docs.fish.audio", "2"], ["gitlab.com/me/review", "1"], [w.here, "1"]]);
+        assert.deepEqual(heads, [["mattpocock/skills", "3"], ["docs.fish.audio", "2"], ["me/review", "1"], [w.here, "1"]]);
         const card = (name) => v.locator(".lib-group").filter({ has: page.locator(".lib-grouphead .name", { hasText: name }) });
-        assert.equal(await card("mattpocock/skills").locator(".lib-grouphead .lib-icon").getAttribute("title"), w.gh);
-        const gl = card("gitlab.com/me/review").locator(".lib-grouphead .lib-icon");
+        assert.equal(await card("mattpocock/skills").locator(".lib-grouphead .lib-icon:not(.lib-grouprm)").getAttribute("title"), w.gh);
+        const gl = card("me/review").locator(".lib-grouphead .lib-icon:not(.lib-grouprm)");
         assert.equal(await gl.getAttribute("title"), w.open);
         // the page in a browser opens it in a tab of its own
         await gl.click();
         assert.deepEqual(await page.evaluate(() => window.__opened), ["https://gitlab.com/me/review"]);
         // a site's kit, with no path, opens the site, not GitHub (#1862)
-        const site = card("docs.fish.audio").locator(".lib-grouphead .lib-icon");
+        const site = card("docs.fish.audio").locator(".lib-grouphead .lib-icon:not(.lib-grouprm)");
         assert.equal(await site.getAttribute("title"), w.site);
         await site.click();
         assert.deepEqual(await page.evaluate(() => window.__opened), ["https://gitlab.com/me/review", "https://docs.fish.audio"]);

@@ -41,6 +41,8 @@ function server(lang, posts, refuse) {
     const json = (data) => route.fulfill({ json: data });
     if (url.pathname === "/boot.js") return route.fulfill({ contentType: "text/javascript", body: `window.bootPrefs = {lang:"${lang}",theme:"light",web:true};` });
     if (url.pathname === "/wails/runtime.js") return route.fulfill({ contentType: "text/javascript", body: "export const Window = {};" });
+    // the window in use (update/using, 10c4dc109) is not what is pressed
+    if (url.pathname === "/api/update/using") return json({});
     // the panel fitting its window is no setting
     if (req.method() === "POST" && url.pathname.startsWith("/api/") && !url.pathname.startsWith("/api/window/")) {
       posts.push({ path: url.pathname, body: req.postDataJSON() });
@@ -87,6 +89,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         let refusing = false;
         const page = await (await browser.newContext({ viewport: panel ? { width: 440, height: 560 } : { width: 980, height: 600 }, reducedMotion: "reduce" })).newPage();
         page.setDefaultTimeout(5000);
+        page.setDefaultNavigationTimeout(60000);
         page.on("pageerror", (e) => errors.push(e.message));
         await page.route("**/*", server(lang, posts, () => refusing));
         await page.goto("http://magpie.test/" + (panel ? "?mode=panel" : "?view=agents"));

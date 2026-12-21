@@ -191,7 +191,7 @@ func TestAgentFieldNameShowsIt(t *testing.T) {
 func TestEveryAgentFieldNameWritesNothing(t *testing.T) {
 	cliHome(t)
 	writeHomeFile(t, filepath.Join(".claude", "settings.json"), "{\n  \"model\": \"opus\",\n  \"theme\": \"dark\"\n}\n")
-	if _, err := printed(t, func() error { return run([]string{"version"}) }); err != nil {
+	if _, err := printed(t, func() error { return run([]string{"groups"}) }); err != nil {
 		t.Fatal(err)
 	}
 	before := homeFiles(t)
@@ -261,7 +261,7 @@ func TestClaudeTierNamesSetTheModel(t *testing.T) {
 func TestClaudeUltracodeNamedAsAValue(t *testing.T) {
 	cliHome(t)
 	path := writeHomeFile(t, filepath.Join(".claude", "settings.json"), "{\n  \"model\": \"opus\",\n  \"theme\": \"dark\"\n}\n")
-	if _, err := printed(t, func() error { return run([]string{"version"}) }); err != nil {
+	if _, err := printed(t, func() error { return run([]string{"groups"}) }); err != nil {
 		t.Fatal(err)
 	}
 	before := homeFiles(t)
@@ -279,6 +279,54 @@ func TestClaudeUltracodeNamedAsAValue(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(path); !strings.Contains(string(b), `"ultracode": true`) {
 		t.Errorf("magpie claude ultracode on wrote:\n%s", b)
+	}
+}
+
+// magpie <agent> disconnect (#8553) takes magpie out as default does on
+// a connected agent, says so and writes nothing on one already
+// disconnected, where default would reset its model, and hands an agent
+// added through an import link back to it; it is never a model's name,
+// where magpie codex disconnect set model = "disconnect".
+func TestAgentDisconnect(t *testing.T) {
+	path := codexOnAdvanced(t)
+	// cindy is added through its own link: nothing is opened for it
+	oldOpen, oldLink := openInBrowser, appLink
+	t.Cleanup(func() { openInBrowser, appLink = oldOpen, oldLink })
+	openInBrowser = func(u string) { t.Errorf("opened %s", u) }
+	appLink = func(u string, _ func(string) error) error { t.Errorf("handed %s to its app", u); return nil }
+	// a Codex disconnected has its MCP servers synced, in the background
+	// (library's agent.Rewired): counted here, so nothing writes into
+	// the home after the test looked
+	var rewired []string
+	oldRewired := agent.Rewired
+	t.Cleanup(func() { agent.Rewired = oldRewired })
+	agent.Rewired = func(id string) { rewired = append(rewired, id) }
+	before := homeFiles(t)
+	out, err := printed(t, func() error { return run([]string{"codex"}) })
+	if err != nil || !strings.Contains(out, "group/advanced") || filesChanged(before, homeFiles(t)) != "" {
+		t.Fatalf("show connected Codex: %v\n%s", err, out)
+	}
+	out, err = printed(t, func() error { return run([]string{"codex", "disconnect"}) })
+	b, readErr := os.ReadFile(path)
+	if err != nil || readErr != nil || !strings.Contains(out, "disconnected from magpie") || !strings.Contains(string(b), `model = "gpt-5.5"`) {
+		t.Fatalf("disconnect: %v, read: %v\n%s\n%s", err, readErr, out, b)
+	}
+	if !slices.Equal(rewired, []string{"codex"}) {
+		t.Fatalf("disconnect told %q it was rewired, want codex", rewired)
+	}
+	before = homeFiles(t)
+	out, err = printed(t, func() error { return run([]string{"codex", "DISCONNECT"}) })
+	if err != nil || !strings.Contains(out, "already") || filesChanged(before, homeFiles(t)) != "" {
+		t.Fatalf("disconnect again: %v\n%s", err, out)
+	}
+	if err := run([]string{"cindy", "disconnect"}); err == nil || !strings.Contains(err.Error(), "remove magpie in") {
+		t.Fatalf("disconnect an import-only agent: %v", err)
+	}
+	for _, args := range [][]string{{"--help"}, {"codex", "--help"}} {
+		out, err = printed(t, func() error { return run(args) })
+		if err != nil || !strings.Contains(out, "disconnect") || !strings.Contains(out, "default") {
+			t.Fatalf("%v: %v\n%s", args, err, out)
+		}
 	}
 }
 
@@ -346,5 +394,36 @@ func TestClaudeAliasSaysItTookMagpieOut(t *testing.T) {
 	out, err := printed(t, func() error { return run([]string{"claude", "help"}) })
 	if err != nil || !strings.Contains(out, "they are Claude Code's own models, not magpie's: setting one takes magpie out") {
 		t.Errorf("magpie claude help: %v\n%s", err, out)
+	}
+}
+
+// magpie codex provider, meant as a look at Codex's provider, wrote model
+// = "provider" into its config.toml (#10923, JJasonSun). A plain word that
+// is no field and no model on the agent's list is refused now, and nothing
+// is written; a model id of the user's own, a model on the list, and any
+// word after the field's name are set as before.
+func TestAgentUnknownWordWritesNothing(t *testing.T) {
+	path := codexOnAdvanced(t)
+	before := homeFiles(t)
+	for _, w := range []string{"provider", "status", "Providers"} {
+		out, err := printed(t, func() error { return run([]string{"codex", w}) })
+		if err == nil || !strings.HasPrefix(err.Error(), w+" is no field of Codex's and no model in its list: nothing was changed") || out != "" {
+			t.Errorf("magpie codex %s: %v %q, want it refused", w, err, out)
+		}
+		if diff := filesChanged(before, homeFiles(t)); diff != "" {
+			t.Fatalf("magpie codex %s wrote:\n%s", w, diff)
+		}
+	}
+	for _, c := range []struct{ args, model string }{
+		{"codex my-model-2", "my-model-2"},
+		{"codex group/advanced", "group/advanced"},
+		{"codex model provider", "provider"},
+	} {
+		if out, err := printed(t, func() error { return run(strings.Fields(c.args)) }); err != nil {
+			t.Fatalf("magpie %s: %v %q", c.args, err, out)
+		}
+		if b, _ := os.ReadFile(path); !strings.Contains(string(b), `model = "`+c.model+`"`) && !strings.Contains(string(b), `/`+c.model+`"`) {
+			t.Errorf("magpie %s: config.toml has no model %s:\n%s", c.args, c.model, b)
+		}
 	}
 }

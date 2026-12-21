@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -17,7 +18,7 @@ var errCurrentImage = errors.New("an image in the latest turn")
 // and images in older turns. It edits the wire JSON so passthrough keeps fields
 // the IR does not represent (such as provider-specific request options).
 func textOnlyBody(proto provider.Protocol, body []byte) ([]byte, bool) {
-	out, err := walkImages(proto, body, func(im imageAt) (json.RawMessage, error) {
+	out, err := walkImagesIn(proto, body, false, func(im imageAt) (json.RawMessage, error) {
 		if im.Current() {
 			return nil, errCurrentImage
 		}
@@ -32,12 +33,12 @@ func textOnlyBody(proto provider.Protocol, body []byte) ([]byte, bool) {
 // hasImage is whether the body has an image in any turn.
 func hasImage(proto provider.Protocol, body []byte) bool {
 	found := errors.New("found")
-	_, err := walkImages(proto, body, func(imageAt) (json.RawMessage, error) { return nil, found })
+	_, err := walkImagesIn(proto, body, false, func(imageAt) (json.RawMessage, error) { return nil, found })
 	return err == found
 }
 
 // hasUnportableCurrentImage reports a current Responses image with no URL to
-// carry to another protocol. A file_id belongs to the Responses provider that
+// carry to another protocol, its image_url a string or an object with a url. A file_id belongs to the Responses provider that
 // stored it; translating it as a URL or dropping it would mislead the model.
 func hasUnportableCurrentImage(body []byte) bool {
 	missing := errors.New("current image has no portable source")
@@ -57,6 +58,8 @@ type imageAt struct {
 	Src string
 	// Last is set on one in the latest turn, Tool on one a tool gave back.
 	Last, Tool bool
+	// Block is the image's block as it is in the body.
+	Block json.RawMessage
 }
 
 // Current is whether the image is one the user gives the model now, which
@@ -67,10 +70,22 @@ func (im imageAt) Current() bool { return im.Last && !im.Tool }
 // block it returns in the image's place (nil keeps it). An error from swap
 // ends the walk. The body is returned as it was when nothing was swapped.
 func walkImages(proto provider.Protocol, body []byte, swap func(imageAt) (json.RawMessage, error)) ([]byte, error) {
-	var request map[string]json.RawMessage
-	if decodeJSON(body, &request) != nil {
-		return body, nil
-	}
+	return walkImagesIn(proto, body, true, swap)
+}
+
+// walkImagesIn is walkImages, the images' Src read only when src is set: a
+// walk that only asks whether there is an image, or puts text in each
+// one's place, copied every image's base64 (twice for Anthropic's, which
+// is joined into a data: URL) to drop it.
+//
+// The body is decoded into views of itself (decodeJSONView), never
+// copies: nothing the walk decodes outlives it, a swap gets the block to
+// read and gives back bytes of its own, and what is changed is marshalled
+// anew. Copying each turn and block of a body no request holds (one a
+// route rewrote) cost 2.5 times the body for each hasImage and 6 times
+// for each textOnlyBody, and the gateway walks a request several times on
+// each try.
+func walkImagesIn(proto provider.Protocol, body []byte, src bool, swap func(imageAt) (json.RawMessage, error)) ([]byte, error) {
 	turnsKey, contentKey := "messages", "content"
 	switch proto {
 	case provider.Responses:
@@ -78,20 +93,25 @@ func walkImages(proto provider.Protocol, body []byte, swap func(imageAt) (json.R
 	case provider.Gemini:
 		turnsKey, contentKey = "contents", "parts"
 	}
-	if raw := request[turnsKey]; len(raw) > 0 && raw[0] == '[' && !anyImageBlock(proto, raw, contentKey) {
+	if !anyImageTurn(proto, body, turnsKey, contentKey) {
 		// Most requests have no image, and this walk runs several times
 		// on each: decoding every turn and block cost ~2.6 MB for each
-		// 1.5 MB conversation (yg6888 on X).
+		// 1.5 MB conversation (yg6888 on X), and the request's top level
+		// alone was a copy of it each time (#3725).
+		return body, nil
+	}
+	var request map[string]json.RawMessage
+	if decodeJSONView(body, &request) != nil {
 		return body, nil
 	}
 	var turns []json.RawMessage
-	if decodeJSON(request[turnsKey], &turns) != nil {
+	if decodePart(request[turnsKey], &turns, shareRaw) != nil {
 		return body, nil
 	}
 	changed := false
 	for i, raw := range turns {
 		var turn map[string]json.RawMessage
-		if decodeJSON(raw, &turn) != nil {
+		if decodePart(raw, &turn, shareRaw) != nil {
 			continue
 		}
 		key := contentKey
@@ -99,7 +119,7 @@ func walkImages(proto provider.Protocol, body []byte, swap func(imageAt) (json.R
 		var kind string
 		if proto == provider.Responses {
 			decodeJSON(turn["type"], &kind)
-			if kind == "function_call_output" {
+			if kind == "function_call_output" || kind == "custom_tool_call_output" {
 				key, tool = "output", true
 			}
 		}
@@ -107,7 +127,7 @@ func walkImages(proto provider.Protocol, body []byte, swap func(imageAt) (json.R
 			decodeJSON(turn["role"], &kind)
 			tool = kind == "tool"
 		}
-		content, swapped, err := swapImageBlocks(proto, turn[key], i == len(turns)-1, tool, swap)
+		content, swapped, err := swapImageBlocks(proto, turn[key], i == len(turns)-1, tool, src, swap)
 		if err != nil {
 			return body, err
 		}
@@ -125,12 +145,67 @@ func walkImages(proto provider.Protocol, body []byte, swap func(imageAt) (json.R
 	return json.Marshal(request)
 }
 
+// imageWordIn says body names proto's image block type as written; true
+// for a protocol with no such word.
+func imageWordIn(proto provider.Protocol, body []byte) bool {
+	switch proto {
+	case provider.Anthropic:
+		return bytes.Contains(body, []byte(`"image"`))
+	case provider.Chat:
+		return bytes.Contains(body, []byte(`"image_url"`))
+	case provider.Responses:
+		return bytes.Contains(body, []byte(`"input_image"`))
+	case provider.Gemini:
+		return bytes.Contains(body, []byte(`"inlineData"`)) || bytes.Contains(body, []byte(`"fileData"`))
+	}
+	return true
+}
+
+// anyImageTurn is whether body may hold a block walkImages gives to swap:
+// it is a JSON object whose turnsKey is a list anyImageBlock says yes to,
+// read in place. A key given twice is looked at each time.
+func anyImageTurn(proto provider.Protocol, body []byte, turnsKey, contentKey string) bool {
+	// The word as written settles it at once; only a body without it pays
+	// for the scan that tells whether an escape could spell it.
+	if !imageWordIn(proto, body) && !mayEscapeASCII(body) {
+		return false
+	}
+	if !jsonValid(body) {
+		return false
+	}
+	raw := trimJSON(body)
+	if raw[0] != '{' {
+		return false
+	}
+	if len(body) >= validMemoMin {
+		if valid, members := longBody(body); valid && members != nil {
+			for _, m := range members {
+				if val := raw[m.v0:m.v1]; len(val) > 0 && val[0] == '[' && jsonStringIs(raw[m.k0:m.k1], turnsKey) {
+					if anyImageBlock(proto, val, contentKey) {
+						return true
+					}
+				}
+			}
+			return false
+		}
+	}
+	found := false
+	eachMember(raw, func(key, val []byte) bool {
+		if val[0] == '[' && jsonStringIs(key, turnsKey) {
+			found = anyImageBlock(proto, val, contentKey)
+		}
+		return !found
+	})
+	return found
+}
+
 // anyImageBlock is whether turns, a valid JSON array, may hold a block
 // walkImages gives to swap, read in place without decoding: a turn's
 // contentKey (or a Responses function_call_output's output) that is a list
-// with a block among it of an image's type, an Anthropic tool_result, or
-// a Gemini part with inlineData, fileData or a functionResponse. It errs
-// toward yes, as for a key spelled twice.
+// with a block among it of an image's type, or one inside an Anthropic
+// tool_result's content or a Gemini functionResponse's parts, or a Gemini
+// part with inlineData or fileData. It errs toward yes, as for a key
+// spelled twice.
 func anyImageBlock(proto provider.Protocol, turns []byte, contentKey string) bool {
 	found := false
 	eachElement(turns, func(turn []byte) bool {
@@ -163,38 +238,59 @@ func anyImageIn(proto provider.Protocol, blocks []byte) bool {
 		if block[0] != '{' {
 			return true
 		}
+		// a tool's images are in its own blocks, looked into as
+		// swapImageBlocks does: most agents' turns are tool results,
+		// nearly all text (#3725)
+		var inner []byte
+		toolResult := false
 		eachMember(block, func(key, val []byte) bool {
 			switch {
+			case proto == provider.Gemini && jsonStringIs(key, "functionResponse"):
+				if val[0] == '{' {
+					eachMember(val, func(k, v []byte) bool {
+						if jsonStringIs(k, "parts") {
+							inner = v // the last, as a decode keeps
+						}
+						return true
+					})
+				}
 			case proto == provider.Gemini:
-				found = jsonStringIs(key, "inlineData") || jsonStringIs(key, "fileData") || jsonStringIs(key, "functionResponse")
+				found = jsonStringIs(key, "inlineData") || jsonStringIs(key, "fileData")
 			case jsonStringIs(key, "type"):
-				found = jsonStringIs(val, kind) || (proto == provider.Anthropic && jsonStringIs(val, "tool_result"))
+				found = jsonStringIs(val, kind)
+				toolResult = toolResult || (proto == provider.Anthropic && jsonStringIs(val, "tool_result"))
+			case proto == provider.Anthropic && jsonStringIs(key, "content"):
+				inner = val
 			}
 			return !found
 		})
+		if !found && len(inner) > 0 && inner[0] == '[' && (proto == provider.Gemini || toolResult) {
+			found = anyImageIn(proto, inner)
+		}
 		return !found
 	})
 	return found
 }
 
 // swapImageBlocks swaps the images among a turn's blocks, and those in an
-// Anthropic tool_result's, which are a tool's.
-func swapImageBlocks(proto provider.Protocol, raw json.RawMessage, last, tool bool, swap func(imageAt) (json.RawMessage, error)) (json.RawMessage, bool, error) {
+// Anthropic tool_result's, which are a tool's. raw is a value a decode
+// gave, read as valid (decodePart).
+func swapImageBlocks(proto provider.Protocol, raw json.RawMessage, last, tool, src bool, swap func(imageAt) (json.RawMessage, error)) (json.RawMessage, bool, error) {
 	var blocks []json.RawMessage
-	if decodeJSON(raw, &blocks) != nil {
+	if decodePart(raw, &blocks, shareRaw) != nil {
 		return raw, false, nil
 	}
 	swapped := false
 	for i, rawBlock := range blocks {
 		var block map[string]json.RawMessage
-		if decodeJSON(rawBlock, &block) != nil {
+		if decodePart(rawBlock, &block, shareRaw) != nil {
 			continue
 		}
 		var kind string
 		decodeJSON(block["type"], &kind)
-		src, isImage := imageSrc(proto, kind, block)
+		at, isImage := imageSrc(proto, kind, block, src)
 		if isImage {
-			out, err := swap(imageAt{Src: src, Last: last, Tool: tool})
+			out, err := swap(imageAt{Src: at, Last: last, Tool: tool, Block: rawBlock})
 			if err != nil {
 				return raw, false, err
 			}
@@ -207,8 +303,8 @@ func swapImageBlocks(proto provider.Protocol, raw json.RawMessage, last, tool bo
 		// Gemini's function response holds a tool's images in its own parts
 		if proto == provider.Gemini && len(block["functionResponse"]) > 0 {
 			var fr map[string]json.RawMessage
-			if decodeJSON(block["functionResponse"], &fr) == nil && len(fr["parts"]) > 0 {
-				content, nested, err := swapImageBlocks(proto, fr["parts"], last, true, swap)
+			if decodePart(block["functionResponse"], &fr, shareRaw) == nil && len(fr["parts"]) > 0 {
+				content, nested, err := swapImageBlocks(proto, fr["parts"], last, true, src, swap)
 				if err != nil {
 					return raw, false, err
 				}
@@ -221,7 +317,7 @@ func swapImageBlocks(proto provider.Protocol, raw json.RawMessage, last, tool bo
 			}
 		}
 		if proto == provider.Anthropic && kind == "tool_result" {
-			content, nested, err := swapImageBlocks(proto, block["content"], last, true, swap)
+			content, nested, err := swapImageBlocks(proto, block["content"], last, true, src, swap)
 			if err != nil {
 				return raw, false, err
 			}
@@ -240,19 +336,23 @@ func swapImageBlocks(proto provider.Protocol, raw json.RawMessage, last, tool bo
 }
 
 // imageSrc is whether a block is an image, and the image as a URL when it
-// can be read from the block.
-func imageSrc(proto provider.Protocol, kind string, block map[string]json.RawMessage) (string, bool) {
+// can be read from the block and src is set. block is a decode's, so its
+// values are read as valid (decodePart).
+func imageSrc(proto provider.Protocol, kind string, block map[string]json.RawMessage, src bool) (string, bool) {
 	switch proto {
 	case provider.Chat:
 		if kind != "image_url" {
 			return "", false
 		}
+		if !src {
+			return "", true
+		}
 		var url string
-		if decodeJSON(block["image_url"], &url) != nil {
+		if decodePart(block["image_url"], &url, copyAll) != nil {
 			var obj struct {
 				URL string `json:"url"`
 			}
-			decodeJSON(block["image_url"], &obj)
+			decodePart(block["image_url"], &obj, copyAll)
 			url = obj.URL
 		}
 		return url, true
@@ -260,35 +360,60 @@ func imageSrc(proto provider.Protocol, kind string, block map[string]json.RawMes
 		if kind != "input_image" {
 			return "", false
 		}
+		if !src {
+			return "", true
+		}
 		var url string
-		decodeJSON(block["image_url"], &url)
+		if decodePart(block["image_url"], &url, copyAll) != nil {
+			// Chat's spelling, an object with a url, as some clients send it
+			var obj struct {
+				URL string `json:"url"`
+			}
+			decodePart(block["image_url"], &obj, copyAll)
+			url = obj.URL
+		}
 		return url, true
 	case provider.Anthropic:
 		if kind != "image" {
 			return "", false
 		}
-		var src struct {
+		if !src {
+			return "", true
+		}
+		var source struct {
 			Type      string `json:"type"`
 			MediaType string `json:"media_type"`
 			Data      string `json:"data"`
 			URL       string `json:"url"`
 		}
-		decodeJSON(block["source"], &src)
+		decodePart(block["source"], &source, copyAll)
 		switch {
-		case src.Type == "base64" && src.Data != "":
-			return "data:" + src.MediaType + ";base64," + src.Data, true
-		case src.Type == "url":
-			return src.URL, true
+		case source.Type == "base64" && source.Data != "":
+			return "data:" + source.MediaType + ";base64," + source.Data, true
+		case source.Type == "url":
+			return source.URL, true
 		}
 		return "", true
 	case provider.Gemini:
-		var data struct {
-			MimeType string `json:"mimeType"`
-			Data     string `json:"data"`
-		}
-		decodeJSON(block["inlineData"], &data)
-		if strings.HasPrefix(data.MimeType, "image/") {
-			return "data:" + data.MimeType + ";base64," + data.Data, true
+		if !src {
+			// whether it is an image is the mime type's to say: the data
+			// isn't read
+			var data struct {
+				MimeType string `json:"mimeType"`
+			}
+			decodePart(block["inlineData"], &data, copyAll)
+			if strings.HasPrefix(data.MimeType, "image/") {
+				return "", true
+			}
+		} else {
+			var data struct {
+				MimeType string `json:"mimeType"`
+				Data     string `json:"data"`
+			}
+			decodePart(block["inlineData"], &data, copyAll)
+			if strings.HasPrefix(data.MimeType, "image/") {
+				return "data:" + data.MimeType + ";base64," + data.Data, true
+			}
 		}
 		if len(block["fileData"]) > 0 {
 			var file struct {

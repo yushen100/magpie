@@ -1,6 +1,7 @@
 package library
 
 import (
+	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"errors"
@@ -34,7 +35,8 @@ var maxFetch int64 = 200 << 20
 
 var errTooBig = errors.New("the repository is too big to install skills from")
 
-// tooBig is the repositories found too big this run: fetched again (an
+// tooBig is the repositories found too big this run, or too slow to
+// download whole within wholeTimeout: fetched again (an
 // install after its probe, an update check), they go straight to their
 // skills' folders rather than download the whole of it again first.
 var tooBig = &repoSet{m: map[string]bool{}}
@@ -72,42 +74,33 @@ var rawURL = func(repo, ref, path string) string {
 }
 
 // fetchSkillFiles fetches, into a new folder laid out as the repository
-// is, every folder of it with a SKILL.md, whatever is in it, and the
-// repository's other folders empty: what candidates, origin and an update
-// read of a fetched repository.
-func fetchSkillFiles(src Source) (string, error) {
-	tree, err := repoTree(src.Repo, src.Ref)
+// is, every folder of it with a SKILL.md under src.Path, whatever is in
+// it, and the other folders there empty: what candidates, origin and an
+// update read of a fetched repository. With name, only the skills whose
+// folder is called that are fetched, if any is: the market installs one
+// skill by its name, and sickn33/agentic-awesome-skills' 8,589 skills
+// come to 287 MB, over maxFetch (#2794). A skill's folder is its name
+// (agentskills.io's SKILL.md spec).
+func fetchSkillFiles(ctx context.Context, src Source, name string) (string, error) {
+	tree, err := treeUnder(src.Repo, src.Ref, src.Path)
 	if err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	if tree.Truncated {
 		// too many files for GitHub to list in one answer
 		return "", errTooBig
 	}
-	var skillDirs []string
+	var mds []string
 	for _, e := range tree.Tree {
 		if e.Type == "blob" && slash.Base(e.Path) == "SKILL.md" {
-			skillDirs = append(skillDirs, slash.Dir(e.Path))
+			mds = append(mds, e.Path)
 		}
 	}
-	inSkill := func(p string) bool {
-		for _, d := range skillDirs {
-			if d == "." || strings.HasPrefix(p, d+"/") {
-				return true
-			}
-		}
-		return false
-	}
-	// the skill a file is in: the deepest folder with a SKILL.md over it
-	skillOf := func(p string) string {
-		in := ""
-		for _, d := range skillDirs {
-			if (d == "." || strings.HasPrefix(p, d+"/")) && (in == "" || in == "." || len(d) > len(in)) {
-				in = d
-			}
-		}
-		return in
-	}
+	sk := skillFoldersOf(mds, src.Path, name)
+	skillDirs, inSkill, skillOf := sk.dirs, sk.has, sk.of
 	type file struct {
 		path, sha string
 		exec      bool
@@ -120,22 +113,9 @@ func fetchSkillFiles(src Source) (string, error) {
 			size[skillOf(e.Path)] += e.Size
 		}
 	}
-	// A skill over the limit on its own is left out, and the others are
-	// fetched: one skill of 297 MB (mikubaka88/CCFA-Skills' ccf-paper-
-	// writer, its exemplar papers' PDFs) stopped its 16 others of 1.5 MB
-	// from being installed (#2062).
-	var left []LeftOut
-	for _, d := range skillDirs {
-		if size[d] > maxFetch {
-			p := d
-			if p == "." {
-				p = ""
-			}
-			left = append(left, LeftOut{Path: p, Size: size[d]})
-		}
-	}
-	if len(left) == len(skillDirs) && len(left) > 0 {
-		return "", fmt.Errorf("the skills in %s are too big to install (over %s)", src.Repo, mb(maxFetch))
+	left, err := bigSkills(src, skillDirs, size)
+	if err != nil {
+		return "", err
 	}
 	var files []file
 	total := int64(0)
@@ -144,24 +124,33 @@ func fetchSkillFiles(src Source) (string, error) {
 			continue
 		}
 		if total += e.Size; total > maxFetch {
-			return "", fmt.Errorf("the skills in %s are too big to install (over %s)", src.Repo, mb(maxFetch))
+			return "", skillsTooBig(src)
 		}
 		files = append(files, file{e.Path, e.SHA, e.Mode == "100755"})
 	}
-	tmp, err := os.MkdirTemp("", skillTemp)
-	if err != nil {
-		return "", err
+	// each file's size is in GitHub's list: a disk without room for them
+	// is told before any is fetched
+	if free, ok := freeSpace(Dir()); ok && free < total {
+		return "", noRoom(src.Repo, total)
 	}
+	tmp, err := newDownload()
+	if err != nil {
+		return "", roomFor(src.Repo, err, total)
+	}
+	// the page's bar fills
+	dlStart(ctx, total)
 	place := func(p string) (string, bool) {
 		dst := filepath.Join(tmp, filepath.FromSlash(p))
 		return dst, strings.HasPrefix(dst, tmp+string(filepath.Separator)) // never outside
 	}
 	for _, e := range tree.Tree {
-		if e.Type == "tree" {
+		// only the named skills' folders when narrowed to them: the rest
+		// of a big repository is thousands of empty folders
+		if e.Type == "tree" && inRepoDir(e.Path, src.Path) && (!sk.named || inSkill(e.Path)) {
 			if dst, ok := place(e.Path); ok {
 				if err := os.MkdirAll(dst, 0o755); err != nil {
 					os.RemoveAll(tmp)
-					return "", err
+					return "", roomFor(src.Repo, err, total)
 				}
 			}
 		}
@@ -179,7 +168,11 @@ func fetchSkillFiles(src Source) (string, error) {
 				if !ok {
 					continue
 				}
-				if err := fetchBlob(c, src, f.path, f.sha, dst, f.exec); err != nil {
+				if ctx.Err() != nil {
+					errs <- ctx.Err()
+					continue
+				}
+				if err := fetchBlob(ctx, c, src, f.path, f.sha, dst, f.exec); err != nil {
 					errs <- err
 				}
 			}
@@ -193,19 +186,112 @@ func fetchSkillFiles(src Source) (string, error) {
 	close(errs)
 	if err := <-errs; err != nil {
 		os.RemoveAll(tmp)
-		return "", err
+		return "", roomFor(src.Repo, err, total)
 	}
-	if len(left) > 0 {
-		leftOut.Lock()
-		for d := range leftOut.m {
-			if _, err := os.Stat(d); err != nil {
-				delete(leftOut.m, d) // a fetch no probe took, removed since
+	noteLeftOut(tmp, left)
+	return tmp, nil
+}
+
+// bigSkills is the skills, of those in dirs, over the limit on their own,
+// by what each one's files come to: they are left out, and the others
+// are fetched. One skill of 297 MB (mikubaka88/CCFA-Skills' ccf-paper-
+// writer, its exemplar papers' PDFs) stopped its 16 others of 1.5 MB
+// from being installed (#2062). A folder asked for whose skills are all
+// too big is listed empty, naming them, as the whole repository's list
+// would; the whole repository's is refused.
+func bigSkills(src Source, dirs []string, size map[string]int64) ([]LeftOut, error) {
+	var left []LeftOut
+	for _, d := range dirs {
+		if size[d] > maxFetch {
+			p := d
+			if p == "." {
+				p = ""
+			}
+			left = append(left, LeftOut{Path: p, Size: size[d]})
+		}
+	}
+	if len(left) == len(dirs) && len(left) > 0 && src.Path == "" {
+		return nil, skillsTooBig(src)
+	}
+	return left, nil
+}
+
+func skillsTooBig(src Source) error {
+	return fmt.Errorf("the skills in %s are too big to install (over %s)", src.Repo, mb(maxFetch))
+}
+
+// noteLeftOut keeps the skills left out of the fetch into dir, for
+// tookLeftOut.
+func noteLeftOut(dir string, left []LeftOut) {
+	if len(left) == 0 {
+		return
+	}
+	leftOut.Lock()
+	defer leftOut.Unlock()
+	for d := range leftOut.m {
+		if _, err := os.Stat(d); err != nil {
+			delete(leftOut.m, d) // a fetch no probe took, removed since
+		}
+	}
+	leftOut.m[dir] = left
+}
+
+// skillFolders are the folders of a repository a fetch of only its
+// skills keeps: each with a SKILL.md, under the folder asked for.
+type skillFolders struct {
+	dirs  []string // "." for a skill at the repository's root
+	named bool     // narrowed to the skills of the name asked for
+}
+
+// skillFoldersOf is the skill folders of a repository whose SKILL.md
+// files are at mds, under the folder under. With name, only the skills
+// whose folder is called that are kept, if any is: the market installs
+// one skill by its name, and sickn33/agentic-awesome-skills' 8,589 skills
+// come to 287 MB, over maxFetch (#2794). A skill's folder is its name
+// (agentskills.io's SKILL.md spec).
+func skillFoldersOf(mds []string, under, name string) skillFolders {
+	var s skillFolders
+	var named []string
+	for _, p := range mds {
+		if d := slash.Dir(p); inRepoDir(d, under) {
+			s.dirs = append(s.dirs, d)
+			if name != "" && slash.Base(d) == name {
+				named = append(named, d)
 			}
 		}
-		leftOut.m[tmp] = left
-		leftOut.Unlock()
 	}
-	return tmp, nil
+	if len(named) > 0 {
+		s.dirs, s.named = named, true
+	}
+	return s
+}
+
+// has is whether the file at p is in one of the skills.
+func (s skillFolders) has(p string) bool {
+	for _, d := range s.dirs {
+		if d == "." || strings.HasPrefix(p, d+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// of is the skill the file at p is in: the deepest folder with a
+// SKILL.md over it.
+func (s skillFolders) of(p string) string {
+	in := ""
+	for _, d := range s.dirs {
+		if (d == "." || strings.HasPrefix(p, d+"/")) && (in == "" || in == "." || len(d) > len(in)) {
+			in = d
+		}
+	}
+	return in
+}
+
+// inRepoDir is whether a repository's path p is under the folder dir, or
+// is it; everything is under "". A skill at the repository's root is ".".
+func inRepoDir(p, dir string) bool {
+	return dir == "" || p == dir || strings.HasPrefix(p, dir+"/")
 }
 
 // LeftOut is a skill of a repository too big to install on its own
@@ -245,10 +331,10 @@ func mb(n int64) string { return strconv.FormatInt(n>>20, 10) + " MB" }
 // raw.githubusercontent.com, or for a private repository from GitHub's API
 // with the user's token. What arrives must hash to the sha GitHub's list
 // gave it.
-func fetchBlob(c *http.Client, src Source, path, sha, dst string, exec bool) error {
+func fetchBlob(ctx context.Context, c *http.Client, src Source, path, sha, dst string, exec bool) error {
 	token := false
 	get := func(u, accept string) (*http.Response, error) {
-		req, _ := http.NewRequest("GET", u, nil)
+		req, _ := http.NewRequestWithContext(ctx, "GET", u, nil)
 		req.Header.Set("User-Agent", "magpie")
 		if accept != "" {
 			req.Header.Set("Accept", accept)
@@ -284,13 +370,16 @@ func fetchBlob(c *http.Client, src Source, path, sha, dst string, exec bool) err
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	out, err := createFile(dst, mode)
 	if err != nil {
 		return err
 	}
 	// git's own hash of a file: "blob <size>\x00" and its bytes
 	h := sha1.New()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxFetch+1))
+	body, err := io.ReadAll(io.LimitReader(counted{ctx, resp.Body}, maxFetch+1))
+	if err != nil && ctx.Err() == nil {
+		err = partway(err)
+	}
 	if err == nil {
 		h.Write([]byte("blob " + strconv.Itoa(len(body)) + "\x00"))
 		h.Write(body)

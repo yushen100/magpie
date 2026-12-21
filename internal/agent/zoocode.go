@@ -40,6 +40,7 @@ package agent
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/tidwall/gjson"
@@ -58,7 +59,9 @@ const zooExtension = "zoocodeorganization.zoo-code"
 var noticeZoo = newNotice("Zoo Code reads magpie's profile when it starts — run Developer: Reload Window in VS Code to use this.")
 
 func zooCode(home, cfg string) *Agent {
-	return zooCodeAt(vscodeUserDir(vscodeStable, home, cfg), filepath.Join(home, ".vscode", "extensions"))
+	// VS Code's own User and extensions folders: a portable build's are
+	// both in its data folder
+	return zooCodeAt(vscodeDirs(vscodeStable, home, cfg))
 }
 
 // zooCodeImportPath is the file magpie has Zoo Code import, in the VS Code
@@ -119,7 +122,7 @@ func zooCodeAt(dir, exts string) *Agent {
 		}, append(all, file)...)
 	}
 	write := func(ref string) error {
-		return edit.SetJSON(file, edit.KV{Path: "providerProfiles", Value: zooCodeProfiles(ref)})
+		return edit.SetJSON(file, edit.KV{Path: "providerProfiles", Value: zooCodeProfiles(ref, profile())})
 	}
 	off := func() error {
 		err := each(func(p string) error {
@@ -161,7 +164,7 @@ func zooCodeAt(dir, exts string) *Agent {
 				return nil
 			}
 			ref := gjson.Get(profile(), "openAiModelId").String()
-			if cur, ok := edit.GetJSON(file, "providerProfiles"); !ok || !sameJSON(cur, zooCodeProfiles(ref)) {
+			if cur, ok := edit.GetJSON(file, "providerProfiles"); !ok || !sameJSON(cur, zooCodeProfiles(ref, profile())) {
 				if err := write(ref); err != nil {
 					return err
 				}
@@ -226,15 +229,23 @@ func zooCodeInstalled(exts string) bool {
 // zooCodeProfiles is magpie as Zoo Code's provider profiles to import: one
 // profile, "magpie", on the gateway's Chat Completions with model ref, the
 // one Zoo Code uses after the import.
-func zooCodeProfiles(ref string) map[string]any {
+func zooCodeProfiles(ref, previous string) map[string]any {
 	p := map[string]any{
 		"id": magpieID, "apiProvider": "openai",
 		"openAiBaseUrl": gatewayV1(), "openAiApiKey": agentKey("zoo-code"),
 		"openAiModelId": ref, "openAiStreamingEnabled": true,
 	}
-	for _, m := range magpieModels("zoo-code") {
+	for _, m := range sharedModels("zoo-code") {
 		if m.ID == ref {
-			p["openAiCustomModelInfo"] = zooCodeModelInfo(m)
+			info := zooCodeModelInfo(m)
+			if gjson.Get(previous, "openAiModelId").String() == ref {
+				if effort := gjson.Get(previous, "openAiCustomModelInfo.reasoningEffort").String(); effort != "" {
+					if levels, ok := info["supportsReasoningEffort"].([]string); ok && slices.Contains(levels, effort) {
+						info["reasoningEffort"] = effort
+					}
+				}
+			}
+			p["openAiCustomModelInfo"] = info
 			break
 		}
 	}
@@ -249,10 +260,21 @@ func zooCodeProfiles(ref string) map[string]any {
 // sends images. contextWindow and supportsPromptCache are the two its
 // schema requires.
 func zooCodeModelInfo(m catalog.Model) map[string]any {
-	info := map[string]any{"supportsPromptCache": false, "supportsImages": m.Images}
+	info := map[string]any{"supportsPromptCache": false, "supportsImages": m.Images, "supportsReasoningEffort": false}
+	// Zoo Code 3.98.3 accepts these levels in modelInfoSchema
+	var levels []string
+	for _, effort := range m.Efforts {
+		level := catalog.EffortLevel(effort)
+		if slices.Contains([]string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}, level) && !slices.Contains(levels, level) {
+			levels = append(levels, level)
+		}
+	}
+	if len(levels) > 0 {
+		info["supportsReasoningEffort"] = levels
+	}
 	// Zoo Code's own default for a model it isn't told about
 	// (openAiModelInfoSaneDefaults)
-	info["contextWindow"] = 128_000
+	info["contextWindow"] = unknownWindow(128_000)
 	if m.Context > 0 {
 		info["contextWindow"] = m.Context
 	}

@@ -2,15 +2,18 @@
 // Each account of a subscription, and each key, can be kept for some of the
 // provider's models only (#474: 增加账号级别的模型选项). Its row has a badge:
 // one kept for some says how many, always shown; one serving every model
-// says All models, on hover. A click opens the provider's models under the
+// says All models, under its ⋯. A click opens the provider's models under the
 // row as chips; Save posts provider/accountmodels with the account (or the
 // key's id) and the models picked, All models posts none. A click moves
 // nothing and the page stays where it is. A subscription with one account
 // has no badge. Picks left unsaved in the picker go with the editor's own
 // Save, before the provider's (#2862, LoKi): a Save that closed the editor
 // without them said saved and kept the account's old list. A picker with
-// every model unpicked holds that Save with a warning. In English and
-// Chinese.
+// every model unpicked holds that Save with a warning. A key is offered the
+// provider's image and video models too (#7642), by their names (baijiu on
+// Discord). Each Save sends what the picker offered beside the picks, so a
+// model the vendor adds later isn't taken for one the user left out
+// (xybioinfo on X). In English and Chinese.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -43,11 +46,22 @@ const fresh = () => ({
     key: { set: true, masked: "sk-…one" }, balanceToken: { takes: false, set: false }, proxy: "",
     keyList: [{ id: "aaaaaaaaaa", name: "Team", masked: "sk-…one", on: true, active: true }, { id: "bbbbbbbbbb", name: "", masked: "sk-…two", on: true }],
   },
+  // #7642: an OpenAI-compatible provider whose image and video models are
+  // listed apart from its chat models (drawIds, filmIds), one turned off
+  qwen: {
+    id: "qwen", name: "Qwen relay", icon: "generic", chat: "https://qwen.example.com/v1", responses: "", anthropic: "", catalog: "",
+    models: [{ id: "qwen-max", name: "", on: true }], agents: [], fallback: [], headers: {},
+    drawIds: ["Qwen-Image-2.1", "Qwen-Image-1"], drawNames: { "Qwen-Image-2.1": "Qwen Image 2.1" }, hiddenDrawers: ["Qwen-Image-1"],
+    filmIds: ["wan-video"], filmNames: { "wan-video": "Wan Video" },
+    key: { set: true, masked: "sk-…one" }, balanceToken: { takes: false, set: false }, proxy: "",
+    keyList: [{ id: "cccccccccc", name: "", masked: "sk-…one", on: true, active: true }, { id: "dddddddddd", name: "", masked: "sk-…two", on: true }],
+    accountModels: { cccccccccc: ["qwen-max"] },
+  },
 });
 
 function serve(lang, posts) {
   const ps = fresh();
-  const providers = { providers: [ps.codex, ps.claude, ps.relay], presets: [], excluded: [], gateway: { running: true, window: true } };
+  const providers = { providers: [ps.codex, ps.claude, ps.relay, ps.qwen], presets: [], excluded: [], gateway: { running: true, window: true } };
   const state = { agents: [], profiles: [], settings: { lang, theme: "light" } };
   return async (route) => {
     const url = new URL(route.request().url());
@@ -98,6 +112,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       });
       const page = await (await browser.newContext({ viewport: { width: 900, height: 760 }, reducedMotion: "reduce" })).newPage();
       page.setDefaultTimeout(5000);
+      page.setDefaultNavigationTimeout(60000);
       const errors = [];
       page.on("pageerror", (e) => errors.push(e.message));
       const posts = [];
@@ -105,6 +120,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.goto("http://magpie.test/?view=providers");
       await page.locator(".row.provider", { hasText: name }).first().click();
       await page.locator(wait).first().waitFor();
+      // the picker (acctmodels.js) is fetched while a models pill is drawn;
+      // a subscription with one account has none, so nothing is fetched
+      if (await page.locator(".editor .accts .amodels").count()) await page.waitForFunction(() => typeof window.acctModelsBox == "function");
       return { page, errors, posts };
     };
     const row = (page, id) => page.locator(`.editor .accts .acc[data-account-id="${id}"]`);
@@ -120,8 +138,16 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const before = await row(page, id).evaluate((e) => Math.round(e.getBoundingClientRect().top)), sc = await scrolled(page);
       await b.click();
       await page.waitForTimeout(200);
+      // the redraw's soft refresh starts 2px low; WebKit can hold it there past 200ms
+      await page.evaluate(() => Promise.all(document.querySelector("#modal .dialog").getAnimations().map((a) => a.finished.catch(() => {}))));
       assert.equal(await row(page, id).evaluate((e) => Math.round(e.getBoundingClientRect().top)), before, `${id}'s row moved`);
       assert.equal(await scrolled(page), sc, "a click scrolled");
+    };
+    // an unset badge waits under its row's ⋯
+    const reveal = async (page, id) => {
+      if (await pill(page, id).isVisible()) return;
+      await row(page, id).hover();
+      await row(page, id).locator(".acc-more").click();
     };
     const posted = async (posts, n) => {
       for (let i = 0; i < 60 && posts.length === n; i++) await new Promise((r) => setTimeout(r, 50));
@@ -129,17 +155,18 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     };
 
     test(`${engine} ${lang}: a Codex account is kept for some models, and given all again`, async (t) => {
-      const { page, errors, posts } = await open(t, "Codex", ".editor .accts .acc .amodels");
-      // the one kept for gpt-6-mini says so, always; the other says All models on hover only
+      const { page, errors, posts } = await open(t, "Codex", ".editor .accts .acc .amodels.set");
+      // the one kept for gpt-6-mini says so, always; the other says All models under ⋯ only
       assert.equal(await pill(page, "Spare@Example.com").textContent(), w.one);
       assert.equal(await pill(page, "Spare@Example.com").getAttribute("title"), w.only);
       assert.equal(await pill(page, "Spare@Example.com").evaluate((e) => getComputedStyle(e).opacity), "1");
       assert.equal(await pill(page, "me@example.com").textContent(), w.all);
       await page.mouse.move(0, 0);
       await page.waitForTimeout(250);
-      assert.equal(await pill(page, "me@example.com").evaluate((e) => getComputedStyle(e).opacity), "0");
+      assert.equal(await pill(page, "me@example.com").isVisible(), false);
 
       // me: the provider's models it serves agents, none picked; Save waits for one
+      await reveal(page, "me@example.com");
       await still(page, "me@example.com", pill(page, "me@example.com"));
       assert.deepEqual(await chips(page, "me@example.com"), ["gpt-6", "gpt-6-mini"]);
       const save = panel(page, "me@example.com").getByRole("button", { name: w.save, exact: true });
@@ -149,7 +176,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       assert(await save.isEnabled());
       let n = posts.length;
       await save.click();
-      assert.deepEqual(await posted(posts, n), { id: "codex", account: "me@example.com", allow: ["gpt-6"] });
+      assert.deepEqual(await posted(posts, n), { id: "codex", account: "me@example.com", allow: ["gpt-6"], offered: ["gpt-6", "gpt-6-mini"] });
       await panel(page, "me@example.com").waitFor({ state: "detached" });
       assert.equal(await pill(page, "me@example.com").textContent(), w.one);
 
@@ -157,7 +184,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await still(page, "Spare@Example.com", pill(page, "Spare@Example.com"));
       assert.deepEqual(await chips(page, "Spare@Example.com"), ["gpt-6", "gpt-6-mini*"]);
       n = posts.length;
-      await panel(page, "Spare@Example.com").locator("button.action").click();
+      await panel(page, "Spare@Example.com").getByRole("button", { name: w.all, exact: true }).click();
       assert.deepEqual(await posted(posts, n), { id: "codex", account: "Spare@Example.com", allow: [] });
       await page.locator(".editor .acct-models").waitFor({ state: "detached" });
       assert.equal(await pill(page, "Spare@Example.com").textContent(), w.all);
@@ -193,7 +220,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await panel(page, "aaaaaaaaaa").locator(".mchip", { hasText: "big" }).click();
       const n = posts.length;
       await panel(page, "aaaaaaaaaa").getByRole("button", { name: w.save, exact: true }).click();
-      assert.deepEqual(await posted(posts, n), { id: "relay", account: "aaaaaaaaaa", allow: ["cheap", "big"] });
+      assert.deepEqual(await posted(posts, n), { id: "relay", account: "aaaaaaaaaa", allow: ["cheap", "big"], offered: ["big", "cheap"] });
       await page.locator(".editor .acct-models").waitFor({ state: "detached" });
       assert.equal(await pill(page, "aaaaaaaaaa").textContent(), w.two);
       assert.equal(await pill(page, "bbbbbbbbbb").textContent(), w.all);
@@ -207,14 +234,29 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       return posts.slice(n);
     };
 
+    // #7642 (lixiaoxie): a key kept for some models couldn't be given the
+    // image model picked for drawing, so every image was refused 403
+    test(`${engine} ${lang}: a key's picker offers the provider's image and video models`, async (t) => {
+      const { page, errors, posts } = await open(t, "Qwen relay", ".editor .accts .acc .amodels.set");
+      await pill(page, "cccccccccc").click();
+      assert.deepEqual(await chips(page, "cccccccccc"), ["qwen-max*", "Qwen Image 2.1", "Wan Video"], "one turned off in the editor isn't offered; image and video models by their names");
+      await panel(page, "cccccccccc").locator(".mchip", { hasText: "Qwen Image 2.1" }).click();
+      const n = posts.length;
+      await panel(page, "cccccccccc").getByRole("button", { name: w.save, exact: true }).click();
+      assert.deepEqual(await posted(posts, n), { id: "qwen", account: "cccccccccc", allow: ["qwen-max", "Qwen-Image-2.1"], offered: ["qwen-max", "Qwen-Image-2.1", "wan-video"] });
+      await page.locator(".editor .acct-models").waitFor({ state: "detached" });
+      assert.equal(await pill(page, "cccccccccc").textContent(), w.two);
+      assert.deepEqual(errors, []);
+    });
+
     test(`${engine} ${lang}: the editor's Save saves an account's unsaved picks first`, async (t) => {
-      const { page, errors, posts } = await open(t, "Codex", ".editor .accts .acc .amodels");
+      const { page, errors, posts } = await open(t, "Codex", ".editor .accts .acc .amodels.set");
       await pill(page, "Spare@Example.com").click();
       await panel(page, "Spare@Example.com").locator(".mchip", { hasText: /^gpt-6$/ }).click();
       assert.deepEqual(await chips(page, "Spare@Example.com"), ["gpt-6*", "gpt-6-mini*"]);
       const n = posts.length;
       await editorSave(page).click();
-      assert.deepEqual(await settled(posts, n), [{ id: "codex", account: "Spare@Example.com", allow: ["gpt-6-mini", "gpt-6"] }, { saved: "codex" }]);
+      assert.deepEqual(await settled(posts, n), [{ id: "codex", account: "Spare@Example.com", allow: ["gpt-6-mini", "gpt-6"], offered: ["gpt-6", "gpt-6-mini"] }, { saved: "codex" }]);
       await page.locator(".editor").waitFor({ state: "detached" });
       // opened again, the account has both
       await page.locator(".row.provider", { hasText: "Codex" }).first().click();
@@ -225,17 +267,18 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     test(`${engine} ${lang}: the editor's Save saves a key's unsaved picks first`, async (t) => {
       const { page, errors, posts } = await open(t, "Relay", ".editor .accts .acc");
       await row(page, "bbbbbbbbbb").hover();
+      await reveal(page, "bbbbbbbbbb");
       await pill(page, "bbbbbbbbbb").click();
       await panel(page, "bbbbbbbbbb").locator(".mchip", { hasText: "Cheap one" }).click();
       const n = posts.length;
       await editorSave(page).click();
-      assert.deepEqual(await settled(posts, n), [{ id: "relay", account: "bbbbbbbbbb", allow: ["cheap"] }, { saved: "relay" }]);
+      assert.deepEqual(await settled(posts, n), [{ id: "relay", account: "bbbbbbbbbb", allow: ["cheap"], offered: ["big", "cheap"] }, { saved: "relay" }]);
       await page.locator(".editor").waitFor({ state: "detached" });
       assert.deepEqual(errors, []);
     });
 
     test(`${engine} ${lang}: a picker with every model unpicked holds the editor's Save`, async (t) => {
-      const { page, errors, posts } = await open(t, "Codex", ".editor .accts .acc .amodels");
+      const { page, errors, posts } = await open(t, "Codex", ".editor .accts .acc .amodels.set");
       await pill(page, "Spare@Example.com").click();
       await panel(page, "Spare@Example.com").locator(".mchip", { hasText: "gpt-6-mini" }).click();
       const n = posts.length;

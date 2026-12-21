@@ -11,6 +11,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { saidWhole } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const LAUNCH = "CURSOR_LOCAL_AGENT_BASE_URL=http://127.0.0.1:3425/v1 CURSOR_LOCAL_AGENT_API_KEY=magpie-cursor-local '/Applications/Cursor.app/Contents/MacOS/Cursor'";
@@ -69,6 +70,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const copies = [], asked = [];
         const page = await (await browser.newContext({ viewport: { width: 1100, height: 900 } })).newPage();
         page.setDefaultTimeout(5000);
+        page.setDefaultNavigationTimeout(60000);
         page.on("pageerror", (e) => errors.push(e.message));
         await page.route("**/*", server(lang, copies, asked));
         await page.goto("http://magpie.test/");
@@ -82,7 +84,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await sw.click();
         await page.locator(`${row} .ag-conn[aria-checked="true"]`).waitFor();
         assert.deepEqual(asked, ["/api/agents/connect/cursor-local"]);
-        const said = await page.locator("#status").textContent();
+        const said = await saidWhole(page, "cursor-local");
         assert(said.includes(W[lang].said) && said.includes("quit it and open it again"), said);
         assert.deepEqual(copies, [], "nothing copied");
       });

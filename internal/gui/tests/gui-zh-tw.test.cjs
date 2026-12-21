@@ -11,6 +11,7 @@ const path = require("node:path");
 const { test } = require("node:test");
 const { strings } = require("./strings.cjs");
 const { chromium, webkit } = require("playwright");
+const { reach } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 
@@ -64,6 +65,7 @@ for (const [name, engine] of [["webkit", webkit], ["chromium", chromium]]) {
       ]) {
         const page = await (await browser.newContext({ locale: sys, viewport: { width: 1000, height: 760 } })).newPage();
         page.setDefaultTimeout(5000);
+        page.setDefaultNavigationTimeout(60000);
         await page.route("**/*", serve(lang));
         await page.goto("http://magpie.test/");
         await page.waitForFunction(() => typeof locale === "string" && document.documentElement.lang);
@@ -77,7 +79,7 @@ for (const [name, engine] of [["webkit", webkit], ["chromium", chromium]]) {
         assert.ok(got.offered.includes("zh-TW:繁體中文") && got.offered.includes("zh:简体中文"), got.offered.join());
         if (want === "zh-TW") {
           assert.equal(got.lang, "zh-TW");
-          assert.deepEqual(got.nav, ["Agent", "會話", "資源庫", "供應商", "路由"]);
+          assert.deepEqual(got.nav, ["Agent", "會話", "資源庫", "Artifacts", "供應商"]);
           assert.deepEqual(got.units, ["1.33 億", "6.8 萬"]);
         }
         if (want === "zh") assert.deepEqual(got.units, ["1.33 亿", "6.8 万"]);
@@ -85,10 +87,11 @@ for (const [name, engine] of [["webkit", webkit], ["chromium", chromium]]) {
       }
       // Settings → Language is one menu button showing the language picked
       // (1ooogle on X): it fits its row on a wide and a narrow window, and
-      // its menu lists all six, none cut short
+      // its menu lists all seven, none cut short
       for (const width of [1000, 440]) {
         const page = await (await browser.newContext({ locale: "zh-TW", viewport: { width, height: 760 } })).newPage();
         page.setDefaultTimeout(5000);
+        page.setDefaultNavigationTimeout(60000);
         await page.route("**/*", serve("zh-TW"));
         await page.goto("http://magpie.test/");
         await page.locator("#prefs").click();
@@ -106,11 +109,13 @@ for (const [name, engine] of [["webkit", webkit], ["chromium", chromium]]) {
         assert.equal(fit.shown, "繁體中文");
         assert.ok(fit.inside && !fit.sideways && !fit.cut, `${width}px: ${JSON.stringify(fit)}`);
         assert.ok(fit.units, "Number units (萬 / 億) is offered in Traditional Chinese too");
-        await page.locator("#langPick").click();
+        const language = page.locator("#langPick");
+        await reach(page, language);
+        await language.click();
         const items = page.locator(".proto-menu .pm-item");
         await items.first().waitFor();
         const menu = await items.evaluateAll((bs) => bs.map((b) => { const n = b.querySelector(".pm-name"); return { name: n.textContent, cut: n.scrollWidth > n.clientWidth + 1, inside: b.getBoundingClientRect().right <= innerWidth }; }));
-        assert.deepEqual(menu.map((m) => m.name), ["跟隨系統", "English", "简体中文", "繁體中文", "日本語", "Deutsch"]);
+        assert.deepEqual(menu.map((m) => m.name), ["跟隨系統", "English", "简体中文", "繁體中文", "日本語", "Deutsch", "한국어"]);
         assert.ok(menu.every((m) => !m.cut && m.inside), `${width}px menu: ${JSON.stringify(menu)}`);
         await page.close();
       }

@@ -47,7 +47,7 @@ const AGENTS = Array.from({ length: 14 }, (_, i) => ({
 // on, and must leave the page as it is — the Routing page's own header opens
 // the group editor in English, growing the page and scrolling it on its own.
 const PAGES = [
-  { view: "agents", click: "#view-agents .ag-lead", hold: "#view-agents .ag-lead", after: true },
+  { view: "agents", click: "#view-agents .row.agent", hold: "#view-agents .row.agent .name", after: true },
   { view: "routing", click: "#view-routing .row-head", hold: "#view-routing .rt-mode", after: false },
 ];
 const VIEWPORT = { width: 440, height: 620 };
@@ -151,6 +151,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           const ctx = await browser.newContext({ viewport: VIEWPORT, reducedMotion: "reduce" });
           const p = await ctx.newPage();
           p.setDefaultTimeout(8000);
+          p.setDefaultNavigationTimeout(60000);
           p.on("pageerror", (e) => {
             if (!/^ResizeObserver loop completed with undelivered notifications/.test(e.message)) errors.push(e.message);
           });

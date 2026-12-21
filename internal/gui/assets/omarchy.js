@@ -23,6 +23,9 @@
     // on the root and the body both, so neither the light/dark palettes nor
     // the panel's own tints (set on the body) win over the theme
     style.textContent = `:root.omarchy, :root.omarchy body { ${decls} color-scheme: ${th.mode === "light" ? "light" : "dark"}; }`;
+    // a theme picked in Omarchy's menu shows everywhere in one frame
+    // (app.js themeSwap); the first is drawn before app.js is there
+    window.themeSwap?.();
     for (const e of document.querySelectorAll(".om-theme-name")) e.textContent = th.name || "";
     window.omarchyTheme = th;
     window.dispatchEvent(new CustomEvent("omarchy-theme", { detail: th }));
@@ -36,7 +39,7 @@
   async function poll() {
     if (document.visibilityState === "visible") {
       try {
-        const r = await fetch("/api/omarchy", { cache: "no-store" });
+        const r = await fetch("api/omarchy", { cache: "no-store" });
         if (r.ok) apply(await r.json());
       } catch {}
     }

@@ -111,6 +111,9 @@ func TestSealedTaskStillGoesToTheLeadsProviderAfterItsReplyBrokeOff(t *testing.T
 	codexSubTurn(s, "xxxx/gpt-6-astra", "lead-1", "", leadAsk)
 	codexSubTurn(s, "xxxx/gpt-6-astra", "worker-1", "lead-1", sealedTaskFernet)
 	relay.setOverload(false)
+	// a turn while xxxx rests for its overload is told the 529 without
+	// asking (overloadHeld): the task's next turn comes after
+	overloadsOver(t, "xxxx")
 	asked := relay.requests()
 	rec := codexSubTurn(s, "xxxx/gpt-6-astra", "lead-1", "", leadAsk+","+sealedReplyFernet)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "on it") {
@@ -191,10 +194,26 @@ func TestSealedTaskLogDoesNotOpenItToAnotherProvider(t *testing.T) {
 // lead; with that forgotten, the usage log still names the account, and
 // the task doesn't go to the group's other account first.
 func TestSealedTaskGoesToTheLeadsLoggedAccountFirst(t *testing.T) {
-	var tried []string
+	// the turns asked of the backend, by account; anything else the
+	// backend is asked (an account's model list, a late request of an
+	// earlier test's) is no try, and is logged for what it was (#7914)
+	var mu sync.Mutex
+	var turns []string
+	tried := func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return strings.Join(turns, ",")
+	}
 	chatgpt(t, func(w http.ResponseWriter, r *http.Request) {
 		io.ReadAll(r.Body)
-		tried = append(tried, r.Header.Get("chatgpt-account-id"))
+		if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/responses") {
+			t.Logf("not a turn: %s %s (account %q, %s)", r.Method, r.URL, r.Header.Get("chatgpt-account-id"), r.Header.Get("User-Agent"))
+			http.NotFound(w, r)
+			return
+		}
+		mu.Lock()
+		turns = append(turns, r.Header.Get("chatgpt-account-id"))
+		mu.Unlock()
 		io.WriteString(w, sse(`data: {"type":"response.output_text.delta","delta":"on it"}`,
 			`data: {"type":"response.completed","response":{"id":"r1","status":"completed","output":[]}}`))
 	})
@@ -218,13 +237,25 @@ func TestSealedTaskGoesToTheLeadsLoggedAccountFirst(t *testing.T) {
 		s.Handler().ServeHTTP(rec, req)
 		return rec
 	}
-	if rec := ask(New(), "lead-1", "", "spare@example.com", leadAsk); rec.Code != 200 || strings.Join(tried, ",") != "acct-2" {
-		t.Fatalf("lead: %d %s (tried %v)", rec.Code, rec.Body.String(), tried)
+	if rec := ask(New(), "lead-1", "", "spare@example.com", leadAsk); rec.Code != 200 || tried() != "acct-2" {
+		t.Fatalf("lead: %d %s (tried %q)", rec.Code, rec.Body.String(), tried())
 	}
 	forgetSticks(t)
-	tried = nil
+	mu.Lock()
+	turns = nil
+	mu.Unlock()
 	rec := ask(New(), "worker-1", "lead-1", "", sealedTaskFernet)
-	if rec.Code != 200 || grok.n != 0 || strings.Join(tried, ",") != "acct-2" {
-		t.Fatalf("subagent: %d %s, grok asked %d times, accounts tried %v", rec.Code, rec.Body.String(), grok.n, tried)
+	if rec.Code != 200 || grok.n != 0 || tried() != "acct-2" {
+		t.Fatalf("subagent: %d %s, grok asked %d times, accounts tried %q", rec.Code, rec.Body.String(), grok.n, tried())
+	}
+}
+
+// overloadsOver waits out the overload rests of provider id's accounts.
+func overloadsOver(t *testing.T, id string) {
+	t.Helper()
+	for _, r := range RestsUnder(id) {
+		if overloadRested(r) {
+			time.Sleep(time.Until(r.Until))
+		}
 	}
 }

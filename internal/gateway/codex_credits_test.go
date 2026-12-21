@@ -67,7 +67,8 @@ func TestCodexNoCreditsEveryAccount(t *testing.T) {
 	if tried, _ := b.seen(); code != 429 || tried != "" {
 		t.Fatalf("%d tried %q: %s", code, tried, body)
 	}
-	for _, want := range []string{"rate_limit_error", "set in magpie not to spend its credits", "me@example.com", "spare@example.com", "if an account holds credits, let it spend them", "quota credits"} {
+	// the wait is hours away, so Codex is told it as a used-up allowance that ends the turn (far_reset.go)
+	for _, want := range []string{"usage_limit_reached", "set in magpie not to spend its credits", "me@example.com", "spare@example.com", "if an account holds credits, let it spend them", "quota credits"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("no %q in %s", want, body)
 		}
@@ -129,8 +130,14 @@ func TestCodexNoCreditsSpendsAReset(t *testing.T) {
 		t.Fatalf("traced %v", got)
 	}
 	// the account it was spent on is in the trace's order, tried, not
-	// left out
-	r := srv.Trace(t.Context(), 0, 0).Routes[0]
+	// left out; the first request, refused before routing, has a row of
+	// its own beside it
+	routes := srv.Trace(t.Context(), 0, 0).Routes
+	i := slices.IndexFunc(routes, func(r Route) bool { return r.Status == 200 })
+	if i < 0 || len(routes) != 2 {
+		t.Fatalf("routes %+v; want the refused one and the answered one", routes)
+	}
+	r := routes[i]
 	if len(r.Order) != 1 || r.Order[0].Who != "me@example.com" || r.Order[0].Capped != 0 || len(r.Left) != 0 {
 		t.Fatalf("order %+v left %+v", r.Order, r.Left)
 	}
@@ -324,21 +331,44 @@ func TestCodexCreditsNoLongRest(t *testing.T) {
 	})
 }
 
-// Every account all but used up: the one that goes on on its credits is
-// asked before one with nothing to go on with, though it has used more,
-// and the trace says it holds them (豆子 on Discord).
+// Every account all but used up: one at 99% with no credits is asked
+// before one at 100% that goes on on its credits, as what it has left
+// of its allowance costs nothing more (#8141); the trace says the second
+// holds them.
 func TestCodexCreditsFirstOfTheSpent(t *testing.T) {
 	codexSignedIn(t, "spare@example.com")
-	b := newResetBackend(t, "acct-1")
+	b := newResetBackend(t)
 	b.credits["acct-2"] = true
 	creditsUsage(t, map[string]float64{"me@example.com": 99, "spare@example.com": 100}, "spare@example.com")
 	srv := New()
 	code, body := resetPost(t, srv)
-	if tried, _ := b.seen(); code != 200 || !strings.Contains(body, "pong") || tried != "acct-2" {
+	if tried, _ := b.seen(); code != 200 || !strings.Contains(body, "pong") || tried != "acct-1" {
 		t.Fatalf("%d %s tried %s", code, body, tried)
 	}
 	rs := srv.Trace(t.Context(), 0, 0).Routes
-	if len(rs) == 0 || len(rs[0].Order) != 2 || rs[0].Order[0].Who != "spare@example.com" || !rs[0].Order[0].Credits || rs[0].Order[1].Credits {
+	if len(rs) == 0 || len(rs[0].Order) != 2 || rs[0].Order[0].Who != "me@example.com" || rs[0].Order[0].Credits || !rs[0].Order[1].Credits {
 		t.Fatalf("order %+v", rs)
+	}
+}
+
+// The account on its credits is asked only once the one at 99% is
+// refused (#8141): that turn goes on to it at once, and the next goes
+// to it first while the refused one rests.
+func TestCodexCreditsOnlyAfterTheEdgeIsRefused(t *testing.T) {
+	codexSignedIn(t, "spare@example.com")
+	b := newResetBackend(t, "acct-1") // refused: its allowance is out
+	b.credits["acct-2"] = true
+	creditsUsage(t, map[string]float64{"me@example.com": 99, "spare@example.com": 100}, "spare@example.com")
+	srv := New()
+	code, body := resetPost(t, srv)
+	if tried, _ := b.seen(); code != 200 || !strings.Contains(body, "pong") || tried != "acct-1,acct-2" {
+		t.Fatalf("%d %s tried %s", code, body, tried)
+	}
+	b.mu.Lock()
+	b.tried = nil
+	b.mu.Unlock()
+	code, body = resetPost(t, srv)
+	if tried, spent := b.seen(); code != 200 || !strings.Contains(body, "pong") || tried != "acct-2" || spent != "" {
+		t.Fatalf("after the refusal: %d %s tried %s, reset spent on %q", code, body, tried, spent)
 	}
 }

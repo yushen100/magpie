@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/pprof"
+	"slices"
 	"time"
 
 	"github.com/yetone/magpie/internal/provider"
@@ -64,7 +65,7 @@ func goroutinesRefused(r *http.Request) string {
 // loopback Host.
 func (s *Server) dumpFirst(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet && r.URL.Path == GoroutinesPath && goroutinesRefused(r) == "" {
+		if r.Method == http.MethodGet && r.URL.Path == GoroutinesPath && goroutinesRefused(r) == "" && dumpKeyed(r) {
 			s.goroutineDump(w, r)
 			return
 		}
@@ -72,11 +73,21 @@ func (s *Server) dumpFirst(next http.Handler) http.Handler {
 	})
 }
 
+// dumpKeyed says r may have the dump ahead of lanGuard as far as the local
+// key goes: none was ever made, so none is asked here, or r carries it.
+// Whether one is asked is in settings, which dumpFirst doesn't read, so a
+// dump asked without the key while one was made goes through lanGuard,
+// which asks it while settings do (KeyHere), and serves it after as before.
+func dumpKeyed(r *http.Request) bool {
+	k := LocalKeyMade()
+	return k == "" || slices.ContainsFunc(callerKeys(r), func(v string) bool { return wslToken(v, k) != "" })
+}
+
 // goroutineDump answers GoroutinesPath: the dump as text, with
 // GoroutineStats in GoroutineStatsHeader.
 func (s *Server) goroutineDump(w http.ResponseWriter, r *http.Request) {
 	if why := goroutinesRefused(r); why != "" {
-		log.Printf("refused %s %s from %s: %s", r.Method, r.URL.Path, r.RemoteAddr, why)
+		log.Printf("refused %s %s from %s: %s", r.Method, r.URL.Path, PeerText(r), why)
 		writeError(w, provider.Chat, http.StatusForbidden, why)
 		return
 	}

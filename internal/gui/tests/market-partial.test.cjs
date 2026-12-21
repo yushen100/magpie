@@ -87,10 +87,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const context = await browser.newContext({ viewport: { width: 520, height: 760 }, reducedMotion: "reduce" });
       const page = await context.newPage();
       page.setDefaultTimeout(6000);
+      page.setDefaultNavigationTimeout(60000);
       const errors = [];
       page.on("pageerror", (e) => errors.push(e.message));
       await page.route("**/*", serve(lang));
-      await page.addInitScript(() => { if (!localStorage.getItem("magpie.libTab")) localStorage.setItem("magpie.libTab", "skills"); });
+      await page.addInitScript(() => { if (!localStorage.getItem("magpie.libTab")) localStorage.setItem("magpie.libTab", "skills"); localStorage.setItem("magpie.skillPart", "discover"); localStorage.setItem("magpie.mcpPart", "discover"); });
       t.after(() => browser.close());
       await page.goto("http://magpie.test/?view=library");
       const box = page.locator('#view-library .mk[data-market="skills"]');

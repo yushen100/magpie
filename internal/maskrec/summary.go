@@ -14,6 +14,7 @@ type dayAgg struct {
 	requests  int
 	n         int
 	warned    int // places a value went as written, the user told
+	unread    int // images sent as written, their text not read
 	blocked   int // requests held back
 	hours     [24]int
 	kinds     map[string]int // each place counted
@@ -43,6 +44,10 @@ func (a *dayAgg) add(r Record) {
 	for _, v := range r.Values {
 		if v.Action == "warn" { // not masked: told, not kept as one
 			a.warned += v.N
+			continue
+		}
+		if v.Action == Unread { // an image sent as written: no value in it
+			a.unread += v.N
 			continue
 		}
 		a.kinds[v.Kind] += v.N
@@ -116,23 +121,36 @@ type Seen struct {
 	N           int       `json:"n"`
 	Requests    int       `json:"requests"`
 	Last        time.Time `json:"last"`
+	// Restarted: last masked before this magpie started (Before), so
+	// what it stood for went with the magpie before, not let go for
+	// newer values
+	Restarted bool `json:"restarted,omitempty"`
+	// Allowed: on Never mask now (filled by the GUI layer from settings and
+	// the masker's memory; maskrec itself holds neither values nor settings)
+	Allowed bool `json:"allowed,omitempty"`
 }
 
 // Summary is what masking did over some days.
 type Summary struct {
-	Days      []Day          `json:"days"` // oldest first, each day of them
-	Requests  int            `json:"requests"`
-	N         int            `json:"n"`
-	Distinct  int            `json:"distinct"`
-	Warned    int            `json:"warned,omitempty"`  // places a value went as written, the user told
-	Blocked   int            `json:"blocked,omitempty"` // requests held back
-	Hours     [24]int        `json:"hours"`             // places, by the hour of the day
-	Kinds     []Count        `json:"kinds"`
-	By        map[string]int `json:"by"` // different values by the finder that found each
-	Agents    []Count        `json:"agents"`
-	Providers []Count        `json:"providers"`
-	Values    []Seen         `json:"values"` // the most masked first, at most topValues
-	Since     string         `json:"since,omitempty"`
+	Days       []Day          `json:"days"` // oldest first, each day of them
+	Requests   int            `json:"requests"`
+	N          int            `json:"n"`
+	Distinct   int            `json:"distinct"`
+	Warned     int            `json:"warned,omitempty"`  // places a value went as written, the user told
+	Unread     int            `json:"unread,omitempty"`  // images sent as written, their text not read
+	Blocked    int            `json:"blocked,omitempty"` // requests held back
+	PutBack    int            `json:"putBack"`
+	NotPutBack int            `json:"notPutBack"`
+	Hours      [24]int        `json:"hours"` // places, by the hour of the day
+	Kinds      []Count        `json:"kinds"`
+	By         map[string]int `json:"by"` // different values by the finder that found each
+	Agents     []Count        `json:"agents"`
+	Providers  []Count        `json:"providers"`
+	Values     []Seen         `json:"values"` // the most masked first, at most topValues
+	Since      string         `json:"since,omitempty"`
+	// Checked: each agent's turns masking looked over, or that went as
+	// written to a model set to go unmasked, nothing masked or not
+	Checked []Looked `json:"checked"`
 }
 
 const topValues = 60
@@ -150,6 +168,7 @@ func Sum(days int) Summary {
 	if fs := files(dir); len(fs) > 0 {
 		out.Since = fs[0].day
 	}
+	var dayNames []string
 	vals := map[string]*Seen{}
 	kinds := map[string]*Count{}
 	kindVals := map[string]map[string]bool{}
@@ -157,6 +176,7 @@ func Sum(days int) Summary {
 	whom := map[string]map[string]int{}
 	for i := days - 1; i >= 0; i-- {
 		d := now.AddDate(0, 0, -i).Format(dayForm)
+		dayNames = append(dayNames, d)
 		var a *dayAgg
 		if inTest() {
 			a = memDay(d)
@@ -167,6 +187,7 @@ func Sum(days int) Summary {
 		out.Requests += a.requests
 		out.N += a.n
 		out.Warned += a.warned
+		out.Unread += a.unread
 		out.Blocked += a.blocked
 		for h, n := range a.hours {
 			out.Hours[h] += n
@@ -179,18 +200,7 @@ func Sum(days int) Summary {
 			kinds[k].N += n
 		}
 		for p, v := range a.vals {
-			s := vals[p]
-			if s == nil {
-				s = &Seen{Placeholder: p, Kind: v.kind, By: v.by, Head: v.head, Len: v.len}
-				vals[p] = s
-			} else if s.By == "known" && v.by != "known" {
-				s.By = v.by
-			}
-			s.N += v.n
-			s.Requests += v.requests
-			if v.last.After(s.Last) {
-				s.Last = v.last
-			}
+			mergeSeen(vals, p, v)
 			kindVals[v.kind][p] = true
 		}
 		merge(who, a.agents)
@@ -198,19 +208,11 @@ func Sum(days int) Summary {
 	}
 	out.Distinct = len(vals)
 	for _, s := range vals {
+		s.Restarted = s.Last.Before(started)
 		out.By[s.By]++
 		out.Values = append(out.Values, *s)
 	}
-	sort.Slice(out.Values, func(i, j int) bool {
-		a, b := out.Values[i], out.Values[j]
-		if a.N != b.N {
-			return a.N > b.N
-		}
-		return a.Placeholder < b.Placeholder
-	})
-	if len(out.Values) > topValues {
-		out.Values = out.Values[:topValues]
-	}
+	out.Values = rankSeen(out.Values)
 	for k, c := range kinds {
 		c.Distinct = len(kindVals[k])
 		out.Kinds = append(out.Kinds, *c)
@@ -218,7 +220,74 @@ func Sum(days int) Summary {
 	out.Kinds = ranked(out.Kinds)
 	out.Agents = counts(who)
 	out.Providers = counts(whom)
+	out.Checked = lookedOver(dayNames)
+	out.PutBack, out.NotPutBack = restoredOver(dayNames)
 	return out
+}
+
+// SeenValues is every distinct value over the days days up to today that match
+// takes (nil takes all), ranked most-masked first, at most topValues. Unlike
+// Sum.Values it filters before capping to topValues, so searching or hiding
+// Never-mask entries still finds values ranked past the top 60. match runs
+// after the store's lock is released.
+func SeenValues(days int, match func(Seen) bool) []Seen {
+	if days <= 0 {
+		days = 7
+	}
+	now := clock().Local()
+	dir := Dir()
+	vals := map[string]*Seen{}
+	store.mu.Lock()
+	for i := days - 1; i >= 0; i-- {
+		d := now.AddDate(0, 0, -i).Format(dayForm)
+		var a *dayAgg
+		if inTest() {
+			a = memDay(d)
+		} else {
+			a = day(filepath.Join(dir, d+".jsonl"))
+		}
+		for p, v := range a.vals {
+			mergeSeen(vals, p, v)
+		}
+	}
+	store.mu.Unlock()
+	out := []Seen{}
+	for _, s := range vals {
+		s.Restarted = s.Last.Before(started)
+		if match == nil || match(*s) {
+			out = append(out, *s)
+		}
+	}
+	return rankSeen(out)
+}
+
+func mergeSeen(vals map[string]*Seen, p string, v *valAgg) {
+	s := vals[p]
+	if s == nil {
+		s = &Seen{Placeholder: p, Kind: v.kind, By: v.by, Head: v.head, Len: v.len}
+		vals[p] = s
+	} else if s.By == "known" && v.by != "known" {
+		s.By = v.by
+	}
+	s.N += v.n
+	s.Requests += v.requests
+	if v.last.After(s.Last) {
+		s.Last = v.last
+	}
+}
+
+func rankSeen(vs []Seen) []Seen {
+	sort.Slice(vs, func(i, j int) bool {
+		a, b := vs[i], vs[j]
+		if a.N != b.N {
+			return a.N > b.N
+		}
+		return a.Placeholder < b.Placeholder
+	})
+	if len(vs) > topValues {
+		vs = vs[:topValues]
+	}
+	return vs
 }
 
 func merge(into, from map[string]map[string]int) {

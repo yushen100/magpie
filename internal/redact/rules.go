@@ -5,9 +5,11 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+
+	"github.com/yetone/magpie/internal/lazyre"
 )
 
-// Rule is one the user added (Settings → Privacy) for a secret magpie's own
+// Rule is one the user added (Settings → Privacy & Security) for a secret magpie's own
 // rules don't know, a gateway's key say (#195): what its placeholders are
 // called, and the prefix its values start with or a pattern for them. Its
 // values are masked with the secrets, as they are: the same placeholder
@@ -134,7 +136,7 @@ func customRules(in []Rule) []rule {
 		if re == nil {
 			continue
 		}
-		c := rule{kind: RuleKind(r.Kind), yours: true, re: re, ok: func(v string) bool { return len(v) >= minCustomLen }}
+		c := rule{kind: RuleKind(r.Kind), yours: true, re: lazyre.Of(re), ok: func(v string) bool { return len(v) >= minCustomLen }}
 		if r.Prefix != "" {
 			c.markers = []string{r.Prefix}
 		}

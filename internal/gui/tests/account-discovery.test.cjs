@@ -1,5 +1,5 @@
 // Run with Node's test runner and Playwright on the module path; see README.md.
-// Settings → Privacy → Subscription accounts (#1535, MaxHaiCom): whether
+// Settings → Privacy & Security → Subscription accounts (#1535, MaxHaiCom): whether
 // magpie reads the agents' own sign-ins (Claude Code's and Codex's files,
 // the Keychain) at all. On by default; Off first asks, naming the
 // subscriptions it stops (#1761: a click that didn't mean it left a user with
@@ -14,7 +14,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
-const { openPart } = require("./reader.cjs");
+const { openPart, reach } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 
@@ -75,6 +75,7 @@ async function open(browser, lang, width, posts, over) {
   const context = await browser.newContext({ viewport: { width, height: 900 }, reducedMotion: "reduce" });
   const page = await context.newPage();
   page.setDefaultTimeout(5000);
+  page.setDefaultNavigationTimeout(60000);
   page.on("pageerror", (e) => errors.push(e.message));
   await page.route("**/*", server(lang, posts, over));
   await page.goto("http://magpie.test/?view=usage");
@@ -103,13 +104,16 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           const { context, page, errors } = await open(browser, lang, width, posts);
           const box = page.locator("#discoveryList");
           const opts = box.locator(".opt");
-          assert.equal((await page.locator("#setPage-privacy .row-head .label").last().textContent()).trim(), head);
+          // the heading right above the list (Agents' session history follows it)
+          assert.equal((await box.evaluate((b) => b.previousElementSibling.querySelector(".label").textContent)).trim(), head);
           assert.equal((await box.locator(".name").textContent()).trim(), name);
           const sub = (await box.locator(".sub").textContent()).trim();
           assert(sub.includes("Claude Code") && sub.includes("Codex"), "the sub names what is read: " + sub);
           if (lang !== "en") assert(!sub.startsWith("Read the accounts"), lang + " sub not translated");
-          // the same Off and On as Mask secrets above it
-          assert.deepEqual(await opts.allTextContents(), await page.locator("#redactList .row").first().locator(".opt").allTextContents());
+          // the same Off and On as Mask secrets above it (the list opens
+          // with "What was masked", an Open onto Insights › Masking, which
+          // has no Off and On of its own)
+          assert.deepEqual(await opts.allTextContents(), await page.locator("#redactList .row").filter({ has: page.locator(".opt") }).first().locator(".opt").allTextContents());
           assert.equal(await opts.nth(1).evaluate((b) => b.classList.contains("on")), true, "On by default");
 
           const row = box.locator(".row");
@@ -167,8 +171,9 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
             "a save of another setting turned discovery back on");
 
           // Mask secrets on draws what is done with each kind above it
-          await toRow();
-          await page.locator("#discoveryList .opt").nth(1).click();
+          const on = page.locator('#discoveryList [data-seg="on"]');
+          await reach(page, on);
+          await on.click();
           for (let i = 0; i < 50 && posts.length < 2; i++) await page.waitForTimeout(50);
           assert.deepEqual(posts.at(-1), { off: false });
           await page.waitForFunction(() => document.querySelectorAll("#discoveryList .opt")[1]?.classList.contains("on"));

@@ -5,6 +5,8 @@
 // that folder themselves, and a click on another chip or All never sends
 // them; a skill's Remove says what really happens to its folder. No click
 // moves the page. In English and Chinese. No backend: the API is faked here.
+// The Skills tab is in parts: the skill put there by hand is on In your
+// agents' part, the library's skills on the library's.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
@@ -95,11 +97,14 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       if (errors.length) console.log(errors);
       await browser.close();
     });
-    const open = async (lang, posts) => {
-      const ctx = await browser.newContext({ viewport: { width: 980, height: 800 } });
-      await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); } catch {} });
+    const open = async (lang, posts, part = "library") => {
+      // 900 tall: the Update by themselves switch sits over the list since
+      // #8487, and the clicks below are made where the rows are, unscrolled
+      const ctx = await browser.newContext({ viewport: { width: 980, height: 900 } });
+      await ctx.addInitScript((part) => { try { localStorage.setItem("magpie.libTab", "skills"); localStorage.setItem("magpie.skillPart", part); } catch {} }, part);
       const page = await ctx.newPage();
       page.setDefaultTimeout(5000);
+      page.setDefaultNavigationTimeout(60000);
       page.on("pageerror", (e) => errors.push(e.message));
       await page.route("http://magpie.test/**", server(lang, posts));
       await page.goto("http://magpie.test/");
@@ -110,10 +115,15 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await page.waitForFunction(() => !document.querySelector("#view-library").getAnimations({ subtree: true }).some((a) => a.playState === "running" && isFinite(a.effect.getComputedTiming().endTime)));
       return page;
     };
-    const row = (page, name) => page.locator("#view-library .lib-row").filter({ has: page.locator(".name", { hasText: new RegExp("^" + name) }) });
+    const row = (page, name) => page.locator("#view-library .lib-row:not(.lib-hub)").filter({ has: page.locator(".name", { hasText: new RegExp("^" + name) }) });
     const click = async (page, loc) => {
+      // a click where the button is: Playwright's own click scrolls a
+      // thing it finds still moving into view, which the reader's doesn't
       const top = await page.evaluate(() => document.querySelector("#view-library").scrollTop);
-      await loc.click();
+      await loc.waitFor();
+      const b = await loc.boundingBox();
+      assert(b && b.y >= 0 && b.y + b.height <= page.viewportSize().height, `${loc} is out of view: ${JSON.stringify(b)}`);
+      await page.mouse.click(b.x + b.width / 2, b.y + b.height / 2);
       assert.equal(await page.evaluate(() => document.querySelector("#view-library").scrollTop), top);
     };
     const lit = (r) => r.locator(".lib-ag[data-agent]").evaluateAll((cs) => cs.filter((c) => c.getAttribute("aria-pressed") === "true").map((c) => c.dataset.agent));
@@ -122,7 +132,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       const w = words[lang];
       await t.test(lang + ": a skill in the library's folder is shown, and brought in where it is", async () => {
         const posts = [];
-        const page = await open(lang, posts);
+        const page = await open(lang, posts, "found");
         const r = row(page, "hand");
         await r.waitFor();
         assert.equal(await r.locator(".lib-src > span").first().textContent(), w.here);
@@ -130,6 +140,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const b = r.locator("button.action");
         assert.equal(await b.getAttribute("title"), w.bring);
         await click(page, b);
+        await click(page, page.locator(".proto-menu .pm-go"));
         await page.waitForFunction(() => ![...document.querySelectorAll("#view-library .lib-row .name")].some((n) => n.textContent === "hand" && n.closest(".lib-row").querySelector("button.action")));
         assert.deepEqual(posts, [{ import: "hand" }]);
         await page.close();

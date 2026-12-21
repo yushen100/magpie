@@ -13,6 +13,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
+const { expectStatus } = require("./reader.cjs");
 const { chromium, webkit } = require("playwright");
 
 const assets = path.resolve(__dirname, "../assets");
@@ -102,9 +103,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await t.test(`${lang} at ${width}px, ${single ? "one group" : "two groups"}`, async () => {
         const w = words[lang], posts = [], st = { single };
         const ctx = await browser.newContext({ viewport: { width, height: 1100 } });
-        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); } catch {} });
+        await ctx.addInitScript(() => { try { localStorage.setItem("magpie.libTab", "skills"); localStorage.setItem("magpie.skillPart", "library"); } catch {} });
         const page = await ctx.newPage();
         page.setDefaultTimeout(5000);
+        page.setDefaultNavigationTimeout(60000);
         page.on("pageerror", (e) => errors.push(e.message));
         await page.route("**/*", server(lang, posts, st));
         await page.goto("http://magpie.test/");
@@ -128,15 +130,17 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.equal(await v.locator(".row-head button.lib-cleanup").count(), single ? 1 : 0, "where Clean up is");
         // Update N leaves the gone ones out
         const updN = v.locator("button.lib-updall:not(.lib-cleanup)", { hasText: w.updN });
-        assert(await updN.count() >= 1, "Update 1");
+        // once, in the bar: a group heading's Update for every update there
+        // is says it twice (jtbbtnt54249 on X)
+        assert.equal(await updN.count(), 1, "Update 1");
+        assert.equal(await v.locator(".lib-skillshead button.lib-updall:not(.lib-cleanup)", { hasText: w.updN }).count(), 1, "Update 1 in the bar");
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, "no sideways scroll");
         if (shots) await page.screenshot({ path: path.join(shots, `skill-gone-${engine}-${lang}-${width}-${single ? 1 : 2}.png`) });
 
         // Update N says the gone ones apart from failures
         await press(page, updN.first());
-        await page.waitForFunction((s) => document.querySelector("#status")?.textContent.trim() === s, w.updated).catch(() => {});
+        await expectStatus(page, w.updated, { trim: true, posts });
         assert.deepEqual(posts[0], { what: "update-some", body: { names: ["minimal"] } });
-        assert.equal((await page.locator("#status").textContent()).trim(), w.updated);
 
         const before = await scrolls(page);
         await press(page, clean);

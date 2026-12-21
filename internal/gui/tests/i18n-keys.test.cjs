@@ -26,10 +26,10 @@ test("no language has a key twice", () => {
 
 test("a plugin's words are said in every language", () => {
   for (const { file, dict } of strings().files.slice(1)) {
-    assert.deepEqual(Object.keys(dict).sort(), ["de", "ja", "zh", "zh-TW"], file);
+    assert.deepEqual(Object.keys(dict).sort(), ["de", "ja", "ko", "zh", "zh-TW"], file);
     const zh = Object.keys(dict.zh);
     assert.ok(zh.length, `${file} says nothing`);
-    for (const lang of ["zh-TW", "ja", "de"]) assert.deepEqual(Object.keys(dict[lang]).sort(), [...zh].sort(), `${file} ${lang}`);
+    for (const lang of ["zh-TW", "ja", "de", "ko"]) assert.deepEqual(Object.keys(dict[lang]).sort(), [...zh].sort(), `${file} ${lang}`);
   }
 });
 
@@ -45,17 +45,40 @@ test("a plugin's words are its own", () => {
     for (const e of fs.readdirSync(d, { withFileTypes: true })) {
       const p = path.join(d, e.name);
       if (e.isDirectory()) {
-        if (!["node_modules", ".git", "site", "tests", "testdata", "docs"].includes(e.name)) walk(p);
-      } else if (/\.(go|js|html|css)$/.test(e.name) && e.name !== "i18n.js") texts.push([p, fs.readFileSync(p, "utf8")]);
+        // third_party is vendored code, which says nothing to the window
+        if (!["node_modules", ".git", "site", "tests", "testdata", "docs", "third_party"].includes(e.name)) walk(p);
+      } else if (/\.(go|js|html|css)$/.test(e.name) && e.name !== "i18n.js" && !e.name.endsWith("_test.go")) {
+        // a Go test says nothing to the window: claude_image_budget_test.go's
+        // "turn i, with an image" turned this red for a day (#6877)
+        let text = fs.readFileSync(p, "utf8");
+        // a comment line says nothing to the window: Go's "(View routing,
+        // the …" and "Use the library's sets …" cite a plugin's words
+        // (#5332, #5327, #5426, #5482)
+        if (/\.(go|js)$/.test(e.name)) text = text.split("\n").filter((l) => !/^\s*\/\//.test(l)).join("\n");
+        // nor does a CSS comment: app.css's note on privacymodel.js's rows
+        // cited "Read images with a local model" and turned this red (#10688)
+        if (e.name.endsWith(".css")) text = text.replace(/\/\*[\s\S]*?\*\//g, "");
+        texts.push([p, text]);
+      }
     }
   };
   walk(repo);
+  // said as words, not inside longer ones: a comment's "fetchClaudeRuns
+  // asks" doesn't say Library's "Runs as" (#3897)
+  const letter = /[\p{L}\p{N}_]/u;
+  const says = (s, w) => {
+    for (let i = s.indexOf(w); i >= 0; i = s.indexOf(w, i + 1)) {
+      const glued = (letter.test(w[0]) && letter.test(s[i - 1] ?? "")) || (letter.test(w.at(-1)) && letter.test(s[i + w.length] ?? ""));
+      if (!glued) return true;
+    }
+    return false;
+  };
   const shared = [];
   for (const { file, dict } of strings().files.slice(1)) {
     const own = path.join(assets, path.dirname(file)) + path.sep;
     const rest = texts.filter(([p]) => !p.startsWith(own));
     for (const k of Object.keys(dict.zh)) {
-      const at = rest.find(([, s]) => s.includes(k) || s.includes(JSON.stringify(k).slice(1, -1)));
+      const at = rest.find(([, s]) => says(s, k) || says(s, JSON.stringify(k).slice(1, -1)));
       if (at) shared.push(`${file} ${JSON.stringify(k)}: ${path.relative(repo, at[0])} says it too`);
     }
   }

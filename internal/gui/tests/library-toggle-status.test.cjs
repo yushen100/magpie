@@ -7,6 +7,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
+const { expectStatus } = require("./reader.cjs");
 const { chromium, webkit } = require("playwright");
 
 const assets = path.resolve(__dirname, "../assets");
@@ -67,9 +68,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await t.test(lang + " " + tab, async () => {
           const w = words[lang];
           const ctx = await browser.newContext({ viewport: { width: 980, height: 800 } });
-          await ctx.addInitScript((tab) => { try { localStorage.setItem("magpie.libTab", tab); } catch {} }, tab);
+          // the rows are in the list parts: MCP and Skills open on their router part
+          await ctx.addInitScript((tab) => { try { localStorage.setItem("magpie.libTab", tab); localStorage.setItem("magpie.mcpPart", "servers"); localStorage.setItem("magpie.skillPart", "library"); } catch {} }, tab);
           const page = await ctx.newPage();
           page.setDefaultTimeout(5000);
+          page.setDefaultNavigationTimeout(60000);
           page.on("pageerror", (e) => errors.push(e.message));
           await page.route("**/*", server(lang));
           await page.goto("http://magpie.test/");
@@ -77,8 +80,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           const chip = (id) => page.locator(`#view-library .lib-row .lib-ag[data-agent="${id}"]`);
           await chip("dsh").waitFor();
           const said = async (want) => {
-            await page.waitForFunction((want) => document.querySelector("#status").textContent === want, want).catch(() => {});
-            assert.equal(await page.locator("#status").textContent(), want);
+            await expectStatus(page, want);
           };
           await chip("dsh").click();
           await said(w.on);

@@ -4,67 +4,47 @@ import (
 	"bytes"
 	"encoding/json"
 
-	"github.com/tidwall/gjson"
 	"github.com/yetone/magpie/internal/provider"
 )
 
-// clinePin is body with its DeepSeek or GLM model pinned to its maker's
-// own API (DeepSeek's, Z.ai's) on the Cline API, when the provider asks it
-// (provider.PinUpstream). A model Cline sends through Vercel's AI Gateway
-// gets providerOptions.gateway.only, which that gateway reads to serve the
-// model from that host alone, as ClinePass + ProviderPin set it
-// (linux.do/t/topic/2918145); one it sends through OpenRouter gets
-// provider.only, OpenRouter's own field (sdytman on Discord). A ClinePass
-// DeepSeek model's carries the gateway's has filter beside only, which
-// ClinePass needs for the pin to hold (provider.ClinePassHas). A body
-// naming provider or providerOptions itself is left as the client sent
-// it. The field goes at the end, so the prefix a cache keys on doesn't
-// change.
+// clinePin is body with its model pinned to its maker's own API on the
+// Cline API, when the provider asks it (provider.PinUpstream) and Cline
+// still takes the pin (provider.ClinePin): glm-5.3-flash, which Cline
+// sends through OpenRouter, gets OpenRouter's own provider.only
+// (sdytman on Discord). providerOptions, the field that pinned a model
+// Cline sends through Vercel's AI Gateway, is never written: Cline
+// answers it with 403 since 2026-11-06 (#5442). A body naming provider
+// or providerOptions itself is left as the client sent it. The field
+// goes at the end, so the prefix a cache keys on doesn't change.
 func clinePin(p provider.Provider, to provider.Protocol, body []byte) []byte {
 	if to != provider.Chat {
 		return body
 	}
-	up, openRouter := p.ClinePin(gjson.GetBytes(body, "model").String())
-	if up == "" || gjson.GetBytes(body, "providerOptions").Exists() || gjson.GetBytes(body, "provider").Exists() {
+	up, openRouter := p.ClinePin(topGet(body, "model").String())
+	if up == "" || !openRouter || topGet(body, "providerOptions").Exists() || topGet(body, "provider").Exists() {
 		return body
 	}
+	val, _ := json.Marshal(map[string]any{"only": []string{up}})
+	return withLastField(body, "provider", val)
+}
+
+// withLastField is the JSON object body with the field name, of the JSON
+// value val, written after everything in it, so the prefix a prompt cache
+// keys on doesn't change; body as it came when it is no object.
+func withLastField(body []byte, name string, val []byte) []byte {
 	end := bytes.LastIndexByte(body, '}')
 	start := bytes.IndexByte(body, '{')
 	if end < 0 || start < 0 || start > end {
 		return body
 	}
-	gw := map[string]any{"only": []string{up}}
-	if has := p.ClinePassHas(gjson.GetBytes(body, "model").String(), chatImages(body)); has != nil {
-		gw["has"] = has
-	}
-	key, opts := "providerOptions", map[string]any{"gateway": gw}
-	if openRouter {
-		key, opts = "provider", map[string]any{"only": []string{up}}
-	}
-	val, _ := json.Marshal(opts)
-	out := make([]byte, 0, len(body)+len(val)+24)
+	key, _ := json.Marshal(name)
+	out := make([]byte, 0, len(body)+len(key)+len(val)+2)
 	out = append(out, body[:end]...)
 	if len(bytes.TrimSpace(body[start+1:end])) > 0 {
 		out = append(out, ',')
 	}
-	out = append(out, '"')
 	out = append(out, key...)
-	out = append(out, `":`...)
+	out = append(out, ':')
 	out = append(out, val...)
 	return append(out, body[end:]...)
-}
-
-// chatImages is whether a Chat body carries an image part
-func chatImages(body []byte) bool {
-	found := false
-	gjson.GetBytes(body, "messages").ForEach(func(_, m gjson.Result) bool {
-		m.Get("content").ForEach(func(_, part gjson.Result) bool {
-			if t := part.Get("type").String(); t == "image_url" || t == "image" || t == "input_image" {
-				found = true
-			}
-			return !found
-		})
-		return !found
-	})
-	return found
 }

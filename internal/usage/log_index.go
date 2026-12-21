@@ -8,14 +8,18 @@ import (
 	"crypto/sha256"
 	"encoding"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash"
-	"io"
+	"io/fs"
 	"maps"
 	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
+	"weak"
 )
 
 const (
@@ -36,7 +40,10 @@ type logSnapshot struct {
 	bytes   int64
 	settled bool
 	path    string
-	info    os.FileInfo
+	info    os.FileInfo // usage.jsonl's
+	base    int64       // where usage.jsonl starts in the log: its parts' bytes
+	parts   string      // the parts, as logStream.key
+	unknown bool        // the log couldn't be looked at: never read whole
 	off     int64
 	hash    string // SHA-256 of the log's first off bytes, the ones parsed
 	digest  []byte // the hash's running state, which the next parse continues
@@ -51,7 +58,14 @@ type logSnapshot struct {
 	// probes are the requests magpie sent on its own (SourceProbe), kept
 	// out of blocks: every reader of those counts what it reads, and the
 	// request log alone lists these (queryPage)
-	probes []probeRow
+	probes []*rowChunk
+	// hosts are the providers by the host their calls went to, as the log
+	// recorded them: "" for a host two providers were on. A probe made
+	// while a provider was being added, under its host, is that
+	// provider's after it is deleted too (probeChunk; cybercaius).
+	hosts map[string]string
+	// full is where the full blocks end, for log-v1.bin
+	full logFull
 }
 
 var logIndex struct {
@@ -62,13 +76,32 @@ var logIndex struct {
 }
 
 var logIndexNow = time.Now
-var logRecordHash = recordHash
+var logRecordHash = logStreamHash
 
 // File writes must never wait for a historical index rebuild.
 var logAppends struct {
 	sync.Mutex
 	path       string
 	base, last os.FileInfo
+}
+
+// sawHost notes the provider r's call went to by its host. A probe made
+// before its provider had an id names the host for both, and says nothing.
+func (s *logSnapshot) sawHost(r Record) {
+	h, _, _ := strings.Cut(r.Host, " as ") // a subscription's "host as user"
+	h = strings.ToLower(strings.TrimSpace(h))
+	// an MCP tool call's host is its server's name, not a provider's
+	if h == "" || r.Provider == "" || strings.EqualFold(r.Provider, h) || r.IsRejected() || r.Source == SourceMCP {
+		return
+	}
+	if s.hosts == nil {
+		s.hosts = map[string]string{}
+	}
+	if to, ok := s.hosts[h]; !ok {
+		s.hosts[h] = r.Provider
+	} else if to != r.Provider {
+		s.hosts[h] = ""
+	}
 }
 
 func readLogSnapshot() *logSnapshot {
@@ -79,12 +112,42 @@ func readLogSnapshot() *logSnapshot {
 	defer logIndex.Unlock()
 	path := Path()
 	start := logIndexNow()
-	info, err := statLogFile(path)
+	stream, err := statLogStream(path)
+	var info os.FileInfo
+	if err == nil {
+		if info = stream.info; info == nil {
+			err = fs.ErrNotExist
+		}
+	}
 	settled := settledLogStamp(info, start)
 	old := logIndex.snapshot
-	unchanged := old != nil && old.path == path && (err != nil && old.info == nil || err == nil && sameLogInfo(old.info, info))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		// A stat that failed but for the log's absence (a busy disk, a share
+		// that blinked, a part that can't be read) says nothing of the log:
+		// the last good read stays, or every page reads an empty ledger
+		// until the next good stat. With none, the log is unknown, not
+		// empty: a snapshot that never reached its end.
+		if old != nil && old.path == path {
+			return old
+		}
+		// (Its info is usage.jsonl's, or its folder's, so a reader that
+		// asks whether it was read whole is told no.)
+		unknown := &logSnapshot{path: path, unknown: true, version: logIndex.version, keyProviders: map[string]bool{}, hosts: map[string]string{}}
+		if unknown.info, err = statLogFile(path); err != nil {
+			unknown.info, _ = os.Stat(filepath.Dir(path))
+		}
+		return unknown
+	}
+	size := stream.size()
+	unchanged := old != nil && old.path == path && old.parts == stream.key && (err != nil && old.info == nil || err == nil && sameLogInfo(old.info, info))
 	if unchanged && info != nil {
-		if logChangeStamp(info) == "" || !old.settled {
+		if !old.settled && !settled && old.hash != "" && logChangeStamp(info) != "" {
+			// Still in the stamp's tick: hashing the log again proves nothing
+			// a read a moment earlier wouldn't have, and every reader an
+			// append wakes (the menu bar, the pages) hashed the whole log
+			// once more (#4368). The first read once it settles verifies it,
+			// before anything is built on it, as below.
+		} else if logChangeStamp(info) == "" || !old.settled {
 			unchanged = old.hash != "" && logRecordHash(path, old.off) == old.hash
 			if unchanged && settled {
 				promoted := *old
@@ -103,7 +166,7 @@ func readLogSnapshot() *logSnapshot {
 		logIndex.version++
 	}
 
-	next := &logSnapshot{path: path, info: info, settled: settled, version: logIndex.version, keyProviders: map[string]bool{}}
+	next := &logSnapshot{path: path, info: info, base: stream.base, parts: stream.key, settled: settled, version: logIndex.version, keyProviders: map[string]bool{}, hosts: map[string]string{}}
 	if err != nil {
 		logIndex.snapshot = next
 		return next
@@ -111,8 +174,14 @@ func readLogSnapshot() *logSnapshot {
 	logAppends.Lock()
 	notePath, noteBase, noteLast := logAppends.path, logAppends.base, logAppends.last
 	logAppends.Unlock()
-	trusted := old != nil && old.settled && logChangeStamp(info) != "" && notePath == path && sameLogInfo(oldInfo(old), noteBase) && sameLogInfo(info, noteLast)
-	continued := old != nil && old.path == path && old.info != nil && sameLogFile(old.info, info) && info.Size() > old.info.Size() && (trusted || old.hash != "" && logRecordHash(path, old.off) == old.hash)
+	sameParts := old != nil && old.parts == stream.key
+	trusted := sameParts && old.settled && logChangeStamp(info) != "" && notePath == path && sameLogInfo(oldInfo(old), noteBase) && sameLogInfo(info, noteLast)
+	// usage.jsonl moved into a part (or a part gzipped) is the same log,
+	// the same bytes at the same offsets: what was read of it stands
+	// while its hash says so
+	continued := old != nil && old.path == path && old.info != nil &&
+		(sameParts && sameLogFile(old.info, info) && size > old.size() && (trusted || old.hash != "" && logRecordHash(path, old.off) == old.hash) ||
+			!sameParts && old.off <= size && old.hash != "" && logRecordHash(path, old.off) == old.hash)
 	// The parse is the fingerprint: it hashes the lines it reads, continuing
 	// the old snapshot's hash when it continues its blocks.
 	sum := sha256.New()
@@ -120,18 +189,38 @@ func readLogSnapshot() *logSnapshot {
 		next.off, next.first, next.firstOwn = old.off, old.first, old.firstOwn
 		next.blocks = slices.Clone(old.blocks)
 		next.keyProviders = maps.Clone(old.keyProviders)
-		next.probes = slices.Clip(old.probes) // appended to, never written in
+		next.probes = slices.Clone(old.probes) // the last reopened as a copy (probeRows.add)
+		next.hosts = maps.Clone(old.hosts)
+		next.full = old.full
+	} else if old == nil {
+		// a start: the blocks kept, and the lines after them
+		if d := logDiskRead(path, size); d != nil && resumeLogHash(sum, d.full.digest) {
+			next.full = d.full
+			next.off, next.first, next.firstOwn = d.full.off, d.full.first, d.full.firstOwn
+			next.blocks, next.probes = d.blocks, d.probes
+			next.keyProviders, next.hosts = maps.Clone(d.full.keyProviders), maps.Clone(d.full.hosts)
+			logDiskKept(path, d.full.off)
+			if logDiskLoaded != nil {
+				logDiskLoaded(d.full.n + d.full.probes)
+			}
+		}
 	}
 	logIndex.reads++
-	f, err := os.Open(path)
-	if err != nil {
-		return next
-	} // never publish an incomplete read as current
-	defer f.Close()
-	if _, err = f.Seek(next.off, 0); err != nil {
+	// never publish an incomplete read as current, nor hand one to a reader
+	// while there is a good one: what stands is kept
+	kept := func() *logSnapshot {
+		if old != nil && old.path == path {
+			return old
+		}
 		return next
 	}
+	f, err := stream.open(next.off)
+	if err != nil {
+		return kept()
+	}
+	defer f.Close()
 	var tail *rowChunk
+	probes := probeRows{blocks: next.probes}
 	routes := routeRows{}
 	if n := len(next.blocks); n > 0 && next.blocks[n-1].Count < logBlockRows {
 		tail = next.blocks[n-1].writable()
@@ -140,20 +229,44 @@ func readLogSnapshot() *logSnapshot {
 			routes.seen(tail, i)
 		}
 	}
-	rd := bufio.NewReaderSize(io.LimitReader(f, info.Size()-next.off), 64<<10)
-	for next.off < info.Size() {
-		b, e := rd.ReadBytes('\n')
+	// full marks where the full blocks end: every gateway row up to here
+	// is in a full block, and every probe in a full probe block or in the
+	// probe tail after them
+	full := func() {
+		n := 0
+		for n < len(probes.blocks) && probes.blocks[n].Count == logBlockRows {
+			n++
+		}
+		next.full = logFull{n: len(next.blocks), probes: n, off: next.off, hash: fmt.Sprintf("%x", sum.Sum(nil)), digest: marshalLogHash(sum),
+			first: next.first, firstOwn: next.firstOwn, keyProviders: maps.Clone(next.keyProviders), hosts: maps.Clone(next.hosts)}
+	}
+	rd := bufio.NewReaderSize(f, 64<<10)
+	// one record and the reader's own buffer for every line: a Record a
+	// line, which Unmarshal's pointer puts on the heap, and a copy of each
+	// line were ~42 MB of a real log's first read (#2278)
+	var r Record
+	var long []byte
+	for next.off < size {
+		var b []byte
+		var e error
+		b, long, e = readLine(rd, long)
 		if e != nil {
 			break
 		} // a partial final line is read again after it completes
 		next.off += int64(len(b))
 		sum.Write(b)
-		var r Record
+		r = Record{}
 		if json.Unmarshal(b, &r) != nil {
 			continue
 		}
+		next.sawHost(r)
 		if r.IsProbe() {
-			next.probes = append(next.probes, probeRow{r, next.off})
+			if !quietProbe(r) { // a model list answered is no row (ferock)
+				probes.add(r, next.off)
+				if probes.tail == nil && tail == nil {
+					full() // a probe block filled, with no gateway row after the full blocks
+				}
+			}
 			continue
 		}
 		if tail == nil {
@@ -175,16 +288,24 @@ func readLogSnapshot() *logSnapshot {
 			next.blocks = append(next.blocks, tail.freeze())
 			tail = nil
 			clear(routes)
+			full()
 		}
 	}
 	if tail != nil {
 		next.blocks = append(next.blocks, tail.freeze())
 	}
+	next.probes = probes.done()
 	next.hash, next.digest = fmt.Sprintf("%x", sum.Sum(nil)), marshalLogHash(sum)
-	// A rewrite during the read must not give old blocks the new content's hash.
-	if (!trusted || !settled) && next.hash != logRecordHash(path, next.off) {
+	// A rewrite during the read must not give old blocks the new content's
+	// hash. A read inside the stamp's tick is checked when it settles
+	// instead (no settled snapshot is made of it unchecked, and one
+	// continued from it hashes its prefix first): checked now, it hashed
+	// the whole log twice for each append, once now and again on
+	// settling (#4368).
+	if settled && !trusted && next.hash != logRecordHash(path, next.off) {
 		next.hash, next.digest = "", nil
 		next.settled = false
+		next.full = logFull{}
 	}
 	logAppends.Lock()
 	// Preserve writes which arrived while this immutable snapshot was built.
@@ -198,7 +319,24 @@ func readLogSnapshot() *logSnapshot {
 		next.bytes += c.Bytes
 	}
 	logIndex.snapshot = next
+	logDiskWrite(next)
 	return next
+}
+
+// readLine is rd's next line, '\n' included, in rd's own buffer, valid
+// until the next read; a line longer than the buffer is gathered in long,
+// which is handed back to be used again.
+func readLine(rd *bufio.Reader, long []byte) (line, kept []byte, err error) {
+	b, err := rd.ReadSlice('\n')
+	if err != bufio.ErrBufferFull {
+		return b, long, err
+	}
+	long = append(long[:0], b...)
+	for err == bufio.ErrBufferFull {
+		b, err = rd.ReadSlice('\n')
+		long = append(long, b...)
+	}
+	return long, long, err
 }
 
 // routeRows are the rows of the block being written, by their route: where
@@ -232,22 +370,201 @@ func (o routeRows) handedOn(c *rowChunk, r *Record) {
 	r.Tries = max(r.Tries, 2)
 }
 
-func (s *logSnapshot) visit(since time.Time, fn func(Record)) {
-	for _, packed := range s.blocks {
+// visit hands fn each record of the log since since. The blocks are
+// decoded into one buffer, each over the one before: each decoded into
+// rows of its own, the Sessions, Usage and Routing pages' reads of the
+// log allocated ~800 MB of rows a minute while calls came in (#2278). A
+// record's strings are the block's own, not the buffer's.
+func (s *logSnapshot) visit(since time.Time, fn func(Record)) { visitBlocks(s.blocks, since, fn) }
+
+// blockReader reads blocks as visit reads the log's.
+func blockReader(blocks []*rowChunk, since time.Time) func(func(Record)) {
+	return func(fn func(Record)) { visitBlocks(blocks, since, fn) }
+}
+
+func visitBlocks(blocks []*rowChunk, since time.Time, fn func(Record)) {
+	rows := chunkRows{}
+	defer rows.release()
+	for _, packed := range blocks {
 		if !since.IsZero() && packed.Latest.Before(since) {
 			continue
 		}
-		c := packed.unpack()
-		if c == nil {
-			continue
-		}
+		c := rows.of(packed)
 		for i := range c.Rows {
 			p := &c.Rows[i]
-			if !p.Time.Before(since) {
+			if !p.Time().Before(since) {
 				fn(c.row(i).Record)
 			}
 		}
 	}
+}
+
+// rowSession and rowNativeSession are the Text slots of a row's session
+// and its agent's own conversation id (rowText)
+const (
+	rowSession       = 13
+	rowNativeSession = 14
+)
+
+// visitSessions is visit for the rows of the sessions named, by Session
+// or NativeSession: a row of another session is passed over by its
+// strings' ids, never made a Record. Codex's lead lookup read thirty
+// days of the log into a Record a row, for every request a subagent
+// sent (#4370).
+func (s *logSnapshot) visitSessions(since time.Time, sessions []string, fn func(Record)) {
+	if len(sessions) == 0 {
+		return
+	}
+	rows := lentRows() // a matched row's strings are cloned
+	defer rows.release()
+	var sessSet map[string]struct{}
+	if len(sessions) > 4 {
+		sessSet = make(map[string]struct{}, len(sessions))
+		for _, sid := range sessions {
+			sessSet[sid] = struct{}{}
+		}
+	}
+	hasSession := func(sid string) bool {
+		if sessSet != nil {
+			_, ok := sessSet[sid]
+			return ok
+		}
+		return slices.Contains(sessions, sid)
+	}
+	var ids []uint32
+	var idSet map[uint32]struct{}
+	var shapes []bool
+	for _, packed := range s.blocks {
+		if !since.IsZero() && packed.Latest.Before(since) {
+			continue
+		}
+		if known, ok := blockSessions.of(packed); ok {
+			hit := false
+			if len(known) < len(sessions) {
+				for sid := range known {
+					if hasSession(sid) {
+						hit = true
+						break
+					}
+				}
+			} else {
+				for _, sid := range sessions {
+					if _, in := known[sid]; in {
+						hit = true
+						break
+					}
+				}
+			}
+			if !hit {
+				continue
+			}
+		}
+		if sessionsDecoding != nil {
+			sessionsDecoding()
+		}
+		c := rows.of(packed)
+		blockSessions.learn(packed, c)
+		// a row a Codex identity names is told its root session as it is
+		// read (codexIdentityRow): only a page's copies have them
+		named := c.codexIdentities != nil
+		ids = ids[:0]
+		for id, str := range c.Strings {
+			if id != 0 && hasSession(str) {
+				ids = append(ids, uint32(id))
+			}
+		}
+		if len(ids) == 0 && !named {
+			continue
+		}
+		if len(ids) > 4 {
+			if idSet == nil {
+				idSet = make(map[uint32]struct{}, len(ids))
+			} else {
+				clear(idSet)
+			}
+			for _, id := range ids {
+				idSet[id] = struct{}{}
+			}
+		}
+		shapes = slices.Grow(shapes[:0], len(c.Shapes))[:len(c.Shapes)]
+		if len(ids) > 4 {
+			for k, t := range c.Shapes {
+				_, h1 := idSet[t[rowSession]]
+				_, h2 := idSet[t[rowNativeSession]]
+				shapes[k] = named || h1 || h2
+			}
+		} else {
+			for k, t := range c.Shapes {
+				shapes[k] = named || slices.Contains(ids, t[rowSession]) || slices.Contains(ids, t[rowNativeSession])
+			}
+		}
+		for i := range c.Rows {
+			p := &c.Rows[i]
+			if int(p.Shape) >= len(shapes) || !shapes[p.Shape] || p.Time().Before(since) {
+				continue
+			}
+			r := c.row(i)
+			if named && !hasSession(r.Session) && !hasSession(r.NativeSession) {
+				continue
+			}
+			for _, str := range rowText(&r) {
+				*str = strings.Clone(*str)
+			}
+			fn(r.Record)
+		}
+	}
+}
+
+// blockSessions are the sessions each packed block's rows name, by
+// Session or NativeSession, so a lookup of a session decodes only the
+// blocks it is in: decoding every block of a month for each of a
+// subagent's requests still took ~20ms (#4370). A packed block isn't
+// written again. A block is known by a weak pointer, so the map keeps no
+// block the log has let go (a tail block is packed anew as calls come
+// in); their entries go when it has 4096.
+var blockSessions sessionsByBlock
+
+// sessionsDecoding, in tests, is told each block visitSessions decodes.
+var sessionsDecoding func()
+
+type sessionsByBlock struct {
+	sync.Mutex
+	m map[weak.Pointer[rowChunk]]map[string]struct{}
+}
+
+func (b *sessionsByBlock) of(c *rowChunk) (map[string]struct{}, bool) {
+	if len(c.Archive) == 0 || c.codexIdentities != nil {
+		return nil, false
+	}
+	b.Lock()
+	defer b.Unlock()
+	known, ok := b.m[weak.Make(c)]
+	return known, ok
+}
+
+// learn keeps the sessions of packed, open being its rows
+func (b *sessionsByBlock) learn(packed, open *rowChunk) {
+	if len(packed.Archive) == 0 || packed.codexIdentities != nil {
+		return
+	}
+	known := map[string]struct{}{}
+	for _, t := range open.Shapes {
+		for _, slot := range [...]int{rowSession, rowNativeSession} {
+			if t[slot] != 0 {
+				if s := open.Strings[t[slot]]; s != "" {
+					if _, in := known[s]; !in {
+						known[strings.Clone(s)] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+	b.Lock()
+	defer b.Unlock()
+	if b.m == nil || len(b.m) >= 4096 {
+		b.m = map[weak.Pointer[rowChunk]]map[string]struct{}{}
+	}
+	b.m[weak.Make(packed)] = known
 }
 
 func (c *rowChunk) writable() *rowChunk {
@@ -296,6 +613,14 @@ func marshalLogHash(h hash.Hash) []byte {
 		return nil
 	}
 	return state
+}
+
+// size is how long the log was when s was read: its parts and usage.jsonl.
+func (s *logSnapshot) size() int64 {
+	if s.info == nil {
+		return s.base
+	}
+	return s.base + s.info.Size()
 }
 
 func oldInfo(s *logSnapshot) os.FileInfo {

@@ -6,10 +6,19 @@ import (
 )
 
 // Each cache retains at most eight files and 8192 index entries.
-// Recent sources take priority over idle windows, then compete by reparse
-// cost (source size). Cold-only historical Claude sources keep no window;
-// an already retained idle window can use spare capacity. Codex still expires.
-const revisionIdle = 5 * time.Minute
+// Recent sources take priority over idle windows, then compete by expected
+// reparse cost (reparseCost). Cold-only historical Claude sources keep no
+// window; an already retained idle window can use spare capacity. Codex
+// still expires.
+//
+// A Codex window lives an hour past its file's last change, as a working
+// Claude one does. At five minutes, the turn after any longer pause read
+// the whole rollout again from its first line, for the summary and the
+// calls alike (#4369: a 21 MB real rollout read whole for one line). The
+// windows held are bounded as before (revisionFiles, revisionEntries,
+// revisionActiveFiles): only how long an idle one is held grew, so the
+// most held is what one working session held already.
+const revisionIdle = time.Hour
 const revisionFiles = 8
 const revisionEntries = 8192
 
@@ -29,6 +38,25 @@ const revisionActiveEntries = 16 * revisionEntries
 // Claude windows are not discarded unless that capacity is actually needed.
 const revisionWorking = time.Hour
 
+// revisionHot is the youngest age reparseCost counts: a file written in
+// the last minute is as likely to be written again as one written now.
+const revisionHot = time.Minute
+
+// reparseCost is what losing c's window is expected to cost: its size, as
+// a lost window reads the file again from its first line on its next
+// change, over its age, as how soon that change is likely. Size alone
+// ranked eight larger sessions idle for twenty minutes ahead of the one
+// being written: with fifteen Claude Code sessions open, a 109 MB one
+// lost its window and was read whole again on every line it got (62 ms
+// a line; parses were a fifth of magpie's CPU while it ran).
+func (c revisionCandidate) reparseCost(now time.Time) float64 {
+	age := now.UnixNano() - c.mod
+	if age < int64(revisionHot) {
+		age = int64(revisionHot)
+	}
+	return float64(c.size) / float64(age)
+}
+
 func workingRevision(mod int64, now time.Time) bool {
 	return mod >= now.Add(-revisionWorking).UnixNano()
 }
@@ -47,6 +75,15 @@ func (s *claudeUsageState) weight() int {
 	if s == nil {
 		return 0
 	}
+	if w := s.weighed.Load(); w > 0 {
+		return int(w - 1)
+	}
+	n := s.countWeight()
+	s.weighed.Store(int64(n) + 1)
+	return n
+}
+
+func (s *claudeUsageState) countWeight() int {
 	n := len(s.Messages)
 	for _, branches := range s.Messages {
 		for _, m := range branches {
@@ -128,8 +165,8 @@ func retainedRevisions(candidates []revisionCandidate, now time.Time) map[string
 		if recentI != recentJ {
 			return recentI
 		}
-		if candidates[i].size != candidates[j].size {
-			return candidates[i].size > candidates[j].size
+		if ci, cj := candidates[i].reparseCost(now), candidates[j].reparseCost(now); ci != cj {
+			return ci > cj
 		}
 		if candidates[i].mod != candidates[j].mod {
 			return candidates[i].mod > candidates[j].mod
@@ -174,6 +211,38 @@ func trimSummaryRevisions(now time.Time) {
 			cache[c.path] = cache[c.path].withoutRevisions()
 		}
 	}
+}
+
+// windowMayStay says whether a Claude file's window, read from disk for
+// st, could stay in memory once trimCallRevisions has run: in the row
+// cache's windows, or for a source reader (ReadCallSource, which takes the
+// file out of the row cache again) in the continuations'. retainedRevisions
+// ranks by work, size and time, never by weight, so a window that would
+// not stay at the least weight stays at none. A rebuild of the request
+// cache read and decoded every Claude session's kept window (~0.9 GB of
+// its ~3.4 GB allocated) to keep eight. A window left on disk is read when
+// its file changes (readCalls' prepareCalls).
+func windowMayStay(st *callFile, source bool) bool {
+	if st == nil || st.Claude != nil || !ccCallAgent(st.Agent) {
+		return true
+	}
+	pool := []revisionCandidate{{path: st.Path, mod: st.Mod, weight: 1, size: st.Size, bounded: true}}
+	callsMu.Lock()
+	if source {
+		for path, entry := range callContinuations {
+			if path != st.Path {
+				pool = append(pool, revisionCandidate{path: path, mod: entry.state.Mod, weight: entry.state.revisionWeight(), size: entry.state.Size, bounded: entry.state.Claude != nil})
+			}
+		}
+	} else {
+		for path, s := range callCache {
+			if n := s.revisionWeight(); n > 0 && path != st.Path {
+				pool = append(pool, revisionCandidate{path: path, mod: s.Mod, weight: n, size: s.Size, bounded: s.Claude != nil})
+			}
+		}
+	}
+	callsMu.Unlock()
+	return retainedRevisions(pool, time.Now())[st.Path]
 }
 
 // Called with callsMu held. The row cache and compact continuation cache have

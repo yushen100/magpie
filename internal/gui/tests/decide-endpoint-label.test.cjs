@@ -5,17 +5,24 @@
 // that also serves conversations and asks its own decision models on
 // System One (OpenRouter, OpenCode Zen, Ollama Cloud, Bailian's Token Plan,
 // Ollama, oMLX, MLX-Serve) shows System One's title and a hint of its own,
-// added or edited, in every language. The API is faked.
+// added or edited, in every language. Such a provider's Add form lists
+// its conversation endpoints beside System One's, as its editor does once
+// saved (jjiabdhhdhjiann on X: Vercel AI Gateway's Add showed System One's
+// alone, read as the only way it is added); Jev's own list none. The API
+// is faked.
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { recordNavigationErrors } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 
 // the presets with a decision API, as internal/provider/presets.go gives them
 const presets = [
+  { id: "vercel", name: "Vercel AI Gateway", icon: "vercel", kind: "relay", chat: "https://ai-gateway.vercel.sh/v1", responses: "https://ai-gateway.vercel.sh/v1", anthropic: "https://ai-gateway.vercel.sh", decide: "https://ai-gateway.vercel.sh/v1/decisions", added: false },
+  { id: "opencode-go", name: "OpenCode Go", icon: "opencode", kind: "relay", chat: "https://opencode.ai/zen/go/v1", responses: "https://opencode.ai/zen/go/v1", anthropic: "https://opencode.ai/zen/go", decide: "https://opencode.ai/inference/go/systemone/v1", added: false },
   { id: "openrouter", name: "OpenRouter", icon: "openrouter", kind: "relay", chat: "https://openrouter.ai/api/v1", anthropic: "https://openrouter.ai/api", decide: "https://openrouter.ai/api/v1", added: false },
   { id: "opencode-zen", name: "OpenCode Zen", icon: "opencode", kind: "relay", noKey: true, chat: "https://opencode.ai/zen/v1", responses: "https://opencode.ai/zen/v1", anthropic: "https://opencode.ai/zen", decide: "https://opencode.ai/zen/v1", added: false },
   { id: "ollama-cloud", name: "Ollama Cloud", icon: "ollama", kind: "vendor", chat: "https://ollama.com/v1", anthropic: "https://ollama.com", decide: "https://ollama.com/v1", added: false },
@@ -76,13 +83,15 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const w = L[lang];
         const page = await (await browser.newContext({ viewport: { width: 900, height: 760 } })).newPage();
         page.setDefaultTimeout(5000);
+        page.setDefaultNavigationTimeout(60000);
         const errors = [];
-        page.on("pageerror", (e) => errors.push(e.message));
+        recordNavigationErrors(page, engine, errors);
         await page.route("**/*", server(lang));
         const sheet = page.locator("#addSheet");
         const ed = page.locator(".editor.new");
 
-        for (const { name } of presets) {
+        for (const pr of presets) {
+          const { name } = pr;
           await page.goto("http://magpie.test/?view=providers");
           await page.locator("#addProvider").click();
           await sheet.locator(".tile .n", { hasText: new RegExp("^" + name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "$") }).click();
@@ -96,6 +105,10 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
             assert.equal(got.hint, w.own, name);
             assert.doesNotMatch(got.hint, /Cloudflare|Jev/, name);
           }
+          // the endpoints it is added with, each protocol it serves
+          const want = [["chat", "OpenAI"], ["responses", "Responses"], ["anthropic", "Anthropic"], ["decide", "System One"]].filter(([k]) => pr[k] && !jevs.includes(name));
+          assert.deepEqual(await ed.locator(".eps .ep .pl").allTextContents(), want.map(([, l]) => l), name);
+          assert.deepEqual(await ed.locator(".eps .ep code").allTextContents(), want.map(([k]) => pr[k]), name);
         }
 
         // editing a saved OpenRouter shows the same

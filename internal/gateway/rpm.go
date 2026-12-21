@@ -32,7 +32,8 @@ import (
 // (concurrency.go), right before it is sent, so the time the minute counts
 // is when it really goes. Like a full lane, a key or account with no room
 // in the minute gives way to another of its provider's, or of its routing
-// group, that has room now (laneMate).
+// group, that has room now (laneMate), unless the group waits for a full
+// member (Group.WaitFull): then only another of its provider's.
 //
 // The count is kept as each request's time to go, past and to come: room
 // is there when fewer than the limit fall in the last minute, and else the
@@ -281,10 +282,14 @@ func (t rpmTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 			}
 			var e *errRPM
 			if errors.As(err, &e) {
-				return nil, fmt.Errorf("%s: %w", tk.who, err)
+				return nil, fmt.Errorf("%s: %w", provider.RestShown(tk.who), err)
 			}
 			return nil, err
 		}
 	}
-	return t.next.RoundTrip(r)
+	// its headers, both ways, for the call it is for (wire_headers.go)
+	done := upstreamBegins(r, "")
+	res, err := t.next.RoundTrip(r)
+	done(res, err)
+	return res, err
 }

@@ -114,6 +114,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         t.after(() => browser.close());
         const page = await (await browser.newContext({ viewport: { width, height: 1400 } })).newPage();
         page.setDefaultTimeout(5000);
+        page.setDefaultNavigationTimeout(60000);
         const errors = [], asked = [];
         page.on("pageerror", (e) => errors.push(e.message));
         await page.route("**/*", serve(lang, asked));
@@ -166,6 +167,19 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.match(await tip.innerText(), new RegExp(w.tools));
         assert.match(await tip.innerText(), /multi_agent_v1/);
         assert.equal(await card.locator(".ctx-waffle").getAttribute("data-f"), "tools");
+
+        // the tip follows the theme, as every other popover does: light on
+        // a light card, dark on a dark one
+        const dark = (sel) => page.evaluate((sel) => {
+          const [r, g, b] = getComputedStyle(document.querySelector(sel)).backgroundColor.match(/[\d.]+/g).map(Number);
+          return 0.2126 * r + 0.7152 * g + 0.0722 * b < 128;
+        }, sel);
+        for (const theme of ["light", "dark"]) {
+          await page.evaluate((t) => { document.documentElement.dataset.theme = t; }, theme);
+          assert.equal(await dark(".ctx-sess.open .ctx-tip"), theme === "dark", `${theme} tip`);
+          assert.equal(await dark(".ctx-sess.open .ctx-card"), theme === "dark", `${theme} card`);
+        }
+        await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
 
         // the contents by part: a file by its name, its folder beside it
         const contents = card.locator(".ctx-contents");
@@ -220,6 +234,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     t.after(() => browser.close());
     const page = await (await browser.newContext({ viewport: { width: 1100, height: 900 } })).newPage();
     page.setDefaultTimeout(5000);
+    page.setDefaultNavigationTimeout(60000);
     const errors = [], asked = [];
     page.on("pageerror", (e) => errors.push(e.message));
     const base = serve("en", asked);

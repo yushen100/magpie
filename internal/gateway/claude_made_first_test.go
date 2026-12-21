@@ -28,7 +28,9 @@ func claudeMadeFirst(t *testing.T, bRefuses bool) {
 	if runtime.GOOS == "windows" {
 		t.Skip("a shell script stands in for Claude Code")
 	}
-	home := t.TempDir()
+	noRests() // a rest an earlier test left must not hold this account (#6717)
+	t.Cleanup(noRests)
+	home := testenv.TempDir(t) // names what is left after the test (#9282)
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))

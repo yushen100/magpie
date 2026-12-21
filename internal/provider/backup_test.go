@@ -107,10 +107,13 @@ func TestPluginsCarried(t *testing.T) {
 	write(`{"plugins":[
 		{"spec":"@magpie-community/opencode-cursor-auth@0.3.0"},
 		{"spec":"/Users/me/my-plugin"},
-		{"spec":"@magpie-community/middleware-model-map","off":true,
+		{"spec":"@magpie-community/middleware-model-map","off":true,"autoUpdate":"off",
 		 "options":{"map":{"a":"b"},"apiKey":"sk-option","nested":{"authToken":"t","keep":1}}}]}`)
 
-	keyless := Carried(false)
+	keyless, err := Carried(false)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(keyless) != 2 || keyless[0].Spec != "@magpie-community/opencode-cursor-auth@0.3.0" {
 		t.Fatalf("carried: %+v, want the npm plugins only", keyless)
 	}
@@ -119,7 +122,10 @@ func TestPluginsCarried(t *testing.T) {
 		opts["map"] == nil || opts["nested"].(map[string]any)["keep"] == nil {
 		t.Fatalf("carried without keys: %+v, want it off, its options with no key in them", keyless[1])
 	}
-	withKeys := Carried(true)
+	withKeys, err := Carried(true)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if withKeys[1].Options["apiKey"] != "sk-option" {
 		t.Fatalf("carried with keys: %+v, want the option's key too", withKeys[1])
 	}
@@ -154,14 +160,15 @@ func TestPluginsCarried(t *testing.T) {
 		t.Fatalf("plugins here: %+v, want the middleware as the user set it", got)
 	}
 
-	// one turned off there comes off, with its options
+	// one turned off there comes off, with its options and its automatic
+	// updates as the user set them there
 	write(`{"plugins":[]}`)
 	asked = nil
 	if _, failed := AddPlugins(context.Background(), keyless[1:]); len(failed) > 0 {
 		t.Fatal(failed)
 	}
-	if got := plugin.Load().Plugins; len(got) != 1 || !got[0].Off || got[0].Options["map"] == nil {
-		t.Fatalf("plugins here: %+v, want the middleware off with its options", got)
+	if got := plugin.Load().Plugins; len(got) != 1 || !got[0].Off || got[0].Options["map"] == nil || got[0].AutoUpdate != plugin.AutoUpdateOff {
+		t.Fatalf("plugins here: %+v, want the middleware off with its options, its automatic updates off", got)
 	}
 
 	// nothing to add: nothing installed, nothing handed over
