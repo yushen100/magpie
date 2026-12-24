@@ -49,6 +49,11 @@ type Seat struct {
 	// it by the next one, as what that leaves at its reset is lost
 	// (#5639). 0 for every account whose windows don't tell their counts.
 	Unreached int
+	// Lost is when the first of what its windows have left is lost
+	// (Allowance.LostAt): the first renewal of Soon, a five-hour cap of a
+	// longer window left out. Zero when not known. Free quota by expiry
+	// goes by it (Expires).
+	Lost time.Time
 	// Lapse is when the soonest of what it has left is lost, apart from
 	// its windows' renewals (Allowance.Lapse): zero when not told. Smart
 	// goes by it when Soon ties.
@@ -61,8 +66,9 @@ type Seat struct {
 	// Pace is its week left per hour until that renews; an account not
 	// known has a whole week (provider.FreshPace), a key none
 	Pace float64
-	// Weight is its key's weight, at least 1
-	Weight int
+	// Weight is its key's or its account's weight, 0.1 or more: 1 when
+	// none is set, and one decimal place counts (Weighted)
+	Weight float64
 	// Resting: it rests after a failure now
 	Resting bool
 	// Spent: it rests because it is out of quota or credit, not for a

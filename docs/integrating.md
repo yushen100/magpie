@@ -57,7 +57,7 @@ names your app.
 
 **Models.** `GET /v1/models` lists what the user has turned on: `id`
 (`provider/model`, or a routing group's name, which you send as it is),
-`display_name`, `owned_by` (the provider), `reasoning` and
+`display_name` (and `name`, the same), `owned_by` (the provider), `reasoning` and
 `supported_reasoning_levels` (`[{"effort":"low"},…]`, and the same as
 plain names in `reasoning_levels`), `context_window`
 and `max_output_tokens` when known, `modalities` when magpie knows whether
@@ -66,15 +66,17 @@ user adds and removes providers in magpie. Reasoning is asked in your
 API's own field (`reasoning_effort`, `reasoning.effort`, Anthropic's
 `thinking` or `output_config.effort`). `?format=text` gives the ids one a
 line. The list holds chat models only. Ask for image, video, embedding,
-rerank, text-to-speech and speech-to-text models with
-`?kind=image,video,embedding,rerank,speech,transcription` (or
+rerank, text-to-speech, speech-to-text and OpenAI Decisions models with
+`?kind=image,video,embedding,rerank,speech,transcription,decision` (or
 `?kind=chat,image`, any of them, or `?kind=all`). Each of them is marked
-`"kind": "image"`, `"video"`, `"embedding"`, `"rerank"`, `"speech"` or
-`"transcription"` and goes to `/v1/images/generations`, `/v1/videos`,
-`/v1/embeddings`, `/v1/rerank`, `/v1/audio/speech` or
-`/v1/audio/transcriptions`, never to a chat route. Cherry Studio, which
+`"kind": "image"`, `"video"`, `"embedding"`, `"rerank"`, `"speech"`,
+`"transcription"` or `"decision"` and goes to `/v1/images/generations`,
+`/v1/videos`, `/v1/embeddings`, `/v1/rerank`, `/v1/audio/speech`,
+`/v1/audio/transcriptions` or `/v1/decisions`, never to a chat route. A
+Decisions model that chats too is one row in a list with both, the chat
+model's. Cherry Studio, which
 can't ask and tells an image or embedding model from a chat one by its
-id, is listed every kind but speech and transcription. So is a gateway
+id, is listed every kind but speech, transcription and decision. So is a gateway
 key set to (Gateway keys › the key's menu › Advanced › Models listed, or
 `magpie gateway-key kinds <id> all`), for an app that can't ask either,
 and only the models the key may use. `GET /v1/models/{id}` finds a model

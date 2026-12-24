@@ -242,7 +242,7 @@ func revealable(v *library.View) []string {
 		}
 	}
 	for _, s := range v.FoundSkills {
-		out = append(out, s.Link, s.Shared)
+		out = append(out, s.Path, s.Link, s.Shared)
 	}
 	// an agent's own by a library skill's name, and where it links to
 	for _, s := range v.SameNameSkills {
@@ -418,6 +418,11 @@ func libraryRoutes(mux *http.ServeMux, w Windows) {
 	}
 	mux.HandleFunc("GET /api/library/check/subagents", checkOf(library.ScanSubagent, library.ScanSubagents))
 	mux.HandleFunc("GET /api/library/check/commands", checkOf(library.ScanCommand, library.ScanCommands))
+	// the skill check of the skills outside the library: the agents' own
+	// and a project's, by the key their rows have (Hexguu on X)
+	mux.HandleFunc("GET /api/library/check/found-skills", checkOf(library.ScanFoundSkill, library.ScanFoundSkills))
+	// and of the MCP servers the agents have that the library doesn't
+	mux.HandleFunc("GET /api/library/check/found-servers", checkOf(library.ScanFoundServer, library.ScanFoundServers))
 	// a market server's check before it is added, filled in as adding it
 	// would: its package is read only where a runner keeps it already
 	mux.HandleFunc("POST /api/library/check/market-server", func(rw http.ResponseWriter, r *http.Request) {
@@ -480,9 +485,15 @@ func libraryRoutes(mux *http.ServeMux, w Windows) {
 		var in struct {
 			Lang  string
 			Items []library.TranslateItem
+			// Installed: they are the installed skills' (skillAbouts)
+			Installed bool
 		}
 		if err := json.NewDecoder(http.MaxBytesReader(rw, r.Body, 1<<20)).Decode(&in); err != nil {
 			fail(rw, err)
+			return
+		}
+		if in.Installed {
+			writeJSON(rw, skillAbouts(r.Context(), in.Lang, in.Items))
 			return
 		}
 		if translateOff() {
@@ -492,11 +503,13 @@ func libraryRoutes(mux *http.ServeMux, w Windows) {
 		}
 		if translateAsks() {
 			// not asked yet: shown as written, and the page asks whether
-			// to translate them with the model it would be (none: nothing
-			// to ask)
-			out := map[string]any{"texts": make([]string, len(in.Items))}
-			if m, _ := translateAuto(); m != "" {
-				out["ask"] = map[string]string{"model": m}
+			// to translate them with the model it would be (none, or every
+			// one already in the page's language: nothing to ask)
+			out := map[string]any{"texts": make([]string, len(in.Items)), "unanswered": true}
+			if slices.ContainsFunc(in.Items, func(it library.TranslateItem) bool { return library.NeedsTranslation(in.Lang, it.Text) }) {
+				if m, _ := translateAuto(); m != "" {
+					out["ask"] = map[string]string{"model": m}
+				}
 			}
 			writeJSON(rw, out)
 			return
@@ -1315,6 +1328,9 @@ func libraryRoutes(mux *http.ServeMux, w Windows) {
 			// Replace updates a skill changed here all the same, its
 			// changed version kept with the backups (#1449)
 			Replace bool
+			// Seen updates a skill whose update has new warnings, once
+			// they were shown (library.HeldUpdate.Seen)
+			Seen string `json:"seen"`
 			// NoBackup deletes a skill's folder on skills/remove… rather
 			// than moving it to the backups, as the reader picked
 			NoBackup bool `json:"noBackup"`
@@ -1331,6 +1347,8 @@ func libraryRoutes(mux *http.ServeMux, w Windows) {
 			// a new one for it alone (instructions/import)
 			Set    string `json:"set"`
 			NewSet string `json:"newSet"`
+			// a tool's default argument (servers/tool-default)
+			Tool, Arg, Value string
 			library.InstructionsChange
 		}
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
@@ -1387,6 +1405,10 @@ func libraryRoutes(mux *http.ServeMux, w Windows) {
 		case "servers/tools":
 			// the tools its agents leave out (nf1qaz2w on Discord)
 			res, err = library.ServerTools(in.Name, in.Names)
+		case "servers/tool-default":
+			// what one of its tools is given for an argument a call
+			// leaves out (rigentei on X); Value is JSON, "" for nothing
+			res, err = library.ServerToolDefault(in.Name, in.Tool, in.Arg, in.Value)
 		case "servers/plugin-on":
 			// a plugin's tools off for every agent, or on again, from its
 			// row on the Plugins page (Name is the plugin's)
@@ -1528,14 +1550,24 @@ func libraryRoutes(mux *http.ServeMux, w Windows) {
 				res, err = library.InstallSkillsCtx(ctx, in.Source, in.Paths, in.Agents)
 			}
 			done()
+		case "skills/add-calls":
+			// the skills of its repository a skill calls, added when the
+			// user asks (skill_calls.go)
+			ctx, done := library.WithDownload(r.Context(), in.Job)
+			res, err = library.AddSkillCalls(ctx, in.Name)
+			done()
 		case "skills/create":
 			res, err = library.CreateSkill(in.Name, in.Description, in.Agents)
 		case "skills/update":
-			res, err = library.UpdateSkill(in.Name, in.Replace)
+			res, err = library.UpdateSkillSeen(in.Name, in.Replace, in.Seen)
 			var gone *library.GoneError
+			var warned *library.WarnedError
 			if errors.As(err, &gone) {
 				// removed from its source: the page shows it so, not a failure
 				res, err = &library.Result{Changed: []string{}, Problems: []library.Problem{}, Gone: []string{gone.Name}}, nil
+			} else if errors.As(err, &warned) {
+				// nor is this: the page shows the new warnings and asks
+				res, err = &library.Result{Changed: []string{}, Problems: []library.Problem{}, Warned: []library.HeldUpdate{warned.HeldUpdate}}, nil
 			}
 		case "skills/remove-gone":
 			res, err = library.RemoveGoneSkillsHow(in.Names, !in.NoBackup)

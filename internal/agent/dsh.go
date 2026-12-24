@@ -236,6 +236,7 @@ func dshOn(at place, dir, list string, fresh, lead func() string) *Agent {
 	a := &Agent{
 		Spelled: prefixed,
 		Dir:     dir, Path: path,
+		keyed: []string{filepath.Join(dir, ".env"), filepath.Join(dir, ".credentials.yaml")},
 		Sync:  func() error { return dshSyncFresh(at, dir, gw(), fresh) },
 		Check: func() string { return dshCheck(dir, gw(), lead()) },
 		// a model of DeepSeek's own picked in dsh (saved in its settings)
@@ -3890,6 +3891,22 @@ func dshModelsStale(at, now time.Time) bool {
 	y1, m1, d1 := at.Date()
 	y2, m2, d2 := now.Date()
 	return y1 != y2 || m1 != m2 || d1 != d2
+}
+
+// The idle wiring rounds repeatedly join the same paths even on machines
+// with no DSH apps (#10863). Keep one root per fixed suffix, never the
+// result of a filesystem or environment lookup.
+func dshPathUnder(suffix string) func(string) string {
+	type joined struct{ root, path string }
+	var last satomic.Pointer[joined]
+	return func(root string) string {
+		if v := last.Load(); v != nil && v.root == root {
+			return v.path
+		}
+		path := filepath.Join(root, suffix)
+		last.Store(&joined{root, path})
+		return path
+	}
 }
 
 // dshHomesRounds are a round for each dsh home magpie keeps wired: dsh's

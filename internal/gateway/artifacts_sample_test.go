@@ -421,12 +421,14 @@ func TestArtifactPageSampleNextModel(t *testing.T) {
 	var mu sync.Mutex
 	asked := map[string][]string{}
 	fail := map[string]int{}
+	said := "" // the body a failure has, when not the usual
 	fake := func(id string, models ...string) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var m map[string]any
 			json.NewDecoder(r.Body).Decode(&m)
 			model, _ := m["model"].(string)
 			mu.Lock()
+			said := said
 			asked[id] = append(asked[id], model)
 			code := fail[id]
 			if c, ok := fail[id+"/"+model]; ok {
@@ -436,6 +438,10 @@ func TestArtifactPageSampleNextModel(t *testing.T) {
 			if code != 0 {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(code)
+				if said != "" {
+					io.WriteString(w, said)
+					return
+				}
 				fmt.Fprintf(w, `{"type":"error","error":{"type":"x","message":"%s says %d"}}`, id, code)
 				return
 			}
@@ -453,7 +459,7 @@ func TestArtifactPageSampleNextModel(t *testing.T) {
 	set := func(f map[string]int) {
 		mu.Lock()
 		defer mu.Unlock()
-		fail, asked = f, map[string][]string{}
+		fail, asked, said = f, map[string][]string{}, ""
 	}
 	ask := func(what string, msgs []map[string]any) (int, string, map[string]any) {
 		code, lines, out := pageSample(h, a.ID, map[string]any{"t": tok, "messages": msgs, "cache": map[string]any{"off": true}})
@@ -486,6 +492,13 @@ func TestArtifactPageSampleNextModel(t *testing.T) {
 	set(map[string]int{"dead": 401, "good": 403})
 	if code, _, e := ask("none answers", pageAsks("hi")); code != 401 || e == nil || !strings.Contains(fmt.Sprint(e["message"]), "dead says 401") {
 		t.Errorf("none answers: %d %v, want the first model's reason", code, e)
+	}
+	set(map[string]int{"dead": 400})
+	mu.Lock()
+	said = googleBadKey
+	mu.Unlock()
+	if code, text, e := ask("a dead key told as a 400", pageAsks("hi")); code != 200 || text != "from good" || e != nil {
+		t.Errorf("a dead key told as a 400: %d %q %v", code, text, e)
 	}
 	set(map[string]int{"dead": 400})
 	if code, _, _ := ask("a bad request", pageAsks("hi")); code != 400 || len(asked["good"]) != 0 {
@@ -548,12 +561,37 @@ func TestArtifactPageSampleImages(t *testing.T) {
 	}
 }
 
+// A voice model takes no chat request: a page's ask never goes to one, picked
+// or named, and a routing group is only its members' word for it.
+func TestSampleModelIsNoVoiceModel(t *testing.T) {
+	voice := []provider.Entry{
+		{ID: "oa/gpt-realtime", Model: "gpt-realtime"},
+		{ID: "gem/gemini-2.5-flash-native-audio-preview", Model: "gemini-2.5-flash-native-audio-preview"},
+		{ID: "gem/gemini-3.1-flash-live-preview", Model: "gemini-3.1-flash-live-preview"},
+	}
+	chats := provider.Entry{ID: "oa/gpt-5.5", Model: "gpt-5.5"}
+	group := provider.Entry{ID: "realtime", Model: "realtime", Group: "realtime"}
+	for _, tier := range []string{"quick", "default", "complex"} {
+		for _, named := range []string{"", "gpt-realtime", "gem/gemini-3.1-flash-live-preview"} {
+			c := &sampleCall{Tier: tier, Model: named}
+			if id, _, _ := sampleModel(voice, c, false, time.Now(), nil); id != "" {
+				t.Errorf("%s, %q named: %s is asked by chat", tier, named, id)
+			}
+			for _, e := range []provider.Entry{chats, group} {
+				if id, _, got := sampleModel(append(slices.Clone(voice), e), c, false, time.Now(), nil); id != e.ID || got != "" {
+					t.Errorf("%s, %q named: %s asked, want %s", tier, named, id, e.ID)
+				}
+			}
+		}
+	}
+}
+
 // The request a round is: turns of one role read as one, images with the
 // last turn the page wrote, and only the blocks a round may hold.
 func TestSampleRequest(t *testing.T) {
 	raw := func(s string) json.RawMessage { b, _ := json.Marshal(s); return b }
 	c := &sampleCall{Messages: []sampleTurn{{Role: "user", Content: raw("a")}, {Role: "user", Content: raw("b")}}, Images: []sampleImage{{Type: "image/png", Data: "iVBORw0KGgo="}}}
-	req, e := sampleRequest(c, "m")
+	req, e := sampleRequest(c, "m", 0)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -572,7 +610,7 @@ func TestSampleRequest(t *testing.T) {
 		t.Error("bad base64 was taken")
 	}
 	bad := &sampleCall{Messages: []sampleTurn{{Role: "user", Content: json.RawMessage(`[{"type":"tool_result","tool_use_id":"x","content":[{"type":"image"}]}]`)}}}
-	if _, e := sampleRequest(bad, "m"); e == nil {
+	if _, e := sampleRequest(bad, "m", 0); e == nil {
 		t.Error("a tool result holding an image was taken")
 	}
 	for in, ok := range map[string]bool{`{"a":1}`: true, "Here:\n```json\n[1,2]\n```": true, `Sure! {"a": [1]} done`: true, "no json": false, "```\n{bad\n```": false} {

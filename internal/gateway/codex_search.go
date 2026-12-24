@@ -187,12 +187,13 @@ func chatGPTSearchers(r *http.Request, model string) ([]provider.Provider, strin
 	}
 	all = append(all, p.AlsoOn()...)
 	var ready, later []provider.Provider
+	signedOut := provider.SignedOut() // revoked or refused its refresh (signed_out.go)
 	for _, o := range all {
 		c := candidate{p: o, model: bare, rest: o.ID}
 		if !accountAllowed(who, c) {
 			continue
 		}
-		if resting(c) || provider.SignInMarked(o.Account) {
+		if resting(c) || signedOut(o) {
 			later = append(later, o)
 			continue
 		}
@@ -244,6 +245,10 @@ func (s *Server) alphaSearchAsked(w http.ResponseWriter, r *http.Request, body [
 			if codexHeader(k) {
 				req.Header[k] = vs
 			}
+		}
+		if on.Account != nil {
+			// the model searched on, as the body names it
+			provider.CodexTurnModelHeader(req.Header, req.URL.Path, model)
 		}
 		if on.Account == nil {
 			// a relay is asked as Codex asks it: its originator, and its

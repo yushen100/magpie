@@ -63,26 +63,34 @@ func stdBase64(s string) (string, bool) {
 // only there, and prose stops the look a word back. Its byte-by-byte walk
 // took ~2 ms of each 2 MB request (BenchmarkLargeRequest).
 func mayHoldOddBase64(body []byte) bool {
-	const least = 64
+	if s, whole := seenOf(body); whole {
+		return s.words.oddBase64
+	}
 	for i := 0; ; i++ {
 		q := bytes.IndexByte(body[i:], '"')
 		if q < 0 {
 			return false
 		}
 		i += q
-		start, odd := i, false
-		for start > 0 {
-			k := base64Class[body[start-1]]
-			if k == 0 {
-				break
-			}
-			odd = odd || k == 2
-			start--
-		}
-		if i-start >= least && (odd || (i-start)%4 != 0) {
+		if endsOddBase64(body[:i]) {
 			return true
 		}
 	}
+}
+
+// endsOddBase64 is whether s ends in such a run.
+func endsOddBase64(s []byte) bool {
+	start, odd := len(s), false
+	for start > 0 {
+		k := base64Class[s[start-1]]
+		if k == 0 {
+			break
+		}
+		odd = odd || k == 2
+		start--
+	}
+	n := len(s) - start
+	return n >= 64 && (odd || n%4 != 0)
 }
 
 // base64Class is 1 for a byte of standard base64 (with '='), 2 for one
@@ -134,11 +142,7 @@ func geminiStdBase64(body []byte) []byte {
 	if !gjson.ValidBytes(body) {
 		return body
 	}
-	type edit struct {
-		at, end   int
-		raw, with string
-	}
-	var edits []edit
+	var edits []rawEdit
 	var parts func(gjson.Result)
 	parts = func(list gjson.Result) {
 		list.ForEach(func(_, part gjson.Result) bool {
@@ -149,7 +153,7 @@ func geminiStdBase64(body []byte) []byte {
 				}
 				if std, ok := stdBase64(d.Str); ok {
 					q, _ := json.Marshal(std)
-					edits = append(edits, edit{d.Index, d.Index + len(d.Raw), d.Raw, string(q)})
+					edits = append(edits, rawEdit{d.Index, d.Index + len(d.Raw), d.Raw, string(q)})
 				}
 			}
 			for _, k := range []string{"functionResponse", "function_response"} {
@@ -168,10 +172,23 @@ func geminiStdBase64(body []byte) []byte {
 	for _, k := range []string{"systemInstruction", "system_instruction"} {
 		parts(root.Get(k + ".parts"))
 	}
+	return editedBody(body, edits)
+}
+
+// rawEdit is a value of a body, raw from at to end, and what is written in
+// its place.
+type rawEdit struct {
+	at, end   int
+	raw, with string
+}
+
+// editedBody is body with the edits written in it, the rest of it byte for
+// byte as it was; body itself when there is none, or they don't fit it.
+func editedBody(body []byte, edits []rawEdit) []byte {
 	if len(edits) == 0 {
 		return body
 	}
-	// the system instruction may come before the turns or after them;
+	// a Gemini system instruction may come before the turns or after them;
 	// each edit is checked to be where gjson placed it
 	sort.Slice(edits, func(i, j int) bool { return edits[i].at < edits[j].at })
 	out := make([]byte, 0, len(body))

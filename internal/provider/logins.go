@@ -11,6 +11,7 @@ package provider
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -94,7 +95,7 @@ type Login struct {
 
 	// first is the saved account served in the place of the agent's own
 	// while it is signed out: Claude's (claudeStandIn), or a Codex one
-	// kept access token only (codexStandIn).
+	// (codexStandIn).
 	first bool
 	// home is the other Codex folder a ChatGPT account is signed in to
 	// in, Codex's own there (codexHomeLogins): not one to switch ~/.codex to.
@@ -156,6 +157,12 @@ type savedLogin struct {
 	// claude_auth.go): Lapsed holds while the account has that one, and
 	// says nothing of the one it is refreshed or signed in to next.
 	Refused string `json:"refused,omitempty"`
+	// DirMark tells the sign-in a Claude account has now from the ones
+	// before it: made anew each time the account is signed in to, and
+	// written into the account's config directory with the sign-in put
+	// there (claude_dir_mark.go). Empty for one saved before magpie wrote
+	// it, whose directory is trusted as it is.
+	DirMark string `json:"dirMark,omitempty"`
 	// RetryAt is when a Claude refusal that isn't known to be one (Claude
 	// Code's words, its sign-in still in the account's directory) is next
 	// tried, and Retries how often it has been (claude_auth.go,
@@ -195,7 +202,10 @@ var (
 	// from, and the write: in this magpie, and across magpies (#1674), so
 	// a refresh the gateway writes is never written back over with what a
 	// magpie run from a terminal read before it. Taken, it has logins.json
-	// read afresh.
+	// read afresh. A read nothing is written from takes none (sharedLogins,
+	// freshLogins): the lock is a file opened and locked, and one held
+	// through a slow disk or a keychain's prompt held every request's
+	// accounts with it (#11204).
 	loginsMu = filelock.Mutex{
 		Path:   func() string { return loginsPath() + ".lock" },
 		Locked: func() { filememo.Look(loginsPath()) },
@@ -246,11 +256,15 @@ func loginsPath() string { return appdir.Join(filepath.Dir(Path()), "logins.json
 // (a file half there, one magpie can't open for a moment) is them, not no
 // accounts, which the next change of an account would write back over
 // every account. loginsKnown is whether there are any such, read or
-// written by this magpie.
+// written by this magpie. loginsSeen numbers the reads as they begin and
+// the writes as they end, and lastLoginsAt is the number of the one
+// lastLogins is from (sawLogins).
 var (
 	lastLoginsMu sync.Mutex
 	lastLogins   []savedLogin
 	loginsKnown  bool
+	lastLoginsAt uint64
+	loginsSeen   atomic.Uint64
 )
 
 // parseLogins is logins.json's accounts.
@@ -314,6 +328,17 @@ func sharedLogins() []savedLogin {
 	return slices.Clip(ls) // an append makes the caller's own
 }
 
+// freshLogins is sharedLogins with logins.json looked at again: for a
+// credential about to be sent or renewed, which another magpie may have
+// renewed within the second a request holds what it read. A read takes no
+// lock, this one either: logins.json is only ever replaced whole
+// (writePrivate), so what is read is one write's file. Only a change is
+// made under loginsMu, from readLogins there.
+func freshLogins() []savedLogin {
+	filememo.Look(loginsPath())
+	return sharedLogins()
+}
+
 // rawLogins is sharedLogins as the file has it, an account whose timed
 // stop is over still off.
 func rawLogins() []savedLogin {
@@ -321,14 +346,15 @@ func rawLogins() []savedLogin {
 	// dozens of times (every agent's drift and models), and with the
 	// accounts' credentials in it the file is large — a Save of a profile
 	// waited seconds on it
+	began := loginsSeen.Add(1)
 	ls, err := filememo.Read("logins", loginsPath(), parseLogins)
 	lastLoginsMu.Lock()
 	defer lastLoginsMu.Unlock()
 	switch {
 	case err == nil:
-		lastLogins, loginsKnown = ls, true
+		sawLogins(ls, began)
 	case errors.Is(err, fs.ErrNotExist):
-		lastLogins, loginsKnown = nil, true
+		sawLogins(nil, began)
 	case loginsKnown:
 		log.Printf("logins.json: %v; the accounts read before are kept", err)
 		ls = lastLogins
@@ -338,7 +364,7 @@ func rawLogins() []savedLogin {
 		ls = nil
 		if b, ferr := lastgood.Fallback(loginsPath(), unreadBytes(loginsPath()), validLogins); ferr == nil {
 			ls, _ = parseLogins(b)
-			lastLogins, loginsKnown = ls, true
+			sawLogins(ls, began)
 		} else {
 			log.Printf("logins.json: %v; %v", err, ferr)
 		}
@@ -385,9 +411,7 @@ func writeLoginsTold(ls []savedLogin, tell bool) error {
 	if fileHolds(loginsPath(), b, 0o600) {
 		// the bytes are on the disk already (#6289): no new generation, no
 		// new mtime, and what filememo parsed stays
-		lastLoginsMu.Lock()
-		lastLogins, loginsKnown = slices.Clone(ls), true
-		lastLoginsMu.Unlock()
+		wroteLogins(ls)
 		return nil
 	}
 	// the file there now is kept first: as its last good generation, or
@@ -402,10 +426,25 @@ func writeLoginsTold(ls []savedLogin, tell bool) error {
 	if err := write(loginsPath(), b); err != nil {
 		return err
 	}
-	lastLoginsMu.Lock()
-	lastLogins, loginsKnown = slices.Clone(ls), true
-	lastLoginsMu.Unlock()
+	wroteLogins(ls)
 	return nil
+}
+
+// sawLogins keeps what logins.json held as the accounts last read, unless a
+// read or a write begun after this one has said since: reads take no lock,
+// and one begun before a write can end after it. began is loginsSeen's
+// then; lastLoginsMu is held.
+func sawLogins(ls []savedLogin, began uint64) {
+	if began > lastLoginsAt {
+		lastLogins, loginsKnown, lastLoginsAt = ls, true, began
+	}
+}
+
+// wroteLogins is sawLogins for the accounts just written.
+func wroteLogins(ls []savedLogin) {
+	lastLoginsMu.Lock()
+	defer lastLoginsMu.Unlock()
+	sawLogins(slices.Clone(ls), loginsSeen.Add(1))
 }
 
 // beforeLoginsWrite is called as logins.json is about to be written: for a
@@ -535,6 +574,15 @@ func upsertLogin(ls []savedLogin, l savedLogin) []savedLogin {
 			// and so does a stop for a while (login_off_until.go)
 			l.OffUntil = cmp.Or(l.OffUntil, ls[i].OffUntil)
 			l.Order = ls[i].Order
+			if l.Agent == "claude" && l.DirMark == "" {
+				// read from Claude Code's own store: when it isn't the
+				// sign-in saved here, nor is it the one in the account's
+				// own directory (claude_dir_mark.go)
+				l.DirMark = ls[i].DirMark
+				if claudeLoginVersion(l) != claudeLoginVersion(ls[i]) {
+					l.DirMark = newClaudeDirMark()
+				}
+			}
 			ls[i] = l
 			return ls
 		}
@@ -623,7 +671,12 @@ func codexWho(auth json.RawMessage) (email, workspace string) {
 		if ws == "" {
 			ws = claimString(id, "https://api.openai.com/auth", "chatgpt_account_id")
 		}
-		return [2]string{claimString(id, "email"), ws}
+		// one from Pi's own login has no ID token (addPiOwn)
+		email := claimString(id, "email")
+		if email == "" {
+			email = piProfileEmail(jwtClaims(a.Tokens.AccessToken))
+		}
+		return [2]string{email, ws}
 	})
 	return w[0], w[1]
 }
@@ -915,8 +968,8 @@ func savedButSignedOut() []Exclusion {
 		if _, ok := liveLogin(a); ok {
 			continue
 		}
-		// Codex signed out, an account kept access token only is served
-		// in its place, the others on behind it (codexStandIn, #6141)
+		// Codex signed out, a saved account is served in its place, the
+		// others on behind it (codexStandIn, #6141)
 		if a == "codex" {
 			if _, ok := codexStandIn(ls); ok {
 				continue
@@ -1231,9 +1284,10 @@ func rememberLogins(force bool) {
 		changed = true
 	}
 	// the account pi's own login uses, brought up to the tokens pi
-	// renewed it to (pi_login.go)
-	if piReadBack(ls) {
-		changed = true
+	// renewed it to (pi_login.go), or saved when it is one the user
+	// signed pi in to themselves (pi_own_login.go)
+	if kept, moved := piReadBack(ls); moved {
+		ls, changed = kept, true
 	}
 	// every magpie run from a terminal is a new process, which the 30
 	// seconds above don't hold for: one that would only move Seen on, and
@@ -1386,8 +1440,6 @@ func loginsNow(agent string) []Login {
 		}
 	}
 	rememberLogins(false)
-	loginsMu.Lock()
-	defer loginsMu.Unlock()
 	active := map[string]string{}
 	var liveCodex json.RawMessage
 	for _, a := range loginAgents {
@@ -1399,7 +1451,7 @@ func loginsNow(agent string) []Login {
 		}
 	}
 	var out []Login
-	ls := readLogins()
+	ls := sharedLogins()
 	if _, ok := active["claude"]; !ok && claudeSignInUnsure() {
 		// read as Claude Code writes it: the account it held is still its own
 		if u := claudeHeldUser(ls); u != "" {
@@ -1680,6 +1732,11 @@ func switchSavedLogin(agent, user string) (from string, _ error) {
 		defer mu.Unlock()
 		// nor while another magpie process runs it there (#4532)
 		if err := waitClaudeRuns(user); err != nil {
+			return "", err
+		}
+	}
+	if agent == "codex" {
+		if err := codexFetchIDToken(context.Background(), user); err != nil {
 			return "", err
 		}
 	}
@@ -2042,6 +2099,12 @@ func forgetLogin(agent, user string) (signedOut bool, err error) {
 				in, _ := codexLoginIn(home)
 				if err := setCodexAside(home, in.Auth); err != nil {
 					return false, fmt.Errorf("removing %s, signed in to Codex in %s: %w", l.User, home, err)
+				}
+			}
+			if agent == "codex" {
+				// nor listed again from Pi, signed in to it
+				if err := keepPiOwnRemoved(l); err != nil {
+					return false, fmt.Errorf("removing %s, signed in to in Pi: %w", l.User, err)
 				}
 			}
 		}

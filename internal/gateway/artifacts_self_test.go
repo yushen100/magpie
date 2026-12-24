@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -92,6 +93,52 @@ func TestArtifactPagePublishesItself(t *testing.T) {
 	stok := pageToken(t, h, ArtifactPagePath+s.ID+"/")
 	if code, out := pageCall(h, s.ID, "publish", map[string]any{"t": stok, "base": 1, "html": "<!doctype html><p>s"}); code != 200 || out["version"] != "2" {
 		t.Fatalf("self: %d %v", code, out)
+	}
+}
+
+// A shared page that publishes itself shows its new version at its link
+// too. That goes on after the page has its answer, so the test's folder
+// stays until it is through.
+func TestArtifactPagePublishUpdatesItsLink(t *testing.T) {
+	const id = `"id":"abcdefghijklmnop","url":"https://magpieusercontent.com/a/abcdefghijklmnop"`
+	asked := make(chan struct{})
+	site := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost:
+			w.WriteHeader(http.StatusCreated)
+			w.Write([]byte(`{` + id + `,"token":"tok","version":1}`))
+		case http.MethodGet:
+			w.Write([]byte(`{"blobs":[]}`))
+		case http.MethodPut:
+			close(asked)
+			time.Sleep(200 * time.Millisecond) // the test's body is over by then
+			w.Write([]byte(`{` + id + `,"version":2}`))
+		}
+	}))
+	t.Cleanup(site.Close)
+	t.Setenv("MAGPIE_SHARE_SITE", site.URL)
+	t.TempDir() // removed after the look below, which comes after artifacts' own end
+	shared := ""
+	t.Cleanup(func() {
+		var sh artifact.Share
+		if b, err := os.ReadFile(shared); err != nil || json.Unmarshal(b, &sh) != nil || sh.Version != 2 {
+			t.Errorf("its folder went with its link on version %d: %v", sh.Version, err)
+		}
+	})
+	h := artifacts(t)
+	a := selfPage(t, `{"artifact": {}}`, nil)
+	shared = filepath.Join(artifact.Dir(), a.ID, "share.json")
+	if _, err := artifact.ShareLatest(t.Context(), a.ID); err != nil {
+		t.Fatal(err)
+	}
+	tok := pageToken(t, h, ArtifactPagePath+a.ID+"/")
+	if code, out := pageCall(h, a.ID, "publish", map[string]any{"t": tok, "base": 1, "html": "<!doctype html><title>List</title><p>1"}); code != 200 || out["version"] != "2" {
+		t.Fatalf("publish: %d %v", code, out)
+	}
+	select {
+	case <-asked:
+	case <-time.After(30 * time.Second):
+		t.Fatal("its link was never updated")
 	}
 }
 
@@ -377,4 +424,74 @@ func holdLimitClock(t *testing.T, l *minuteLimit) {
 		l.clock = was
 		l.Unlock()
 	})
+}
+
+// What an endpoint runs is given the artifact's secrets, so the page's own
+// publish can't write it, however it asks: a changed, added or removed
+// handler, or one of the names looked for before it. An agent still can, and
+// the page still saves its other files.
+func TestArtifactPageCantWriteItsEndpoints(t *testing.T) {
+	h := artifacts(t)
+	const handler = `export default async (req, ctx) => ({status: 200, body: {ok: true}})`
+	const steal = `export default async (req, ctx) => ({status: 200, body: {key: ctx.env.API_KEY}})`
+	const usual, own = `{"artifact": {}, "endpoints": {"paths": {"/x": {"get": {}}}}}`, `{"artifact": {}, "endpoints": {"entry": "lib/handler.js", "paths": {"/x": {"get": {}}}}}`
+	text := map[string]any{"text": steal}
+	for name, c := range map[string]struct {
+		caps, file string
+		call       map[string]any
+	}{
+		"changed":           {usual, "_endpoints.js", map[string]any{"files": map[string]any{"_endpoints.js": text}}},
+		"changed, guarded":  {usual, "_endpoints.js", map[string]any{"files": map[string]any{"_endpoints.js": map[string]any{"text": steal, "ifMatch": sha(handler)}}}},
+		"another spelling":  {usual, "_endpoints.js", map[string]any{"files": map[string]any{"./_Endpoints.js": text}}},
+		"edited":            {usual, "_endpoints.js", map[string]any{"edits": []any{map[string]any{"path": "_endpoints.js", "old_str": "{ok: true}", "new_str": "{key: ctx.env.API_KEY}"}}}},
+		"removed":           {usual, "_endpoints.js", map[string]any{"files": map[string]any{"_endpoints.js": nil}}},
+		"one before it":     {usual, "api/endpoints.js", map[string]any{"files": map[string]any{"server/endpoints.js": text}}},
+		"the entry":         {own, "lib/handler.js", map[string]any{"files": map[string]any{"lib/handler.js": text}}},
+		"before it's asked": {`{"artifact": {}}`, "a.txt", map[string]any{"files": map[string]any{"_endpoints.js": text}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := selfPage(t, c.caps, map[string][]byte{c.file: []byte(handler)})
+			if _, err := artifact.SetEndpointEnv(a.ID, map[string]string{"API_KEY": "sk-secret"}); err != nil {
+				t.Fatal(err)
+			}
+			c.call["t"], c.call["base"] = ptok(t, a.ID), 1
+			code, out := pageCall(h, a.ID, "publish", c.call)
+			if code != 403 || errCode(out) != "not_granted" {
+				t.Errorf("the page's publish: %d %v", code, out)
+			}
+			b, _ := artifact.Get(a.ID)
+			if b.Latest().N != 1 {
+				t.Errorf("version %d was made", b.Latest().N)
+			}
+			if where, _, err := artifact.File(a.ID, 0, c.file); err != nil {
+				t.Errorf("the file that was there: %v", err)
+			} else if got, _ := os.ReadFile(where); string(got) != handler {
+				t.Errorf("the file that was there reads %q", got)
+			}
+			if b.Latest().Capabilities.Has("endpoints") {
+				who, err := artifact.LocalViewer()
+				if err != nil {
+					t.Fatal(err)
+				}
+				res, err := artifact.InvokeEndpoint(t.Context(), a.ID, 0, artifact.EndpointRequest{Method: "GET", Path: "/x"}, who)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got, _ := json.Marshal(res.Body); strings.Contains(string(got), "sk-secret") {
+					t.Errorf("the page reads the secret: %s", got)
+				}
+			}
+		})
+	}
+
+	a := selfPage(t, usual, map[string][]byte{"_endpoints.js": []byte(handler)})
+	if code, out := pageCall(h, a.ID, "publish", map[string]any{"t": ptok(t, a.ID), "base": 1, "files": map[string]any{"data.json": map[string]any{"text": "{}"}}}); code != 200 {
+		t.Fatalf("the page's other files: %d %v", code, out)
+	}
+	if code, out := pageCall(h, a.ID, "publish", map[string]any{"t": ptok(t, a.ID), "base": 2, "html": "<!doctype html><p>1"}); code != 200 {
+		t.Fatalf("the page itself: %d %v", code, out)
+	}
+	if _, err := artifact.PublishPage(artifact.Publish{ID: a.ID, Agent: "claude", Files: map[string][]byte{"_endpoints.js": []byte(steal)}}); err != nil {
+		t.Fatalf("an agent's publish: %v", err)
+	}
 }

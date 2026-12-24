@@ -64,15 +64,15 @@ type Draft struct {
 type DraftAnswer struct {
 	Name string `json:"name"`
 	// ID is the group's id in English words: a name in Chinese makes none
-	ID         string            `json:"id,omitempty"`
-	Summary    string            `json:"summary"`
-	Members    []string          `json:"members"`
-	Routing    string            `json:"routing,omitempty"`
-	Weights    map[string]int    `json:"weights,omitempty"`
-	Rules      []Rule            `json:"rules,omitempty"`
-	Classifier string            `json:"classifier,omitempty"`
-	Roles      map[string]string `json:"roles,omitempty"`
-	Unmet      []string          `json:"unmet,omitempty"`
+	ID         string             `json:"id,omitempty"`
+	Summary    string             `json:"summary"`
+	Members    []string           `json:"members"`
+	Routing    string             `json:"routing,omitempty"`
+	Weights    map[string]float64 `json:"weights,omitempty"`
+	Rules      []Rule             `json:"rules,omitempty"`
+	Classifier string             `json:"classifier,omitempty"`
+	Roles      map[string]string  `json:"roles,omitempty"`
+	Unmet      []string           `json:"unmet,omitempty"`
 }
 
 // ErrDraftNoModels is the error of a draft with no model to make it of.
@@ -151,6 +151,7 @@ How a group routes:
   "time": {"from":"HH:MM","to":"HH:MM","days":["mon",…]} hours of the day.
   "useEffort": the reasoning level the member is asked for on this rule's requests.
   "pause": true with "time"/"agents": keep "use" OUT of the group while it holds (e.g. a vendor's peak hours).
+  "after": {"tokens": 100000000} with "pause" only: a limit of tokens on "use"; it is kept out once it has used that many since the "time" began (of the day, with no "time"), and the other members take over.
 - "classifier": a model ("provider/model") asked which intent a turn is. Only with intent rules. When you are given decision models, pick one of them: they are made to judge a turn. Else pick a fast, cheap model that does not reason.
 
 Rules of the answer:
@@ -180,7 +181,7 @@ func draftUser(ask DraftAsk, ms []rated, ds []Entry, missing []string, groups []
 		e := m.e
 		fmt.Fprintf(&b, "%s | %s | %s", e.ID, cmp.Or(e.Name, e.Model), e.Provider.Name)
 		in, out := 0.0, m.out
-		if pr, ok := MakerPrice(e.Model); ok {
+		if pr, ok := makerPriceIn(st, e.Provider.ID, e.Model); ok {
 			in = pr.Input
 		} else if pr, ok := priceOf(st, *e.Provider, true, e.Model, time.Time{}); ok {
 			in = pr.Input
@@ -257,7 +258,7 @@ func draftUser(ask DraftAsk, ms []rated, ds []Entry, missing []string, groups []
 
 // draftOf is g as the model answers a group, for a change to it.
 func draftOf(g Group) DraftAnswer {
-	return DraftAnswer{Name: g.Name, ID: g.ID, Members: g.Members, Routing: g.Routing, Weights: g.Weights, Rules: g.Rules, Classifier: g.Classifier}
+	return DraftAnswer{Name: g.Name, ID: g.ID, Members: g.Members, Routing: g.Routing, Weights: joinWeights(g.Weights, g.WeightTenths), Rules: g.Rules, Classifier: g.Classifier}
 }
 
 // readDraftAnswer is the JSON object in a model's answer: fenced or not,
@@ -309,6 +310,10 @@ func groupOfDraft(a DraftAnswer, ask DraftAsk, known, classifiers map[string]boo
 		for _, u := range r.Uses() {
 			check(u)
 		}
+		if r.After != nil && r.Time == nil && ask.Zone != "" {
+			w := r.amountWindow() // the day is the user's too
+			r.Time = &w
+		}
 		if r.Time != nil && r.Time.Zone == "" {
 			r.Time.Zone = ask.Zone
 		}
@@ -324,10 +329,14 @@ func groupOfDraft(a DraftAnswer, ask DraftAsk, known, classifiers map[string]boo
 		return Group{}, fmt.Errorf("%s is a decision model: it may only be the classifier", strings.Join(deciding, ", "))
 	}
 	if len(a.Weights) > 0 {
-		g.Weights = map[string]int{}
+		ws := make(map[string]float64, len(a.Weights))
 		for k, v := range a.Weights {
-			g.Weights[clean(k)] = v
+			if v != 0 && !weightOK(v) {
+				return Group{}, fmt.Errorf("%s weighs %v: a member's weight is %v to %d", k, v, MinWeight, MaxKeyWeight)
+			}
+			ws[clean(k)] = cmp.Or(v, 1)
 		}
+		g.Weights, g.WeightTenths = splitWeights(ws)
 	}
 	if g.Routing == "smart" {
 		g.Routing = ""

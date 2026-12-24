@@ -176,6 +176,7 @@ func TestSettingsSaveKeepsWhatItDoesNotSend(t *testing.T) {
 		ModelKinds:              map[string]string{"p/m": "video"},
 		ModelHeaders:            map[string]map[string]string{"p/m": {"X-Endpoint": "ep-1"}},
 		ModelSystemPrompts:      map[string]string{"p/m": "Answer in Chinese."},
+		ModelNotes:              map[string]string{"p/m": "For long refactors"},
 		ModelTiers:              map[string]string{"p/m": "ultrafast"},
 		ModelUpstreams:          map[string]string{"p/m": "deepinfra/fp4"},
 		ModelProxies:            map[string]string{"p/m": "direct"},
@@ -221,6 +222,7 @@ func TestSettingsSaveKeepsWhatItDoesNotSend(t *testing.T) {
 		ProviderFirst:           true,
 		AgentSuffix:             map[string]string{"pi": "off"},
 		AgentRedact:             map[string]string{"pi": "on"},
+		RedactNewGroups:         true,
 		BareModelIDs:            true,
 		CodexAgentsV1:           true,
 		CodexTitles:             "off",
@@ -250,6 +252,7 @@ func TestSettingsSaveKeepsWhatItDoesNotSend(t *testing.T) {
 		CodexNoCredits:          []string{"me@example.com"},
 		CodexCreditsLast:        []string{"two@example.com"},
 		CodexCreditsFirst:       []string{"three@example.com"},
+		PluginSpendsWallet:      []string{"opendesign:me@example.com"},
 		CodexWarmAtOf:           map[string]string{"me@example.com": "09:00"},
 		ClaudeWarmAtOf:          map[string]string{"me@example.com": "11:00"},
 		TextSize:                125,
@@ -317,9 +320,13 @@ func TestSettingsSaveKeepsWhatItDoesNotSend(t *testing.T) {
 	was.Contrast = settings.ContrastMore              // Settings > General's Increase contrast, sent by its own row alone
 	was.HTTPS = true                                  // Network and sharing's settings/https
 	was.OnTop = true                                  // the title bar's pin, window/ontop
+	was.Skydive = true                                // the Skydive page's own switch
+	was.SkydivePrefs.Speed = "fast"                   // and its choices, skydive/prefs
 	was.ImageResolution = "4K"                        // Settings > Images' Resolution row, sent by that row alone
 	was.Translate = "p/m"                             // Settings > Models' Advanced › Translation, sent by that row alone
 	was.GroupDraft = "p/d"                            // Settings > Models' Advanced › Group drafting and Smart create's "Drafted by", sent by those alone
+	was.GroupDraftEffort = "high"                     // the Thinking beside Group drafting's model and Smart create's drafter, sent by those alone
+	was.MaskingOff = true                             // masking's one switch, saved by its own control (hgk0x on X)
 	was.RedactModelDir = "/Volumes/models"            // Privacy's Advanced › models folder, moved by its own route
 	was.RedactModelDevice = "1"                       // Privacy's Advanced › the GPU the model runs on, set by its own route
 	was.ImageReaderSystem = true                      // Privacy's Advanced › Read images with a local model turned off, image-reader
@@ -357,6 +364,8 @@ func TestSettingsSaveKeepsWhatItDoesNotSend(t *testing.T) {
 	was.OpenInTray = true     // General's Advanced Show window when magpie opens, settings/open-window
 	was.NoNameLinks = true    // General's Advanced Names open their settings, settings/name-links
 	was.TranslateOK = true    // the listings' Translate, and Translation's Automatic, each sent alone (freefcw on X)
+	// the installed skills' question, sent alone (GoldenLoaf12h on X)
+	was.TranslateSkills = map[string]string{"relay": settings.SkillsTranslated}
 	// the Gateway page's Hide usage, settings/gateway-key-usage
 	was.GatewayKeysUsageHidden = true
 	// the Claude subscription's Advanced › Download Claude Code automatically, settings/claude-code-download

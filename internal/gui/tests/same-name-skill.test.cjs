@@ -29,7 +29,7 @@ const agent = (id, name) => ({ id, name, icon: "", skills: `${HOME}/.${id}/skill
 const lib = (s) => ({
   dir: `${HOME}/.magpie/library`, backups: `${HOME}/.magpie/backups`, home: HOME,
   agents: [agent("claude", "Claude Code"), agent("codex", "Codex"), agent("gemini", "Gemini CLI")],
-  instructions: { agents: [] }, servers: [], foundServers: [], projects: [], foundSkills: [], problems: [],
+  instructions: { agents: [] }, servers: [], foundServers: [], projects: [], foundSkills: s.found || [], problems: [],
   skills: [
     { name: "aside-browser", description: "The library's", kind: "local", agents: s.given },
     { name: "notes", description: "Notes", kind: "local", agents: ["claude"] },
@@ -55,6 +55,9 @@ function server(lang, state, posts) {
     if (url.pathname === "/wails/runtime.js") return route.fulfill({ contentType: "text/javascript", body: "export const Window = {};" });
     if (url.pathname === "/api/state") return json({ agents: [], profiles: [], settings: { lang, theme: "light" } });
     if (url.pathname === "/api/library") return json(lib(state));
+    // the page's own ask for the descriptions in its language, not the
+    // test's
+    if (url.pathname === "/api/library/market/translate") return json({ texts: [] });
     if (url.pathname.startsWith("/api/library/") && req.method() === "POST" && !url.pathname.endsWith("/reveal")) {
       const body = req.postDataJSON(), what = url.pathname.replace("/api/library/", "");
       posts.push({ what, body });
@@ -186,6 +189,18 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         // still listed, its own, now with Use alone
         await row.locator("button.action", { hasText: own }).waitFor({ state: "detached" });
         assert.deepEqual(await row.locator("button.action").allTextContents(), [cmp, use]);
+        await page.context().close();
+      });
+
+      await t.test(`${lang} ${width}: its card stands apart from the other found skills'`, async () => {
+        const found = [{ name: "weather", description: "The weather", path: `${HOME}/.claude/skills/weather`, agents: ["claude"] }];
+        const page = await open(lang, width, { own: true, given: ["codex"], found }, [], "found");
+        const own = page.locator("#view-library .lib-samename"), other = page.locator("#view-library .lib-found:not(.lib-samename)");
+        await own.waitFor();
+        assert.equal(await other.count(), 1);
+        const card = (row) => row.evaluate((e) => { const r = e.closest(".lib-list").getBoundingClientRect(); return [r.top, r.bottom]; });
+        const [a, b] = [await card(other), await card(own)].sort((x, y) => x[0] - y[0]);
+        assert.ok(b[0] - a[1] >= 8, `${b[0] - a[1]}px between the two cards`);
         await page.context().close();
       });
 

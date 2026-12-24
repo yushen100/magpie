@@ -2,9 +2,11 @@ package gui
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"io"
 	"net/http"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -76,7 +78,7 @@ var adminGroupActions = []string{
 // actions on this computer's apps (show, move, adopt, restartapp, …).
 var adminProviderActions = []string{
 	"save", "delete", "on", "off", "name", "efforts", "images", "arrange",
-	"accountmodels", "accountadded", "agentaccount", "keylisted", "accountcap", "accountname", "windowcap",
+	"accountmodels", "accountadded", "agentaccount", "onlyagents", "keylisted", "accountcap", "accountname", "windowcap",
 	"accountconcurrency", "keyspendcap", "budget", "keyownbalance", "keybalancerefill",
 	"keyexpiring", "accountweight", "route", "affinity", "sink", "usefirst",
 	"test", "teststop", "detect", "balance", "models", "list",
@@ -87,7 +89,7 @@ var adminProviderActions = []string{
 var adminKeyActions = []string{
 	"add-key", "rotate-key", "rename-key", "limit-key", "reset-limit-key",
 	"models-key", "aliases-key", "accounts-key", "mcp-key", "quotas-key", "kinds-key",
-	"concurrency-key", "sessions-key", "tier-key", "routing-key", "redact-key", "issuer-key", "access-key",
+	"concurrency-key", "sessions-key", "skydive-key", "tier-key", "routing-key", "redact-key", "group-key", "issuer-key", "access-key",
 	"on-key", "off-key", "remove-key", "move-key",
 }
 
@@ -133,6 +135,9 @@ func adminAPI() http.Handler {
 				return
 			}
 			if strings.HasPrefix(ar.pattern, "POST /gateway-keys/") && !adminMayChangeKey(w, r) {
+				return
+			}
+			if ar.pattern == "POST /provider/{action}" && !adminKeepsWhereKeysGo(w, r) {
 				return
 			}
 			to := r.URL.Path
@@ -191,45 +196,90 @@ func adminAPI() http.Handler {
 // managing magpie doesn't give, and memory-key is left out above too; and
 // a key that may write the Library (access.Key.Library), for the same
 // reason, library-key left out as well. The
-// caller's own key stays its to change. The body is read and put back for
-// the handler.
+// caller's own key stays its to change.
+//
+// A key group (access.Key.Group) carries a change to one key onto every
+// key of the group (access.GroupShared), and a key made in a group or
+// joining one has the group's settings written to each of its keys. So
+// those actions are refused too when another key of the group the action
+// reaches is one of these, the caller's own key aside: else setting the
+// models, limits or redaction of a plain key in a managing key's group
+// would set the managing key's. The body is read and put back for the
+// handler.
 func adminMayChangeKey(w http.ResponseWriter, r *http.Request) bool {
-	body, err := io.ReadAll(r.Body)
-	if err != nil {
+	body, ok := adminBody(w, r)
+	if !ok {
+		return false
+	}
+	var in struct {
+		Key   string `json:"key"`
+		Group string `json:"group"`
+	}
+	if err := json.Unmarshal(body, &in); err != nil {
 		adminError(w, http.StatusBadRequest, err.Error())
 		return false
 	}
-	r.Body = io.NopCloser(bytes.NewReader(body))
-	var in struct {
-		Key string `json:"key"`
+	action := r.PathValue("action")
+	joins := (action == "add-key" || action == "group-key") && strings.TrimSpace(in.Group) != ""
+	if in.Key == "" && !joins {
+		return true // add-key in no group, or a body the handler refuses itself
 	}
-	if json.Unmarshal(body, &in) != nil || in.Key == "" {
-		return true // add-key, or a body the handler refuses itself
-	}
-	if in.Key == access.Caller(r.Context()).KeyID {
-		return true
-	}
+	caller := access.Caller(r.Context()).KeyID
 	keys, err := access.List()
 	if err != nil {
 		// unknown: refused, not let through
 		adminError(w, http.StatusServiceUnavailable, "the gateway keys can't be read: "+err.Error())
 		return false
 	}
+	if in.Key != "" && in.Key != caller {
+		for _, k := range keys {
+			if k.ID == in.Key {
+				if why := adminKeptKey(k); why != "" {
+					adminError(w, http.StatusForbidden, "this key "+why+", so the management API doesn't change it: use `magpie gateway-key` or the app")
+					return false
+				}
+			}
+		}
+	}
+	// the group the action reaches: the one joined, or the key's own for
+	// a setting its group shares
+	group := ""
+	if joins {
+		group = strings.TrimSpace(in.Group)
+	} else if access.GroupShared(action) {
+		for _, k := range keys {
+			if k.ID == in.Key {
+				group = k.Group
+			}
+		}
+	}
+	if group == "" {
+		return true
+	}
 	for _, k := range keys {
-		if k.ID == in.Key && k.Admin != "" {
-			adminError(w, http.StatusForbidden, "this key may manage magpie, so the management API doesn't change it: use `magpie gateway-key` or the app")
-			return false
+		if k.Group != group || k.ID == caller || k.ID == in.Key {
+			continue
 		}
-		if k.ID == in.Key && k.Memory {
-			adminError(w, http.StatusForbidden, "this key may use Magpie Memory from another computer, so the management API doesn't change it: use `magpie gateway-key` or the app")
-			return false
-		}
-		if k.ID == in.Key && k.Library != "" {
-			adminError(w, http.StatusForbidden, "this key may write the Library's instructions and skills, so the management API doesn't change it: use `magpie gateway-key` or the app")
+		if why := adminKeptKey(k); why != "" {
+			adminError(w, http.StatusForbidden, "the key group "+strconv.Quote(group)+" has a key that "+why+", and a change to one key of a group is made to each, so the management API doesn't change the group's keys: use `magpie gateway-key` or the app")
 			return false
 		}
 	}
 	return true
+}
+
+// adminKeptKey is why the management API leaves k to the command line
+// and the app (adminMayChangeKey), "" when it doesn't.
+func adminKeptKey(k access.Key) string {
+	switch {
+	case k.Admin != "":
+		return "may manage magpie"
+	case k.Memory:
+		return "may use Magpie Memory from another computer"
+	case k.Library != "":
+		return "may write the Library's instructions and skills"
+	}
+	return ""
 }
 
 // adminGroup is the routing group id as the Routing page reads it
@@ -345,4 +395,199 @@ func adminError(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+}
+
+// adminKeepsWhereKeysGo refuses, with 403, a provider action through the
+// API that would send a saved provider's keys somewhere it doesn't send
+// them. Every provider action takes the saved provider the body names
+// (id, a copy's copyOf, detect's from, or, for a save with no id, the one
+// its preset or name falls on: adminSaveID) with the body's fields laid
+// over it, a blank key keeping the saved one: so a save with a Chat URL of
+// the caller's, or a test, list, models, detect or balance asked at one,
+// would hand the caller the user's key, which the API never tells
+// ("key" is not one of its actions). A field of the body is let through
+// when it is in adminProviderFree (names, models, limits and the
+// actions' own parameters, which send nothing elsewhere) or when it is
+// what the saved provider has; any other (a URL, header, proxy,
+// certificate, address, type, …, and a field added later) is 403. Names
+// are matched as encoding/json matches them, without case. A body naming
+// no saved provider is a new one with no saved keys, and goes through.
+// The body is read and put back for the handler.
+func adminKeepsWhereKeysGo(w http.ResponseWriter, r *http.Request) bool {
+	body, ok := adminBody(w, r)
+	if !ok {
+		return false
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(body, &raw); err != nil {
+		adminError(w, http.StatusBadRequest, err.Error())
+		return false
+	}
+	in := map[string]json.RawMessage{} // no two differ by case alone (adminBody)
+	for k, v := range raw {
+		in[strings.ToLower(k)] = v
+	}
+	str := func(name string) (s string) {
+		_ = json.Unmarshal(in[name], &s) // the handler refuses one that isn't
+		return s
+	}
+	ids := []string{str("id"), str("copyof"), str("from")}
+	if r.PathValue("action") == "save" {
+		var beside bool
+		if _ = json.Unmarshal(in["new"], &beside); !beside {
+			ids = append(ids, adminSaveID(str))
+		}
+	}
+	var saved []map[string]any
+	for _, id := range ids {
+		if id = strings.ToLower(strings.TrimSpace(id)); id == "" {
+			continue
+		}
+		p, err := provider.Find(id)
+		if err != nil || p == nil {
+			if adminRemovedAccount(id) {
+				adminError(w, http.StatusForbidden, strconv.Quote(id)+" is an account removed from magpie: add it again in the app first")
+				return false
+			}
+			continue
+		}
+		low, ok := adminProviderFields(p)
+		if !ok {
+			adminError(w, http.StatusServiceUnavailable, "magpie couldn't read the provider "+strconv.Quote(id))
+			return false
+		}
+		saved = append(saved, low)
+	}
+	if len(saved) == 0 {
+		return true
+	}
+	for k, v := range in {
+		if adminProviderFree[k] {
+			continue
+		}
+		// one that can't be read (1e999, which the handler skips in a field
+		// it doesn't know) isn't what the saved provider has
+		var got any
+		unread := json.Unmarshal(v, &got) != nil
+		for _, old := range saved {
+			if was, ok := old[k]; !unread && (ok && reflect.DeepEqual(was, got) || !ok && adminZero(got)) {
+				continue
+			}
+			adminError(w, http.StatusForbidden, "the management API doesn't change a saved provider's "+strconv.Quote(k)+
+				", as its saved keys would be sent with it: change it in the app or with `magpie provider`")
+			return false
+		}
+	}
+	return true
+}
+
+// adminSaveID is the id a save that isn't of a new provider goes under,
+// which its body may leave out: the preset's then, which the handler looks
+// up and lays the body over as if it was given, else what provider.Save
+// makes of the name, whose provider it replaces. "" when that is a new
+// one. str reads a field of the body.
+func adminSaveID(str func(string) string) string {
+	id, name := str("id"), str("name")
+	if pr, err := provider.FromPreset(str("preset")); err == nil &&
+		str("chat") == "" && str("responses") == "" && str("anthropic") == "" && str("gemini") == "" {
+		id, name = cmp.Or(id, pr.ID), cmp.Or(name, pr.Name)
+	}
+	// a rename is saved under the id it had, a blank one too
+	if from := str("from"); from != "" {
+		id = from
+	}
+	if id = strings.TrimSpace(id); id != "" {
+		return id
+	}
+	id = provider.Slug(strings.TrimSpace(name))
+	if p, err := provider.Find(id); err == nil && p.ID != id {
+		return "" // one of that name under another id stays as it is
+	}
+	return id
+}
+
+// adminRemovedAccount is whether id is an account the user removed from
+// magpie. provider.Find doesn't find it, but what is saved under it is kept,
+// its proxies too, for when the user adds it again.
+func adminRemovedAccount(id string) bool {
+	return slices.ContainsFunc(provider.Hidden(), func(p provider.Provider) bool { return p.ID == id })
+}
+
+// adminProviderFields is a saved provider as JSON, its field names
+// lower-cased.
+func adminProviderFields(p *provider.Provider) (map[string]any, bool) {
+	b, err := json.Marshal(p)
+	if err != nil {
+		return nil, false
+	}
+	var m map[string]any
+	if json.Unmarshal(b, &m) != nil {
+		return nil, false
+	}
+	low := make(map[string]any, len(m))
+	for k, v := range m {
+		low[strings.ToLower(k)] = v
+	}
+	return low, true
+}
+
+// adminZero is whether a JSON value says nothing: null, "", false, 0, []
+// or {}, as a field the saved provider leaves out (omitempty) reads.
+func adminZero(v any) bool {
+	switch v := v.(type) {
+	case nil:
+		return true
+	case string:
+		return v == ""
+	case bool:
+		return !v
+	case float64:
+		return v == 0
+	case []any:
+		return len(v) == 0
+	case map[string]any:
+		return len(v) == 0
+	}
+	return false
+}
+
+// adminProviderFree are the provider actions' fields, lower-cased, that
+// change nothing about where a provider's requests go or what goes with
+// them: which provider, its name and picture, a key of the caller's own,
+// its models and their settings, routing among its keys, limits, retries
+// and rests, prices and spend, how a reply is read, dropping a saved
+// secret, and the actions' own parameters. Any field not listed must be
+// what the saved provider has (adminKeepsWhereKeysGo).
+var adminProviderFree = map[string]bool{
+	"id": true, "copyof": true, "from": true, "new": true, "first": true,
+	"name": true, "icon": true, "iconfrom": true, "key": true, "keyname": true,
+	"keyweight": true, "keyplan": true,
+
+	"models": true, "model": true, "modelname": true, "efforts": true, "images": true,
+	"byhand": true, "modelprefs": true, "outputs": true, "compacts": true, "detectmodels": true,
+	"picked": true, "allow": true, "offered": true, "alias": true, "typed": true,
+	"nomodels": true, "bestinfamily": true, "freeonly": true, "listoff": true,
+	"fallback": true, "accountmodels": true, "accountmodelsall": true,
+
+	"routing": true, "affinity": true, "sink": true, "usefirst": true, "nostandin": true,
+	"accountorder": true, "accountweights": true, "accountconcurrency": true,
+	"account": true, "agent": true, "allkeys": true, "weight": true,
+
+	"maxconcurrency": true, "maxaccounts": true, "queuelimit": true, "queuewait": true,
+	"noqueue": true, "firsttoken": true, "maxrpm": true, "maxsessions": true,
+	"maximages": true, "imageside": true, "limit": true, "ratewindows": true,
+	"limitrestoff": true, "raterestoff": true, "limitrestcap": true, "retryinplaceoff": true,
+	"retrycount": true, "retrycodes": true, "passcodes": true, "restcap": true,
+	"quotarest": true, "quotaresetat": true, "hours": true,
+
+	"pricerate": true, "topuprate": true, "ratereadhours": true, "countfree": true,
+	"billing": true, "cap": true, "window": true, "windows": true, "amount": true,
+	"spend": true, "period": true, "tokens": true, "balance": true, "currency": true, "refill": true,
+	"expiring": true, "nobalanceprobe": true,
+
+	"streamoff": true, "streamonly": true, "passerrors": true, "replayreasoning": true,
+	"nativecompaction": true, "imagefilesoff": true, "flex": true,
+	"clearbalancetoken": true, "clearaccesskey": true, "clearsessiontoken": true,
+
+	"test": true, "every": true, "as": true, "run": true, "remove": true,
 }

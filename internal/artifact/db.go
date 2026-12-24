@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -140,6 +141,16 @@ type Query struct {
 	OrderBy    string   `json:"orderBy,omitempty"`
 	Desc       bool     `json:"desc,omitempty"`
 	Limit      int      `json:"limit,omitempty"`
+	Cursor     string   `json:"cursor,omitempty"`
+	StartAfter string   `json:"startAfter,omitempty"`
+}
+
+// ReadCheck asserts the version/existence of a document read during an
+// optimistic transaction (CommitTx).
+type ReadCheck struct {
+	Path    string `json:"path"`
+	Exists  bool   `json:"exists"`
+	Version int64  `json:"version"`
 }
 
 // DB is one artifact's store, as one viewer reaches it.
@@ -258,6 +269,95 @@ func CloseDBs() {
 	clear(docFieldIdx)
 }
 
+// dbTotals returns the number of documents and total JSON byte size stored in
+// artifact id's data.db, or (0, 0, nil) when it has no database yet.
+func dbTotals(id string) (docs, bytes int64, err error) {
+	h, err := handle(id, false)
+	if err != nil || h == nil {
+		return 0, 0, err
+	}
+	if err := h.QueryRow(`SELECT docs, bytes FROM totals WHERE k = 0`).Scan(&docs, &bytes); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, 0, nil
+		}
+		return 0, 0, err
+	}
+	return docs, bytes, nil
+}
+
+// ClearData deletes all documents stored in artifact id's data.db, and what
+// its `server` keeps, and notifies any live subscribers. The documents are deleted in the database, not with
+// its file: another magpie (the gateway, when the CLI clears) may have it
+// open, and would go on serving, and writing, a file no longer there.
+func ClearData(id string) error {
+	defer lock()()
+	if _, err := readMeta(id); err != nil {
+		return err
+	}
+	if err := clearServerUnlocked(id); err != nil {
+		return err
+	}
+	h, err := handle(id, false)
+	if err == nil && h != nil {
+		err = emptyDB(h)
+	}
+	if err != nil {
+		if !damaged(err) {
+			return unavailable(err)
+		}
+		// no database SQLite can read, so nobody is served from it
+		closeDB(id)
+		for _, name := range []string{dataName, dataName + "-wal", dataName + "-shm"} {
+			if err := os.Remove(filepath.Join(folder(id), name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+	}
+	notify(id)
+	return nil
+}
+
+// emptyDB deletes every document in h, and what the file still holds of them.
+func emptyDB(h *sql.DB) error {
+	// the pragma and what follows it are one connection's: h has only one
+	if _, err := h.Exec(`PRAGMA secure_delete = ON`); err != nil {
+		return err
+	}
+	defer h.Exec(`PRAGMA secure_delete = OFF`)
+	tx, err := h.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM docs`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE totals SET docs = 0, bytes = 0`); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	// the space, and the log's copy of what was written: a reader in another
+	// process can hold these back, and then its next checkpoint does it
+	h.Exec(`VACUUM`)
+	h.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	return nil
+}
+
+// damaged is whether err says the file is no database, or a broken one.
+func damaged(err error) bool {
+	var e interface{ Code() int }
+	if !errors.As(err, &e) {
+		return false
+	}
+	switch e.Code() & 0xff {
+	case 11, 26: // SQLITE_CORRUPT, SQLITE_NOTADB
+		return true
+	}
+	return false
+}
+
 func unavailable(err error) error {
 	return &DBError{Code: "unavailable", Message: err.Error()}
 }
@@ -296,6 +396,50 @@ func (db *DB) Get(p string) (*Doc, error) {
 	return readDoc(p, body, version, updated)
 }
 
+// RunPage returns one page of documents matching q, with next set to an
+// opaque cursor when more matching documents follow.
+func (db *DB) RunPage(q Query) ([]*Doc, string, error) {
+	offset := 0
+	if q.Cursor != "" {
+		raw, ok := strings.CutPrefix(q.Cursor, "o:")
+		if !ok {
+			return nil, "", invalid("invalid cursor %q", q.Cursor)
+		}
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 0 {
+			return nil, "", invalid("invalid cursor %q", q.Cursor)
+		}
+		offset = n
+	}
+	limit := q.Limit
+	if limit == 0 && offset > 0 {
+		limit = 100
+	}
+	inner := q
+	inner.Cursor = ""
+	if limit > 0 {
+		// fetch up to offset+limit+1 so we know if another page exists
+		need := offset + limit + 1
+		if need > maxLimit {
+			inner.Limit = 0 // let full scan handle offsets beyond maxLimit cleanly
+		} else {
+			inner.Limit = need
+		}
+	}
+	all, err := db.Run(inner)
+	if err != nil {
+		return nil, "", err
+	}
+	if offset >= len(all) {
+		return []*Doc{}, "", nil
+	}
+	all = all[offset:]
+	if limit > 0 && len(all) > limit {
+		return all[:limit], fmt.Sprintf("o:%d", offset+limit), nil
+	}
+	return all, "", nil
+}
+
 // Run is the documents q matches that the viewer can see, in its order.
 func (db *DB) Run(q Query) ([]*Doc, error) {
 	segs, err := CheckPath(q.Collection, false)
@@ -329,7 +473,7 @@ func (db *DB) Run(q Query) ([]*Doc, error) {
 	// scans present values via SQLite (forward for ASC, backward for DESC),
 	// stops once Limit matches are collected past any tie bucket, and only
 	// reads missing-field rows if fewer than Limit matched.
-	if q.OrderBy != "" && q.Limit > 0 {
+	if q.OrderBy != "" && q.Limit > 0 && q.StartAfter == "" {
 		if jp, ok := jsonFieldLiteral(q.OrderBy); ok {
 			maybeIndexField(db.id, h, q.OrderBy, true)
 			out, ok, err := db.runOrderedLimit(h, segs, q, jp, whereSQL, whereArgs)
@@ -366,7 +510,7 @@ func (db *DB) Run(q Query) ([]*Doc, error) {
 		}
 		if matches(d.Data, q.Where) {
 			out = append(out, d)
-			if q.OrderBy == "" && q.Limit > 0 && len(out) >= q.Limit {
+			if q.OrderBy == "" && q.StartAfter == "" && q.Limit > 0 && len(out) >= q.Limit {
 				break
 			}
 		}
@@ -377,10 +521,33 @@ func (db *DB) Run(q Query) ([]*Doc, error) {
 	if q.OrderBy != "" {
 		sortDocs(out, q.OrderBy, q.Desc)
 	}
+	if q.StartAfter != "" {
+		cut := -1
+		for i, d := range out {
+			if d.ID == q.StartAfter {
+				cut = i
+				break
+			}
+		}
+		if cut < 0 {
+			return []*Doc{}, nil
+		}
+		out = out[cut+1:]
+	}
 	if q.Limit > 0 && len(out) > q.Limit {
 		out = out[:q.Limit]
 	}
 	return out, nil
+}
+
+// Count returns the number of documents in q.Collection matching q.Where that
+// this viewer is permitted to read.
+func (db *DB) Count(q Query) (int, error) {
+	docs, err := db.Run(Query{Collection: q.Collection, Where: q.Where})
+	if err != nil {
+		return 0, err
+	}
+	return len(docs), nil
 }
 
 func sortDocs(out []*Doc, field string, desc bool) {
@@ -1007,23 +1174,198 @@ func depth(v any) int {
 	return 0
 }
 
+// isDeleteSentinel reports whether v is {"__delete__": true}.
+func isDeleteSentinel(v any) bool {
+	m, ok := v.(map[string]any)
+	if !ok || len(m) != 1 {
+		return false
+	}
+	b, ok := m["__delete__"].(bool)
+	return ok && b
+}
+
+// hasDeleteSentinel reports whether v contains {"__delete__": true} anywhere.
+func hasDeleteSentinel(v any) bool {
+	if isDeleteSentinel(v) {
+		return true
+	}
+	switch x := v.(type) {
+	case map[string]any:
+		for _, val := range x {
+			if hasDeleteSentinel(val) {
+				return true
+			}
+		}
+	case []any:
+		for _, val := range x {
+			if hasDeleteSentinel(val) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // merge puts patch into base, nested objects recursively; anything else,
 // arrays included, replaces the field.
 func merge(base, patch map[string]any) map[string]any {
+	out, _ := mergeDelete(base, patch)
+	return out
+}
+
+func jsonValueKey(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	return string(b)
+}
+
+func isFieldOpSentinel(v any) (string, map[string]any, bool) {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return "", nil, false
+	}
+	op, ok := m["__magpie_op__"].(string)
+	if !ok || op == "" {
+		return "", nil, false
+	}
+	return op, m, true
+}
+
+func toFloat64(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float64:
+		return x, !math.IsNaN(x) && !math.IsInf(x, 0)
+	case int:
+		return float64(x), true
+	case int64:
+		return float64(x), true
+	case json.Number:
+		f, err := x.Float64()
+		return f, err == nil && !math.IsNaN(f) && !math.IsInf(f, 0)
+	}
+	return 0, false
+}
+
+// applyFieldOps resolves FieldValue sentinels (increment, arrayUnion,
+// arrayRemove, serverTimestamp, delete) and legacy {"__delete__": true}
+// against base, returning the resulting document map.
+func applyFieldOps(base, patch map[string]any, nowMs int64, isSet bool) (map[string]any, error) {
 	out := make(map[string]any, len(base)+len(patch))
-	for k, v := range base {
-		out[k] = v
+	if !isSet {
+		for k, v := range base {
+			out[k] = v
+		}
 	}
 	for k, v := range patch {
-		pm, pok := v.(map[string]any)
-		bm, bok := out[k].(map[string]any)
-		if pok && bok {
-			out[k] = merge(bm, pm)
+		if isDeleteSentinel(v) {
+			if isSet {
+				return nil, invalid(`{"__delete__": true} is for update, not set`)
+			}
+			delete(out, k)
 			continue
+		}
+		if op, m, ok := isFieldOpSentinel(v); ok {
+			switch op {
+			case "delete":
+				delete(out, k)
+			case "serverTimestamp":
+				out[k] = time.UnixMilli(nowMs).UTC().Format(time.RFC3339Nano)
+			case "increment":
+				delta, ok := toFloat64(m["by"])
+				if !ok {
+					return nil, invalid("FieldValue.increment requires a finite number (field %q)", k)
+				}
+				cur := 0.0
+				if !isSet {
+					if f, ok := toFloat64(out[k]); ok {
+						cur = f
+					}
+				}
+				sum := cur + delta
+				if math.IsNaN(sum) || math.IsInf(sum, 0) {
+					return nil, invalid("FieldValue.increment overflow on field %q", k)
+				}
+				out[k] = sum
+			case "arrayUnion":
+				elems, ok := m["elements"].([]any)
+				if !ok {
+					return nil, invalid("FieldValue.arrayUnion requires an elements array (field %q)", k)
+				}
+				var cur []any
+				if !isSet {
+					if existing, ok := out[k].([]any); ok {
+						cur = append(cur, existing...)
+					}
+				}
+				seen := make(map[string]bool, len(cur))
+				for _, item := range cur {
+					seen[jsonValueKey(item)] = true
+				}
+				for _, item := range elems {
+					jk := jsonValueKey(item)
+					if !seen[jk] {
+						seen[jk] = true
+						cur = append(cur, item)
+					}
+				}
+				if cur == nil {
+					cur = []any{}
+				}
+				out[k] = cur
+			case "arrayRemove":
+				elems, ok := m["elements"].([]any)
+				if !ok {
+					return nil, invalid("FieldValue.arrayRemove requires an elements array (field %q)", k)
+				}
+				drop := make(map[string]bool, len(elems))
+				for _, item := range elems {
+					drop[jsonValueKey(item)] = true
+				}
+				next := []any{}
+				if !isSet {
+					if existing, ok := out[k].([]any); ok {
+						for _, item := range existing {
+							if !drop[jsonValueKey(item)] {
+								next = append(next, item)
+							}
+						}
+					}
+				}
+				out[k] = next
+			default:
+				return nil, invalid("unknown field operator %q on field %q", op, k)
+			}
+			continue
+		}
+		if pm, pok := v.(map[string]any); pok {
+			var bm map[string]any
+			if !isSet {
+				bm, _ = out[k].(map[string]any)
+			}
+			if bm == nil {
+				bm = map[string]any{}
+			}
+			merged, err := applyFieldOps(bm, pm, nowMs, isSet)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = merged
+			continue
+		}
+		if arr, ok := v.([]any); ok && hasDeleteSentinel(arr) {
+			return nil, invalid(`{"__delete__": true} cannot be used inside arrays (field %q)`, k)
 		}
 		out[k] = v
 	}
-	return out
+	return out, nil
+}
+
+// mergeDelete merges patch into base, deleting any key whose patch value is
+// {"__delete__": true} at any object depth and rejecting the sentinel inside arrays.
+func mergeDelete(base, patch map[string]any) (map[string]any, error) {
+	return applyFieldOps(base, patch, time.Now().UnixMilli(), false)
 }
 
 // Change is a write the store made: the paths it touched.
@@ -1034,6 +1376,9 @@ type Change struct {
 	Version int
 	// Comments: the artifact's comments changed, and no data did
 	Comments bool
+	// Link: the artifact's shared link or its visitors' comments changed
+	// (visitors.go), which are the viewer's alone to hear of
+	Link bool
 }
 
 var (
@@ -1097,9 +1442,10 @@ func DataVersion(id string) int64 {
 
 // Op is one write of a batch: set, update or delete.
 type Op struct {
-	Op   string         `json:"op"`
-	Path string         `json:"path"`
-	Data map[string]any `json:"data,omitempty"`
+	Op        string         `json:"op"`
+	Path      string         `json:"path"`
+	Data      map[string]any `json:"data,omitempty"`
+	IfVersion *int64         `json:"if_version,omitempty"`
 }
 
 // Set writes the whole document at p, making it if there is none.
@@ -1120,12 +1466,32 @@ func (db *DB) Delete(p string) error {
 
 // Batch makes the writes together, or none of them.
 func (db *DB) Batch(ops []Op) error {
-	if len(ops) == 0 {
+	return db.CommitTx(nil, ops)
+}
+
+// CommitTx atomically verifies every ReadCheck precondition and applies all
+// ops inside a single SQLite transaction. Any read-version mismatch returns
+// DBError{Code: "aborted"} with nothing written.
+func (db *DB) CommitTx(reads []ReadCheck, ops []Op) error {
+	if len(reads) > 500 {
+		return invalid("a transaction has at most 500 read preconditions")
+	}
+	for _, rc := range reads {
+		segs, err := CheckPath(rc.Path, true)
+		if err != nil {
+			return err
+		}
+		if !db.rules.can(db.who, segs, false) {
+			return invalid("this viewer can't read %s", rc.Path)
+		}
+	}
+	if len(ops) == 0 && len(reads) == 0 {
 		return nil
 	}
 	if len(ops) > 500 {
 		return invalid("a batch has at most 500 writes")
 	}
+	now := time.Now().UnixMilli()
 	type prepared struct {
 		op   Op
 		body []byte
@@ -1139,10 +1505,23 @@ func (db *DB) Batch(ops []Op) error {
 		if !db.rules.can(db.who, segs, true) {
 			return invalid("this viewer can't write %s", o.Path)
 		}
+		if o.IfVersion != nil && *o.IfVersion < 0 {
+			return invalid("if_version must be >= 0 (0 requires the document not to exist)")
+		}
 		p := prepared{op: o}
 		switch o.Op {
 		case "set":
-			if p.body, err = checkBody(o.Data); err != nil {
+			if o.Data == nil {
+				return invalid("a document's body is a JSON object")
+			}
+			if hasDeleteSentinel(o.Data) {
+				return invalid(`{"__delete__": true} is for update, not set`)
+			}
+			resolved, err := applyFieldOps(nil, o.Data, now, true)
+			if err != nil {
+				return err
+			}
+			if p.body, err = checkBody(resolved); err != nil {
 				return err
 			}
 		case "update":
@@ -1167,13 +1546,34 @@ func (db *DB) Batch(ops []Op) error {
 		return unavailable(err)
 	}
 	defer tx.Rollback()
+	// Check optimistic transaction read preconditions before any writes.
+	if len(reads) > 0 {
+		chkStmt, err := tx.Prepare(`SELECT version FROM docs WHERE path = ?`)
+		if err != nil {
+			return unavailable(err)
+		}
+		defer chkStmt.Close()
+		for _, rc := range reads {
+			var curVer int64
+			err := chkStmt.QueryRow(rc.Path).Scan(&curVer)
+			curExists := err == nil
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return unavailable(err)
+			}
+			if curExists != rc.Exists || (curExists && curVer != rc.Version) {
+				return &DBError{Code: "aborted", Message: fmt.Sprintf("transaction conflict on %s", rc.Path)}
+			}
+		}
+	}
+	if len(ready) == 0 {
+		return nil
+	}
 	// what the store holds, kept beside it so a write never reads every
 	// document to know
 	var docs, size int64
 	if err := tx.QueryRow(`SELECT docs, bytes FROM totals`).Scan(&docs, &size); err != nil {
 		return unavailable(err)
 	}
-	now := time.Now().UnixMilli()
 	var (
 		selMeta *sql.Stmt
 		selBody *sql.Stmt
@@ -1222,6 +1622,19 @@ func (db *DB) Batch(ops []Op) error {
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return unavailable(err)
 		}
+		if o.IfVersion != nil {
+			want := *o.IfVersion
+			if want == 0 && exists {
+				return &DBError{Code: "conflict", Message: fmt.Sprintf("%s already exists at version %d (if_version was 0)", o.Path, version)}
+			}
+			if want > 0 && (!exists || version != want) {
+				cur := int64(0)
+				if exists {
+					cur = version
+				}
+				return &DBError{Code: "conflict", Message: fmt.Sprintf("%s is at version %d (if_version was %d)", o.Path, cur, want)}
+			}
+		}
 		switch o.Op {
 		case "delete":
 			if !exists {
@@ -1246,7 +1659,11 @@ func (db *DB) Batch(ops []Op) error {
 			if err := json.Unmarshal([]byte(oldBody), &base); err != nil {
 				base = map[string]any{}
 			}
-			if p.body, err = checkBody(merge(base, o.Data)); err != nil {
+			merged, err := applyFieldOps(base, o.Data, now, false)
+			if err != nil {
+				return err
+			}
+			if p.body, err = checkBody(merged); err != nil {
 				return err
 			}
 		}

@@ -9,16 +9,17 @@
 // A relay's top-up rate (@YIXIE233 on X): a relay built on sub2api tells
 // each key its group's rate, and relays sell their dollars at their own
 // prices (¥1 for $1 at one, ¥7 for $100 at another). The user types once
-// what a dollar of the relay cost them; magpie reads each key's group
+// what a dollar of the relay cost them, in US dollars as magpie counts
+// (@cxzlw on Discord: ¥7 for $100 is about 0.01, not 0.07); magpie reads each key's group
 // rate from the relay and counts its calls at the two multiplied
 // (provider/key_rate_read.go).
 window.topUpRateField = function (p) {
-  const box = input(draft.topUpRate ?? (p?.topUpRate ? String(p.topUpRate) : ""), "0.07");
+  const box = input(draft.topUpRate ?? (p?.topUpRate ? String(p.topUpRate) : ""), "0.01");
   box.classList.add("top-up-rate");
   box.inputMode = "decimal";
   box.oninput = () => { draft.topUpRate = box.value; };
   const rates = Object.entries(p?.keyGroupRates || {});
-  let hint = t("What one dollar of the relay cost you, like 0.07 for ¥7 per $100. Each key's group rate is read from the relay, and its calls cost the two multiplied");
+  let hint = t("What one dollar of the relay cost you, in US dollars, like 0.01 for ¥7 per $100. Each key's group rate is read from the relay, and its calls cost the two multiplied");
   if (rates.length) {
     const name = (id) => shownText(p, "", id);
     const read = rates.length === 1 ? "×" + rates[0][1] : rates.map(([id, r]) => name(id) + " ×" + r).join(", ");
@@ -53,7 +54,7 @@ function rateReadHoursOf(box) {
   const v = box.value.trim();
   if (!v) return null;
   if (/^\d+$/.test(v) && +v >= 1 && +v <= 168) return +v;
-  shown(box).focus(NO_SCROLL);
+  focusStill(box);
   editorError(t("Read rates every: a whole number of hours from 1 to 168"), "warn");
   return undefined;
 }
@@ -95,7 +96,7 @@ function topUpRateOf(box) {
   if (!v) return null;
   const n = decimalOf(v);
   if (n > 0 && n <= 1000 && Math.abs(n * 10000 - Math.round(n * 10000)) <= 1e-6) return n;
-  shown(box).focus(NO_SCROLL);
+  focusStill(box);
   editorError(t("Top-up rate: a number above 0 up to 1000, at most four decimals"), "warn");
   return undefined;
 }
@@ -189,7 +190,7 @@ function endpointPriceRatesOf(ed) {
     const n = decimalOf(s);
     if (!(n > 0 && n <= 1000) || Math.abs(n * 1000 - Math.round(n * 1000)) > 1e-6) {
       const line = ed.querySelector(`.ep-rate[data-ep="${ep}"]`);
-      shown(line?.querySelector("input"))?.focus(NO_SCROLL);
+      focusStill(line?.querySelector("input"));
       editorError(t("Price rate of {user}: a number above 0 up to 1000, at most three decimals", { user: line?.querySelector(".who")?.textContent || ep }), "warn");
       return null;
     }
@@ -218,7 +219,7 @@ window.keyPriceRates = function (ed, body) {
     const n = decimalOf(s);
     if (!(n > 0 && n <= 1000) || Math.abs(n * 1000 - Math.round(n * 1000)) > 1e-6) {
       const line = ed.querySelector(`.key-rate[data-key="${k}"]`);
-      shown(line?.querySelector("input.key-price-rate"))?.focus(NO_SCROLL);
+      focusStill(line?.querySelector("input.key-price-rate"));
       editorError(t("Price rate of {user}: a number above 0 up to 1000, at most three decimals", { user: line?.querySelector(".who")?.textContent || k }), "warn");
       return null;
     }
@@ -237,7 +238,7 @@ function keyRateFactorsOf(ed) {
     const n = decimalOf(s);
     if (!(n > 0 && n <= 1000) || Math.abs(n * 10000 - Math.round(n * 10000)) > 1e-6) {
       const box = ed.querySelector(`input.key-rate-factor[data-key="${k}"]`);
-      shown(box)?.focus(NO_SCROLL);
+      focusStill(box);
       editorError(t("Cost factor of {user}: a number above 0 up to 1000, at most four decimals", { user: box?.dataset.name || k }), "warn");
       return null;
     }

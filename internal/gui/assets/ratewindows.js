@@ -58,10 +58,11 @@ function rateWindowRow(w, d, repaint) {
   const models = el("textarea", "rate-models");
   models.rows = 2;
   models.value = (w.models || []).join("\n");
-  models.placeholder = t("All models");
+  models.placeholder = t("All models, or IDs one per line");
   models.setAttribute("aria-label", t("Models"));
   models.oninput = () => {
-    w.models = models.value.split(/\r?\n/).map((id) => id.trim()).filter(Boolean);
+    // a comma between two does as a line does (cxzlw on Discord)
+    w.models = models.value.split(/[\n,，;；、]/).map((id) => id.trim()).filter(Boolean);
   };
   const del = el("button", "text rate-win-del", "×");
   del.type = "button";
@@ -129,6 +130,6 @@ window.rateWindowsOfDraft = function () {
 };
 
 window.rateWindowsError = function (ed) {
-  shown(ed.querySelector(".rate-windows input"))?.focus({ preventScroll: true });
+  focusStill(ed.querySelector(".rate-windows input"));
   return editorError(t("Rate windows: every window is days, a time like 09:00, another time for it to end, and a rate from 0 to 1000 with at most three decimals"), "warn");
 };

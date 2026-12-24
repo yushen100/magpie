@@ -88,7 +88,7 @@ func ownSecrets() map[string]struct{} {
 // send, from another gateway they move from, such as CLIProxyAPI's
 // api-keys, which are any string): what an HTTP header carries, and no
 // other key's.
-func ownSecret(secret string, keys []Key) (string, error) {
+func ownSecret(secret string, keys []Key, upstreamOK bool) (string, error) {
 	secret = strings.TrimSpace(secret)
 	if n := len(secret); n < 8 || n > 256 {
 		return "", errors.New("Use a key between 8 and 256 characters")
@@ -106,14 +106,21 @@ func ownSecret(secret string, keys []Key) (string, error) {
 			return "", errors.New("Another gateway key already has this key")
 		}
 	}
-	if upstreamKey(secret) {
-		return "", errors.New("This is one of your providers' API keys: give the gateway key a value of its own")
+	if upstreamKey(secret) && !upstreamOK {
+		return "", ErrUpstreamKey
 	}
 	return secret, nil
 }
 
+// ErrUpstreamKey is ownSecret's refusal of a value magpie sends one of
+// the user's providers, until the user says it is meant (Change.Upstream).
+var ErrUpstreamKey = errors.New("This is one of your providers' API keys: give the gateway key a value of its own")
+
 // upstreamKey: secret is a key magpie sends a provider, which a gateway
-// key handed to others must never be.
+// key handed to others shouldn't be: whoever has it can use that account
+// without magpie. It is one only when the user says so (cxzlw on Discord:
+// dsh sends one key both to magpie, for a key of its own with its own
+// redirects, and to DeepSeek straight, for web search, fetch and voice).
 func upstreamKey(secret string) bool {
 	for _, p := range provider.All() {
 		if p.Key != "" && subtle.ConstantTimeCompare([]byte(secret), []byte(p.Key)) == 1 {
@@ -232,6 +239,12 @@ type Key struct {
 	// SessionIdle. A request that would open one more is refused; one of
 	// an active conversation goes on. 0 for no limit.
 	MaxSessions int `json:"maxSessions,omitempty"`
+	// SkydiveMinutes is how long the key's Skydive sessions may go on in a
+	// day, together, of the days a "day" limit counts; one going on is
+	// ended when it is used up. 0 for no limit, but a key with a limit of
+	// another kind then gets no session, since ChatGPT doesn't say what
+	// one spends.
+	SkydiveMinutes int `json:"skydiveMinutes,omitempty"`
 	// ServiceTier is the service tier the key's OpenAI-API requests (Chat
 	// and Responses) are sent at whatever the client asked (JackyFill on
 	// X): settings.CodexTierStandard for none, "priority" (Codex's Fast)
@@ -251,6 +264,12 @@ type Key struct {
 	// still sends to its pick, and a group in the group, or a provider
 	// routed its own way in it, keeps its own routing, as always.
 	Routing string `json:"routing,omitempty"`
+	// Group is the key group the key is in (Firefox on Discord: one
+	// setting for every person's key), "" for none. The keys of a group
+	// share what they may use and how (groupShared): a change to one is
+	// made to each, while each keeps its own name, value, switch and
+	// grants, and counts its own usage against the limits.
+	Group string `json:"group,omitempty"`
 }
 
 // RoutingSmart is a key's Routing for Smart: a group's own routing ""
@@ -325,6 +344,9 @@ const MaxKeyConcurrency = 1000
 // MaxKeySessions is the most MaxSessions a key may have.
 const MaxKeySessions = 1000
 
+// MaxSkydiveMinutes is the most SkydiveMinutes a key may have: a day.
+const MaxSkydiveMinutes = 24 * 60
+
 // SessionIdle is how long a conversation counts as active after its last
 // request, for a MaxSessions (a key's, a provider's accounts').
 const SessionIdle = 30 * time.Minute
@@ -384,6 +406,9 @@ type Identity struct {
 	// (Key.MaxSessions), 0 for none; an issued key is held to its
 	// issuer's too.
 	MaxSessions int
+	// SkydiveMinutes is the key's own (Key.SkydiveMinutes), 0 for none
+	// set; an issued key's sessions use its issuer's up too.
+	SkydiveMinutes int
 	// ServiceTier is Key.ServiceTier.
 	ServiceTier string
 	// Redact is Key.Redact; an issued key is held on by its issuer's on.
@@ -414,6 +439,8 @@ type Identity struct {
 	// (BeforeAgent).
 	keyAccounts []string
 	agentSet    bool
+	// judged is Judged's.
+	judged bool
 	// Spent are the key's limits of some models (Limit.Models) with
 	// nothing left, as the gateway found them for this request: their
 	// models are left out of its candidates, a routing group's members
@@ -630,6 +657,9 @@ type Change struct {
 	// MaxSessions is what "sessions-key" sets: how many conversations
 	// the key may have active at once, 0 for no limit.
 	MaxSessions int `json:"maxSessions,omitempty"`
+	// SkydiveMinutes is what "skydive-key" sets: how many minutes a day
+	// the key's Skydive sessions may go on, 0 for no limit.
+	SkydiveMinutes int `json:"skydiveMinutes,omitempty"`
 	// ServiceTier is what "tier-key" sets (Key.ServiceTier), "" to follow
 	// the request.
 	ServiceTier string `json:"serviceTier,omitempty"`
@@ -638,10 +668,15 @@ type Change struct {
 	// Routing is what "routing-key" sets (Key.Routing), "" to follow the
 	// group's own.
 	Routing string `json:"routing,omitempty"`
+	// Group is what "group-key" sets (Key.Group), "" to leave the group.
+	Group string `json:"group,omitempty"`
 	// Secret is the value "add-key" gives the new key, one its clients
 	// already send (love1sbug on X: keys handed out from another gateway),
 	// or "rotate-key" gives the key; "" for one magpie makes.
 	Secret string `json:"secret,omitempty"`
+	// Upstream lets Secret be one of the user's providers' API keys,
+	// which is refused otherwise (ErrUpstreamKey): the app asks first.
+	Upstream bool `json:"upstream,omitempty"`
 }
 
 // Now is when Update sets or resets a limit. A variable for the tests.
@@ -669,7 +704,7 @@ func Update(action string, in Change) (string, error) {
 			return "", err
 		}
 		if in.Secret != "" {
-			if secret, err = ownSecret(in.Secret, keys); err != nil {
+			if secret, err = ownSecret(in.Secret, keys, in.Upstream); err != nil {
 				return "", err
 			}
 		} else {
@@ -679,7 +714,23 @@ func Update(action string, in Change) (string, error) {
 			}
 			secret = Prefix + token
 		}
-		keys = append(keys, Key{ID: id, Name: name, Secret: secret, ReadOnly: in.ReadOnly || in.Browser, Browser: in.Browser})
+		k := Key{ID: id, Name: name, Secret: secret, ReadOnly: in.ReadOnly || in.Browser, Browser: in.Browser}
+		// made in a group (Firefox on Discord: a key for each person, set
+		// up once), it takes the group's settings from a key in it
+		g, err := CleanGroup(in.Group)
+		if err != nil {
+			return "", err
+		}
+		if g != "" {
+			if why := groupRefusal(k, false); why != "" {
+				return "", errors.New(why)
+			}
+			k.Group = g
+		}
+		keys = append(keys, k)
+		if from := groupSource(keys, g, id); from >= 0 {
+			shareGroup(keys, from, Now().Round(0))
+		}
 	} else {
 		i := slices.IndexFunc(keys, func(k Key) bool { return k.ID == in.Key })
 		if i < 0 {
@@ -695,7 +746,7 @@ func Update(action string, in Change) (string, error) {
 			// remember and pass on), checked as add-key's is; none, a new
 			// one magpie makes
 			if in.Secret != "" {
-				if secret, err = ownSecret(in.Secret, slices.Delete(slices.Clone(keys), i, i+1)); err != nil {
+				if secret, err = ownSecret(in.Secret, slices.Delete(slices.Clone(keys), i, i+1), in.Upstream); err != nil {
 					return "", err
 				}
 			} else {
@@ -833,6 +884,11 @@ func Update(action string, in Change) (string, error) {
 				return "", fmt.Errorf("Sessions at once: a whole number from 0 to %d", MaxKeySessions)
 			}
 			keys[i].MaxSessions = in.MaxSessions
+		case "skydive-key":
+			if in.SkydiveMinutes < 0 || in.SkydiveMinutes > MaxSkydiveMinutes {
+				return "", fmt.Errorf("Skydive a day: a whole number of minutes from 0 to %d", MaxSkydiveMinutes)
+			}
+			keys[i].SkydiveMinutes = in.SkydiveMinutes
 		case "tier-key":
 			tier, err := CleanTier(in.ServiceTier)
 			if err != nil {
@@ -866,6 +922,9 @@ func Update(action string, in Change) (string, error) {
 			// no longer use a model
 			if in.ReadOnly && defaultKey {
 				return "", errors.New("The sharing key is the one magpie gives agents that reach it from elsewhere, so it can't be read-only: add a key of its own for reading stats")
+			}
+			if in.ReadOnly && keys[i].Group != "" {
+				return "", errors.New("This key is in a group, whose keys use models: take it out of the group first")
 			}
 			// the extension's key is in a zip in Downloads: it connects the
 			// extension and nothing else, whatever access is asked
@@ -950,10 +1009,29 @@ func Update(action string, in Change) (string, error) {
 			keys = slices.Insert(slices.Delete(keys, i, i+1), *in.Index, k)
 		case "copy-key":
 			return keys[i].Secret, nil
+		case "group-key":
+			g, err := CleanGroup(in.Group)
+			if err != nil {
+				return "", err
+			}
+			if g != "" {
+				if why := groupRefusal(keys[i], defaultKey); why != "" {
+					return "", errors.New(why)
+				}
+			}
+			keys[i].Group = g
+			// a key joining a group takes the group's settings, from a
+			// key already in it; the first key of a group gives its own
+			if from := groupSource(keys, g, keys[i].ID); from >= 0 {
+				shareGroup(keys, from, Now().Round(0))
+			}
 		default:
 			return "", fmt.Errorf("unknown key action %q", action)
 		}
-		if defaultKey && action != "remove-key" && action != "rename-key" && action != "limit-key" && action != "reset-limit-key" && action != "models-key" && action != "aliases-key" && action != "accounts-key" && action != "mcp-key" && action != "quotas-key" && action != "kinds-key" && action != "concurrency-key" && action != "sessions-key" && action != "tier-key" && action != "routing-key" && action != "redact-key" && action != "access-key" && action != "issuer-key" && action != "admin-key" && action != "memory-key" && action != "library-key" && action != "move-key" {
+		if groupShared[action] {
+			shareGroup(keys, i, Now().Round(0))
+		}
+		if defaultKey && action != "group-key" && action != "remove-key" && action != "rename-key" && action != "limit-key" && action != "reset-limit-key" && action != "models-key" && action != "aliases-key" && action != "accounts-key" && action != "mcp-key" && action != "quotas-key" && action != "kinds-key" && action != "concurrency-key" && action != "sessions-key" && action != "skydive-key" && action != "tier-key" && action != "routing-key" && action != "redact-key" && action != "access-key" && action != "issuer-key" && action != "admin-key" && action != "memory-key" && action != "library-key" && action != "move-key" {
 			mirror = &keys[i]
 		}
 	}

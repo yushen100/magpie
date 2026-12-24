@@ -27,9 +27,13 @@ func handleServedStats(rw http.ResponseWriter, r *http.Request) {
 }
 
 // handleServedCheck asks one model once on each of a provider's
-// accounts (gateway.CheckServed), only when the user picks it.
+// accounts, or on those picked, at the level picked
+// (gateway.CheckServed), only when the user asks for it.
 func handleServedCheck(rw http.ResponseWriter, r *http.Request) {
-	var in struct{ Provider, Model string }
+	var in struct {
+		Provider, Model, Effort string
+		Accounts                []string // left out for every one on
+	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 		fail(rw, err)
 		return
@@ -43,15 +47,17 @@ func handleServedCheck(rw http.ResponseWriter, r *http.Request) {
 		fail(rw, errors.New("Another magpie serves the gateway: check there"))
 		return
 	}
-	writeJSON(rw, gw.CheckServed(r.Context(), in.Provider, in.Model))
+	writeJSON(rw, gw.CheckServed(r.Context(), in.Provider, in.Model, in.Effort, in.Accounts))
 }
 
-// servedCheckable: an account provider with two or more accounts on. Keys
-// carry no account the backend can be asked about, and one account on
-// has no others to be set beside (CheckServed asks only those on).
-func servedCheckable(account bool, picks []provider.TestPick) bool {
-	if !account {
-		return false
+// servedCheckable is how many of p's accounts a check asks, those on
+// (CheckServed), 0 for no check. Keys carry no account the backend can be
+// asked about. One account on has no others to be set beside, which leaves
+// the backend's own word on the model that answered, and only the ChatGPT
+// backend gives one: elsewhere the reply just repeats the model asked for.
+func servedCheckable(p provider.Provider, picks []provider.TestPick) int {
+	if p.Account == nil {
+		return 0
 	}
 	on := 0
 	for _, k := range picks {
@@ -59,5 +65,11 @@ func servedCheckable(account bool, picks []provider.TestPick) bool {
 			on++
 		}
 	}
-	return on > 1
+	if picks == nil && p.Account.User != "" {
+		on = 1 // the only one, and on: TestPicks lists none
+	}
+	if on == 1 && p.Account.Agent != "codex" {
+		return 0
+	}
+	return on
 }

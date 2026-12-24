@@ -184,13 +184,13 @@ func modelTakes(kind, v string) bool {
 	}
 	switch kind {
 	case "SECRET":
-		return len(v) >= 8 && !madeID(v) && !namesThing(v) && !versionValue(v) && !mathValue(v)
+		return len(v) >= 8 && !madeID(v) && !namesThing(v) && !versionValue(v) && !mathValue(v) && !charClassValue(v)
 	case "PERSON":
 		// (an ordinary Chinese word, 文案 or 关键词, is left where it is
 		// read: zhWordNotName)
 		return utf8.RuneCountInString(v) >= 2 && strings.IndexFunc(v, unicode.IsLetter) >= 0 && !snakeWord(v)
 	case "ACCOUNT":
-		return !madeID(v) && !mathValue(v)
+		return !madeID(v) && !mathValue(v) && !charClassValue(v)
 	case "EMAIL":
 		// as the rule's: a file's name (icon@2x.png) or an example's is no
 		// address, nor a host's name with no @ (eu.stg.acme.io), nor a
@@ -751,12 +751,12 @@ var (
 // A list's comma before it is no assignment, whatever is further back:
 // 'jsonwebtoken', 'drizzle-orm' (secretCued takes the token in that).
 func assignedSecret(s string, a int) bool {
-	before := strings.ToLower(strings.TrimRight(s[max(0, a-64):a], " \t\"'`“「"))
+	before := unmark(strings.ToLower(strings.TrimRight(s[max(0, a-64):a], " \t\"'`“「")))
 	for _, sep := range []string{"=", ":", "：", " is", " was", "是", "为", "為"} {
 		if !strings.HasSuffix(before, sep) {
 			continue
 		}
-		name := strings.TrimRight(before[:len(before)-len(sep)], " \t\"'`:")
+		name := unmark(strings.TrimRight(before[:len(before)-len(sep)], " \t\"'`:"))
 		i := len(name)
 		for i > 0 && (wordByte(name[i-1]) || name[i-1] == '.' || name[i-1] == '-') {
 			i--
@@ -1360,7 +1360,7 @@ func secretCued(s string, at int) bool {
 func numberNamedSecret(s string, a int) bool {
 	before := strings.ToLower(s[max(0, a-40):a])
 	for {
-		t := strings.TrimRight(before, " \t\"'`=:：>“「")
+		t := unmark(strings.TrimRight(before, " \t\"'`=:：>“「"))
 		for _, sep := range []string{" is", " was", "是", "为", "為"} {
 			t = strings.TrimSuffix(t, sep)
 		}

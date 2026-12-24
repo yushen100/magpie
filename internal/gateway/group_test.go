@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/provider"
+	"github.com/yetone/magpie/internal/redact"
 	"github.com/yetone/magpie/internal/routes"
 	"github.com/yetone/magpie/internal/testenv"
 )
@@ -56,6 +57,9 @@ func fresh(t *testing.T) {
 	t.Setenv("USERPROFILE", home) // Windows finds the home there
 	t.Setenv("XDG_CONFIG_HOME", testenv.TempDir(t))
 	t.Setenv("XDG_CACHE_HOME", testenv.TempDir(t))
+	// a test that goes on 5s after its gateway masked something has its own
+	// save of redact-sent come due as its folder is removed (#11315)
+	t.Cleanup(func() { redact.SetSentPath("") })
 	// a rest recorded here is let go when the test ends too: the next test
 	// in the process may not come through fresh (#6717)
 	noRests()
@@ -83,12 +87,17 @@ func fresh(t *testing.T) {
 			t.Error("an image description this test began was still being made 10s after it ended")
 		}
 	})
+	// and before those, a page's session turn, which may begin such reads
+	t.Cleanup(func() { endPageWork(t) })
 	refusedSeals.Lock()
 	refusedSeals.m = map[string]sealsRefused{}
 	refusedSeals.Unlock()
 	poolRefused.Lock()
 	poolRefused.m = map[string]time.Time{}
 	poolRefused.Unlock()
+	refusedConvs.Lock()
+	refusedConvs.m = map[string]convRefusals{}
+	refusedConvs.Unlock()
 	sealedWho.Lock()
 	sealedWho.m = map[[sha256.Size]byte]sealing{}
 	sealedWho.Unlock()

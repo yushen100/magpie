@@ -81,6 +81,12 @@ type CLI struct {
 	// fetched it.
 	InDesktop      bool   `json:"inDesktop,omitempty"`
 	DesktopVersion string `json:"desktopVersion,omitempty"`
+	// Managed: this is the copy of Claude Code magpie downloaded for its
+	// own runs (#7584), which magpie keeps current; HeldBack is the newest
+	// release it is held back from, one that doesn't load magpie's tap
+	// (claudecode.HeldBack)
+	Managed  bool   `json:"managed,omitempty"`
+	HeldBack string `json:"heldBack,omitempty"`
 	// Uninstall is the command that takes the CLI away, as a person would
 	// type it: the package manager that installed it (uninstaller); ""
 	// when magpie can't be sure how it was installed
@@ -1079,11 +1085,12 @@ func (a *Agent) CLI() (c CLI, ok bool) {
 	if bin == "" {
 		if a.ID == "claude" && a.WSL == "" {
 			c.InDesktop, c.DesktopVersion = claudeInDesktop()
-			if path, _ := claudecode.Downloaded(); path != "" {
+			if path, v := claudecode.Downloaded(); path != "" {
 				// the copy magpie downloaded for its own runs (#7584): its
 				// version is shown, and no updater is offered, as magpie
 				// keeps it current itself
 				c.Path, c.Version = path, installedVersion(path)
+				c.Managed, c.HeldBack = true, claudecode.HeldBack(v)
 				return c, true
 			}
 		}
@@ -1131,10 +1138,14 @@ func claudeInDesktop() (here bool, version string) {
 // for an agent without a CLI magpie knows or one that didn't say. Asked once
 // per binary, like CLI's; nothing is fetched. An
 // agent in a WSL distro's is what the distro's own CLI said at its probe,
-// for the kinds that ask (wslKind.version), never this machine's.
+// for the kinds that ask (wslKind.version), never this machine's. omp's is
+// that of the one in use where there are several (ompInUse).
 func (a *Agent) InstalledVersion() string {
 	if a.WSL != "" {
 		return a.wslVersion
+	}
+	if a.ID == "omp" {
+		return ompInUse().version
 	}
 	bin, _ := a.cliBin()
 	if bin == "" && a.ID == "claude" {
@@ -1516,10 +1527,10 @@ func mendHint(u *updater, version string) string {
 var ansiRe = lazyre.New(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
 
 // lastLines is the last n lines of out with something on them, without
-// their colours.
+// their colours or overwritten spinner frames.
 func lastLines(out string, n int) string {
 	var keep []string
-	lines := strings.Split(ansiRe.ReplaceAllString(out, ""), "\n")
+	lines := strings.Split(termPlain([]byte(out)), "\n")
 	for i := len(lines) - 1; i >= 0 && len(keep) < n; i-- {
 		if l := strings.TrimSpace(lines[i]); l != "" {
 			keep = append([]string{l}, keep...)

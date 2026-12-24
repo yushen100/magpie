@@ -18,7 +18,7 @@ Thanks to [Kimi](https://usemagpie.ai/go/kimi-cn/readme) for supporting magpie a
 <sub>赞助商</sub>
 
 <a href="https://usemagpie.ai/go/wandapi/readme"><picture><source media="(prefers-color-scheme: dark)" srcset="site/public/img/sponsor-wandapi-cn-dark.svg"><img src="site/public/img/sponsor-wandapi-cn.svg" width="200" height="50" alt="WandAPI"></picture></a>&emsp;&emsp;<a href="https://usemagpie.ai/go/aigocode/readme"><picture><source media="(prefers-color-scheme: dark)" srcset="site/public/img/sponsor-aigocode-readme-dark.png"><img src="site/public/img/sponsor-aigocode-readme.png" width="200" height="50" alt="AIGoCode"></picture></a><br>
-<a href="https://usemagpie.ai/go/modelgo/readme"><picture><source media="(prefers-color-scheme: dark)" srcset="site/public/img/sponsor-modelgo-dark.svg"><img src="site/public/img/sponsor-modelgo.svg" width="200" height="50" alt="ModelGo"></picture></a>&emsp;&emsp;<a href="https://usemagpie.ai/go/ccodes/readme"><picture><source media="(prefers-color-scheme: dark)" srcset="site/public/img/sponsor-ccodes-dark.png"><img src="site/public/img/sponsor-ccodes.png" width="200" height="50" alt="Ccode-AI"></picture></a>
+<a href="https://usemagpie.ai/go/modelgo/readme"><picture><source media="(prefers-color-scheme: dark)" srcset="site/public/img/sponsor-modelgo-dark.svg"><img src="site/public/img/sponsor-modelgo.svg" width="200" height="50" alt="ModelGo"></picture></a>&emsp;&emsp;<a href="https://usemagpie.ai/go/packyapi/readme"><picture><source media="(prefers-color-scheme: dark)" srcset="site/public/img/sponsor-packyapi-dark.svg"><img src="site/public/img/sponsor-packyapi.svg" width="200" height="50" alt="PackyCode"></picture></a>
 
 **[官网](https://usemagpie.ai/zh/)** &nbsp;·&nbsp; **[下载](https://usemagpie.ai/zh/#get)** &nbsp;·&nbsp; **[文档](https://usemagpie.ai/docs/zh/start)** &nbsp;·&nbsp; **[完整参考（英文）](docs/reference.md)** &nbsp;·&nbsp; **[插件](https://github.com/magpie-community/plugins)** &nbsp;·&nbsp; **[Discord](https://discord.gg/vGSnD3ZKQF)** &nbsp;·&nbsp; [English](README.md) · **简体中文**
 
@@ -180,7 +180,7 @@ Agent 会把读到的东西放进提示词：一个 `.env`、一份配置、一�
 | :-- | :-- |
 | **`smart`** | 在还有额度的订阅里，优先用最快重置的那个，重置时浪费得最少 |
 | **`order`** | 先用第一个模型，它答不了再用下一个 |
-| **`rotate`** | 每一轮换下一个成员 |
+| **`rotate`** | 每一轮换下一个成员；会话保持为自动时，DeepSeek API 上的会话在缓存还在时不换 |
 | **`usage`** | 优先用用得最少的成员 |
 | **`pace`** | 优先用距离重置前每小时剩余周额度最多的账号 |
 
@@ -216,6 +216,8 @@ magpie plugin login google-plugin        # 在 magpie 里走它自己的登录�
 ```
 
 插件运行在 [Bun](https://bun.sh) 上，第一次需要时自动下载。插件负责登录、列出模型和发送请求，Agent 像用其他 provider 一样用它的模型。去 **[magpie-community/plugins](https://github.com/magpie-community/plugins)** 逛逛，或者[自己写一个](https://usemagpie.ai/docs/zh/plugins)。
+
+> **写好了插件？放在你自己的仓库就行。** 不用提交到 magpie-community/plugins。给你的 GitHub 仓库打上 `magpie-plugin` 这个 topic，几分钟内 magpie 的插件页就会列出它，署你自己的名字。
 
 插件还可以是**网关中间件**：一段 JavaScript，能看到每个 Agent 发出和收到的内容。`onRequest` 可以改写或拒绝请求，`onEvent` 看到每个流式事件，`onResponse` 看到完整回复。钩子抛错或超时，请求原样放行。
 
@@ -295,7 +297,7 @@ magpie plugin options model-map '{"mapping": {"fast": "deepseek/deepseek-chat"}}
 
 ## 隐私
 
-你的提示词、回复、密钥和账号只发给你用的供应商；打开[隐私脱敏](#隐私脱敏)后，其中的密钥连供应商也收不到。`web_fetch` 读取的网页由 magpie 自己读取；如果你在 **设置 → 模型 → 联网搜索 → 网页读取方式** 里选了插件提供的搜索 API，网页的 URL 会发给那个 API 的供应商（只有公网地址的 URL，本机或局域网的地址从不发出）。正式版 magpie 每天告诉我们一次它在用：一个随机 ID、版本和系统，以及用了哪些 agent、供应商和模型，只用 magpie 自己的 ID（你自己添加的供应商只记作 `custom`），装了 Discover 里的哪些插件、用了资源库市场里的哪些 MCP 服务器（只用市场 ID）、导入了 usemagpie.ai 上分享的哪些路由组、规则和指令（只用分享 ID），用于显示每个的在用人数，以及添加供应商页和插件页里排在最前的合作伙伴每天被展示、打开和添加的次数、插件页每天被打开的次数（只有次数）。不发送名称、URL、账号、密钥、提示词和用量。可以在 **设置 → 隐私与安全** 里关掉一部分或全部，也可以设 `DO_NOT_TRACK=1`。magpie 启动的、或写进 agent 配置的 MCP 服务器，会被要求不发送它们自己的遥测：设置 `DO_NOT_TRACK=1`，以及已知服务器各自读取的变量（chrome-devtools-mcp、codegraph 等）；你在服务器上自己设的值会保留，在 **资源库 → MCP → 高级** 里可以关掉。合作伙伴的官网和获取 Key 链接经 `usemagpie.ai/go/…` 跳转并计一次点击，usemagpie.ai 也统计合作伙伴列表的拉取次数；这是服务器本身看到的，不受设置影响，不记录 ID 和 IP。插件、导入链接和库里的图标经 `usemagpie.ai/api/icon` 获取，图标所在的服务器只看到 Cloudflare 的地址，看不到你的 IP；这台服务器只转发图片，不计数也不记录。你分享的 Artifact、路由组、规则或指令会发到 usemagpie.ai，之后的每个版本也会，直到你停止分享；分享的路由组里你自己添加的供应商只记作 `custom`，不含任何密钥。访客在分享的页面上用邮箱登录时，验证码经 Cloudflare Email Service 发送；网站只保存邮箱地址的哈希，不保存地址本身。[隐私页](https://usemagpie.ai/docs/zh/privacy)列出了 magpie 自己发出的所有内容，附示例和每个开关；规则见[参考文档](docs/reference.md#counting-users)。
+你的提示词、回复、密钥和账号只发给你用的供应商；打开[隐私脱敏](#隐私脱敏)后，其中的密钥连供应商也收不到。magpie 会先问你，你同意后才用你自己的模型翻译市场里的介绍；已安装技能的介绍会单独再问，要换一家供应商时也会重新问你。只有介绍会发给那个模型的供应商，在 **设置 → 模型 → 高级 → 翻译** 里选“关闭”，两者都会停。`web_fetch` 读取的网页由 magpie 自己读取；如果你在 **设置 → 模型 → 联网搜索 → 网页读取方式** 里选了插件提供的搜索 API，网页的 URL 会发给那个 API 的供应商（只有公网地址的 URL，本机或局域网的地址从不发出）。正式版 magpie 每天告诉我们一次它在用：一个随机 ID、版本和系统，以及用了哪些 agent、供应商和模型，只用 magpie 自己的 ID（你自己添加的供应商只记作 `custom`），装了 Discover 里的哪些插件、用了资源库市场里的哪些 MCP 服务器（只用市场 ID）、导入了 usemagpie.ai 上分享的哪些路由组、规则和指令（只用分享 ID），用于显示每个的在用人数，以及添加供应商页和插件页里排在最前的合作伙伴每天被展示、打开和添加的次数、插件页每天被打开的次数（只有次数）。不发送名称、URL、账号、密钥、提示词和用量。可以在 **设置 → 隐私与安全** 里关掉一部分或全部，也可以设 `DO_NOT_TRACK=1`。magpie 启动的、或写进 agent 配置的 MCP 服务器，会被要求不发送它们自己的遥测：设置 `DO_NOT_TRACK=1`，以及已知服务器各自读取的变量（chrome-devtools-mcp、codegraph 等）；你在服务器上自己设的值会保留，在 **资源库 → MCP → 高级** 里可以关掉。合作伙伴的官网和获取 Key 链接经 `usemagpie.ai/go/…` 跳转并计一次点击，usemagpie.ai 也统计合作伙伴列表的拉取次数；这是服务器本身看到的，不受设置影响，不记录 ID 和 IP。插件、导入链接和库里的图标经 `usemagpie.ai/api/icon` 获取，图标所在的服务器只看到 Cloudflare 的地址，看不到你的 IP；这台服务器只转发图片，不计数也不记录。你分享的 Artifact、路由组、规则或指令会发到 usemagpie.ai，之后的每个版本也会，直到你停止分享；分享的路由组里你自己添加的供应商只记作 `custom`，不含任何密钥。访客在分享的页面上用邮箱登录时，验证码经 Cloudflare Email Service 发送；网站只保存邮箱地址的哈希，不保存地址本身。[隐私页](https://usemagpie.ai/docs/zh/privacy)列出了 magpie 自己发出的所有内容，附示例和每个开关；规则见[参考文档](docs/reference.md#counting-users)。
 
 ## 社区
 

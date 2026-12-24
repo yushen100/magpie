@@ -383,8 +383,11 @@ func spawnChoices(r *http.Request, lead string, codexPath bool) []spawnChoice {
 		}
 		var owns []own
 		cached := codexcat.CacheListings()
+		// a hidden one the user typed in is in its list, as codexMerged
+		// has it
+		see := codexVisibility(true)
 		for slug, e := range cached {
-			if e.Visibility != "list" || hidden[slug] || narrowed && !keep[slug] || leftOut != nil && leftOut(slug) {
+			if see(slug, e.Visibility) != "list" || hidden[slug] || narrowed && !keep[slug] || leftOut != nil && leftOut(slug) {
 				continue
 			}
 			owns = append(owns, own{spawnChoice{slug, e.Name}, e.Priority})
@@ -412,7 +415,13 @@ func spawnChoices(r *http.Request, lead string, codexPath bool) []spawnChoice {
 		if sealed && !provider.CodexAccountModel(m.ID) {
 			continue
 		}
-		out = append(out, spawnChoice{m.ID, m.Name})
+		// a routing group with the user's note on it after its name, as
+		// Codex's own lines give its catalog's description (madeEntry)
+		name := m.Name
+		if m.Note != "" {
+			name += " · " + m.Note
+		}
+		out = append(out, spawnChoice{m.ID, name})
 	}
 	return out
 }

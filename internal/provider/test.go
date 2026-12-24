@@ -183,7 +183,16 @@ func (p Provider) test(ctx context.Context) []Result {
 	if p.DecideOnly() {
 		return p.testDecide(ctx)
 	}
-	_, listErr := p.Fetch(ctx)
+	lctx := ctx
+	if by, ok := ctx.Deadline(); ok && len(p.KeysOn()) > 1 {
+		// each of its keys is asked for its list, which can take all the
+		// time there is: half of it is the question's (#9997, 50 keys at
+		// one NVIDIA: "no answer in 0s")
+		c, cancel := context.WithTimeout(ctx, time.Until(by)/2)
+		defer cancel()
+		lctx = c
+	}
+	_, listErr := p.Fetch(lctx)
 	if client := testClient(ctx); client != "" {
 		// the one endpoint that agent's requests go to
 		proto := clientProto(client, p.Speaks())
@@ -287,8 +296,42 @@ func (p Provider) test(ctx context.Context) []Result {
 		}
 	} else if p.Decides() {
 		out = append(out, p.testDecide(ctx)...)
+	} else if p.OpenAIDecisionModels() != nil {
+		out = append(out, p.testDecisions(ctx))
 	}
 	return out
+}
+
+// testDecisions asks an OpenAI key's Decisions API (POST /v1/decisions)
+// the smallest question, with the first Decisions model ticked in its
+// editor, as a routing rule's classifier asks it (OpenAIDecider): the
+// Endpoints test of its Decisions row (new_niu_ma on X). Only a Test the
+// user pressed asks it; with no model ticked nothing is sent.
+func (p Provider) testDecisions(ctx context.Context) Result {
+	r := Result{Protocol: "decisions"}
+	for _, id := range p.OpenAIDecisionModels() {
+		if p.OpenAIDecides(id) {
+			r.Model = id
+			break
+		}
+	}
+	if r.Model == "" {
+		r.Error = "no Decisions model is ticked"
+		return r
+	}
+	q, _ := p.OpenAIDecider(r.Model)
+	t0 := time.Now()
+	err := q.AskSystemOne(ctx, r.Model)
+	r.Millis = time.Since(t0).Milliseconds()
+	if err != nil {
+		r.Error = err.Error()
+		if de := (*DecideError)(nil); errors.As(err, &de) {
+			r.Status = de.Status
+		}
+		return r
+	}
+	r.OK, r.Status = true, http.StatusOK
+	return r
 }
 
 // tiny is the smallest request for model on proto's endpoint, streamed as
@@ -303,6 +346,9 @@ func tiny(ctx context.Context, q Provider, proto Protocol, model string) (url, b
 		// /embeddings or /rerank (heatonz on Discord: a relay serving
 		// only those detected nothing, asked on /chat/completions; #10274:
 		// a Responses-only custom provider uses its Responses base)
+		if q.DashScopeEmbeds(model) {
+			return q.tinyDashScopeEmbed(model) // as the gateway asks it
+		}
 		if base := q.OpenAIBase(); base != "" {
 			return tinyRetrieval(base, kind, model)
 		}
@@ -1647,10 +1693,10 @@ func probeOnce(ctx context.Context, p Provider, proto Protocol, url string, body
 		return r
 	}
 	b, _ := io.ReadAll(io.LimitReader(res.Body, 4096))
-	r.Error = APIError(b, res.Status)
-	if hint := p.RefusalHint(res.StatusCode, b); hint != "" {
-		r.Error += " — " + hint
-	}
+	// with what the user can do about it, as the gateway tells an agent
+	// (Provider.Explain): a ChatGPT API account OpenAI won't let share its
+	// plan said only OpenAI's words on every model's test (zyh6036 on X)
+	r.Error = p.Explain(APIError(b, res.Status), res.StatusCode, b)
 	if p.IsPlugin() && res.StatusCode == http.StatusServiceUnavailable && res.Header.Get("Retry-After") != "" && strings.Contains(strings.ToLower(r.Error), "queued") {
 		// asked not to wait (FallbackHeader), a plugin says its vendor's
 		// queue at once. A model in a queue is served, and an agent's
@@ -2011,6 +2057,12 @@ func apiError(b []byte, fallback string) string {
 		if m := cmp.Or(v.Message, v.Msg); m != "" {
 			return m
 		}
+	}
+	// Google's OpenAI-compatible endpoint wraps its error in a list
+	// ([{"error":{…}}]), which was shown as the raw JSON
+	var list []json.RawMessage
+	if json.Unmarshal(b, &list) == nil && len(list) == 1 && bytes.HasPrefix(bytes.TrimSpace(list[0]), []byte("{")) {
+		return apiError(list[0], fallback)
 	}
 	// a web page in place of the API's answer is said for what it is, and
 	// an HTTP error with an empty body as refused with no details (a bare

@@ -30,7 +30,10 @@ func loadUsed() {
 	if loadKept.off {
 		return
 	}
-	loadKept.last.Store(time.Now().UnixNano())
+	now := time.Now().UnixNano()
+	if prev := loadKept.last.Load(); prev <= 0 || now-prev >= int64(time.Second) {
+		loadKept.last.Store(now)
+	}
 	if loadKept.armed.CompareAndSwap(false, true) {
 		time.AfterFunc(loadIdle, loadIdleCheck)
 	}
@@ -55,42 +58,25 @@ func loadIdleCheck() {
 }
 
 // dropIdleLoad lets go of the loaded catalog and what was indexed of it,
-// as Reset does (but not each provider's built list), when nothing has read it for loadIdle. What the
-// provider package keeps of it is left alone (Forget is not told): the
-// next load reads the same file, and a changed one is Reset by whoever
-// wrote it. It says whether there was anything to let go.
+// as Reset does (but not each provider's built list), when nothing has read
+// it for loadIdle. All of it is behind the one pointer, so nothing is left
+// out of what goes. What the provider package keeps of it is left alone
+// (Forget is not told): the next load reads the same file, and a changed one
+// is Reset by whoever wrote it. It says whether there was anything to let
+// go.
 func dropIdleLoad() bool {
 	loadMu.Lock()
-	if !loaded || time.Since(time.Unix(0, loadKept.last.Load())) < loadIdle {
-		loadMu.Unlock()
+	defer loadMu.Unlock()
+	if loadedSnap.Load() == nil || time.Since(time.Unix(0, loadKept.last.Load())) < loadIdle {
 		return false
 	}
-	loaded = false
 	// built is kept: each provider's list is a few KB of the ~7 MB a
 	// load holds, and the tray's usage and the window's polls ask for
 	// them every few minutes, past loadIdle. Let go with the rest, each
 	// of those parsed the 6 MB file again (~13 MB allocated, ~0.1s)
 	// and freed it again (FreeOSMemory). The next load reads the same
 	// file; a changed one is Reset, which lets built go too.
-	gen++
-	mdev, images, windows, outputs, efforts, thinks, names, listed, canonical, labs, normal = nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil
-	loadMu.Unlock()
-	// what was indexed of the old load is made again for the next
-	priceIndexes.Lock()
-	priceIndexes.by = nil
-	priceIndexes.Unlock()
-	makerOwners.Lock()
-	makerOwners.by = nil
-	makerOwners.Unlock()
-	levelIndexes.Lock()
-	levelIndexes.by = nil
-	levelIndexes.Unlock()
-	endpoints.Lock()
-	endpoints.by = nil
-	endpoints.Unlock()
-	pricedMemo.Lock()
-	pricedMemo.by = nil
-	pricedMemo.Unlock()
+	loadedSnap.Store(nil)
 	loadDrops.Add(1)
 	return true
 }

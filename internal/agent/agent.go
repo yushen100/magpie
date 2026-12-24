@@ -99,6 +99,9 @@ type Option struct {
 	// by its address (provider.OwnFast, #1615), asked for there as OpenAI's
 	// priority, which the provider may or may not serve
 	OwnFast bool `json:"ownFast,omitempty"`
+	// FastExtra: its fast mode is a Claude account's, billed by Anthropic
+	// as extra usage (provider.FastExtra)
+	FastExtra bool `json:"fastExtra,omitempty"`
 	// UltraOK: an account offers the model as Ultrafast (provider.CanUltra,
 	// #1954), so the fast switch has a third setting; Ultra is whether it
 	// is on (provider.IsUltraPick)
@@ -115,6 +118,11 @@ type Option struct {
 	// sub: served on a subscription signed in in magpie, not a key; a
 	// Claude account only for Claude Code, which alone may use it safely
 	sub bool
+	// described: a routing group's note, the user's own word on it
+	// (provider.Entry.Note), which an agent's own list gives as its
+	// description in place of "routing group" (pickerNote; asterwyx on
+	// X). magpie's picker keeps Note.
+	described string
 }
 
 // Equal reports whether o and p are the same option, every field alike:
@@ -129,8 +137,8 @@ func (o *Option) Equal(p *Option) bool {
 		o.Zero == p.Zero && o.Rate == p.Rate && o.RateWas == p.RateWas && o.Tag == p.Tag &&
 		o.Context == p.Context && o.Whole == p.Whole && o.Takes == p.Takes && o.Direct == p.Direct &&
 		o.Via == p.Via && o.Same == p.Same && o.Served == p.Served && o.Alias == p.Alias &&
-		o.FastFor == p.FastFor && o.Fast == p.Fast && o.OwnFast == p.OwnFast && o.UltraOK == p.UltraOK &&
-		o.Ultra == p.Ultra && o.Opens == p.Opens && o.own == p.own && o.sub == p.sub
+		o.FastFor == p.FastFor && o.Fast == p.Fast && o.OwnFast == p.OwnFast && o.FastExtra == p.FastExtra && o.UltraOK == p.UltraOK &&
+		o.Ultra == p.Ultra && o.Opens == p.Opens && o.own == p.own && o.sub == p.sub && o.described == p.described
 }
 
 // Field is one tunable setting of an agent. Set with an empty value puts
@@ -189,12 +197,29 @@ type Field struct {
 	// removed took every model of magpie's from its list (Howard on
 	// Discord). dsh's start goes back to its own and the route stays.
 	Unpick func() error
+	// Back, when set, is Set("") and then Set(v) in one write: how
+	// Disconnect puts back the value the field had before Connect. nil,
+	// it sets the one and then the other.
+	Back func(v string) error
 }
 
 // owns says v is the user's own in f: f is Own, or v is a value OwnValue
 // takes for theirs.
 func (f Field) owns(v string) bool {
 	return f.Own || f.OwnValue != nil && f.OwnValue(v)
+}
+
+// Chosen is what an app that is given magpie's file and key by hand has to
+// be told (Agent.ChosenIn).
+type Chosen struct {
+	Where string // where in the app the file is chosen, in its own words
+	Key   string // the key to type there, "" when Err says why there is none
+	// Old: the app still sends the key it was given before it had one of
+	// its own (gateway.AppKeyOld), a word its replies may have in them
+	Old bool
+	Err error
+	// Say is Old or Err in words for the user, one of Notices
+	Say string
 }
 
 // Agent is one supported coding agent.
@@ -206,6 +231,14 @@ type Agent struct {
 	Bin     string // executable name, used for detection
 	Dir     string // config directory, used for detection
 	Path    string // config file magpie edits
+	// files are the ones magpie writes for the agent, Path among them or
+	// not: one that can't be read is why what magpie wrote isn't found
+	// (drift)
+	files []string
+	// keyed are files the agent's key to the gateway may be in, for one
+	// outside the folders of Path and files, which are looked in for it
+	// (keepKeysPrivate)
+	keyed []string
 	// Plugin is the spec of the plugin that adds this agent (plugged.go),
 	// "" for magpie's own
 	Plugin string
@@ -262,14 +295,17 @@ type Agent struct {
 	// kept: the endpoint, provider and model the user had. Disconnect runs
 	// it before the fields' defaults.
 	Unwire func() error
+	// whole, for an agent whose every change is one write (oneWrite), runs
+	// do, a change of several fields, as one: on the agent do is given.
+	whole func(do func(in *Agent) error) error
 	// Restore, for an agent whose files magpie copied aside before its
 	// first write (beforeMagpie), puts them back as they were where what
 	// Disconnect left says the same. Disconnect runs it last.
 	Restore func() error
 	// Left, for an agent magpie made something for outside its config
-	// (Claude Desktop's Claude Magpie.app), takes that away once the user
-	// has disconnected it (Leave). A pause's or a quit's Disconnect, which
-	// connects it again after, leaves it.
+	// (Claude Desktop's Claude Magpie.app, the key made for Infinitary),
+	// takes that away once the user has disconnected it (Leave). A pause's
+	// or a quit's Disconnect, which connects it again after, leaves it.
 	Left func() error
 	// Join, for an agent that can have magpie's models in its own list
 	// while it stays on the model it was on (Codex signed in with ChatGPT),
@@ -364,8 +400,9 @@ type Agent struct {
 	// once the user chooses it in the app and approves it there, typing
 	// the key in the app (Infinitary's connection file), is where in the
 	// app the file is chosen and the key to type. The Agents page says so,
-	// with the path and the key to copy.
-	ChosenIn func() (where, key string)
+	// with the path and the key to copy. It makes the key, so it is asked
+	// only while the agent is connected.
+	ChosenIn func() Chosen
 	// MenuOf is the id of the agent MenuIn names (Paseo's: claude). The
 	// app passes each model to that agent here, which serves it only
 	// while it is on magpie itself (MenuNotOn; BoYanZh on Discord).
@@ -1301,10 +1338,16 @@ func (a *Agent) split(v string) (model, suffix string, one bool) {
 // rather than leaving, say, Codex's config.toml with magpie's provider table
 // written but its model not (#253).
 func atomic(a *Agent, paths ...string) *Agent {
+	a.files = paths
 	for i := range a.Fields {
 		if set := a.Fields[i].Set; set != nil {
 			a.Fields[i].Set = func(v string) error {
 				return edit.Atomically(func() error { return set(v) }, paths...)
+			}
+		}
+		if back := a.Fields[i].Back; back != nil {
+			a.Fields[i].Back = func(v string) error {
+				return edit.Atomically(func() error { return back(v) }, paths...)
 			}
 		}
 	}

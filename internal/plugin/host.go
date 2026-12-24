@@ -1043,6 +1043,7 @@ func Restart() { RestartFor() }
 // (listScope). No spec is every plugin, as Restart. Each update had
 // every plugin listed again, every vendor asked.
 func RestartFor(specs ...string) {
+	lookAgain()
 	// the next host loads the plugins as they are now: what this magpie
 	// installed is not another magpie's change (checkList)
 	seeList(true)
@@ -1129,7 +1130,8 @@ func Running() bool {
 	return current != nil && current.alive()
 }
 
-// Warm starts the host if none is up and Bun is here. A plugin's page in
+// Warm starts the host if none is up and Bun is here, or was until a
+// magpie update outgrew it (bunOutgrown). A plugin's page in
 // the window whose plugin has a part for the host too (a local service
 // its page goes to, as Magiczerowxy/magpie-chat's does) is served by the
 // host, which is otherwise started only by a call: at launch, while the
@@ -1139,8 +1141,17 @@ func Running() bool {
 // too, so one started before the gateway moved (hostAddr) is started
 // again with the address the page's service needs.
 func Warm(ctx context.Context) error {
-	if !Running() && !HasBun() {
-		return nil
+	if !Running() {
+		if bunOutgrown() {
+			// all of the download, as long as ctx lets it, not the
+			// bunReadyWait a call gives it: nothing asks again once a
+			// page is open, and its service would stay down
+			if _, err := Bun(ctx); err != nil {
+				return err
+			}
+		} else if !HasBun() {
+			return nil
+		}
 	}
 	_, err := get(ctx)
 	return err
@@ -1555,6 +1566,7 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 	}
 	var items []item
 	var held []Loaded
+	moved := MovedServices(l)
 	for _, e := range l.Plugins {
 		// a plugin that is only gateway middleware or an agent runs in
 		// magpie (internal/middleware, internal/agentplug), not here
@@ -1569,7 +1581,7 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 			held = append(held, Loaded{Spec: e.Spec, Error: why})
 			continue
 		}
-		items = append(items, item{e.Spec, Target(e.Spec), hostOptions(Target(e.Spec), e.Options), Gateway(Target(e.Spec)), IsPath(e.Spec)})
+		items = append(items, item{e.Spec, Target(e.Spec), hostOptions(Target(e.Spec), e.Options, moved[e.Spec]), Gateway(Target(e.Spec)), IsPath(e.Spec)})
 	}
 	var res struct {
 		Plugins []Loaded `json:"plugins"`
@@ -1590,7 +1602,7 @@ func startOn(ctx context.Context, bun string) (*host, bool, error) {
 		"prefer":        l.Prefer,
 		"options":       opts,
 		"plugins":       items,
-		"loadMillis":    pluginLoadWait.Milliseconds(),
+		"loadMillis":    loadWait().Milliseconds(),
 		"listMillis":    pluginListWait.Milliseconds(),
 		"lineMax":       h.lineLimit(),
 		"heavy": map[string]any{
@@ -1633,11 +1645,13 @@ var noPageServices atomic.Bool
 // hostOptions are the options the host hands the plugin at target. In a
 // magpie that runs no page services, a service the plugin's option
 // moves is moved to a free port of its own, so the plugin's other parts
-// load at once beside the app's host holding the real one. One no
-// option moves is handed the plugin's options as they are.
-func hostOptions(target string, options map[string]any) map[string]any {
+// load at once beside the app's host holding the real one. In one that
+// does, a service another plugin's shares a port with runs where moved
+// puts it (MovedServices), as its page is told. One no option moves is
+// handed the plugin's options as they are.
+func hostOptions(target string, options map[string]any, moved *MovedService) map[string]any {
 	if !noPageServices.Load() {
-		return options
+		return moved.Apply(options)
 	}
 	w, _ := Window(target)
 	if w == nil || w.Page == nil || w.Page.Service == nil || w.Page.Service.Option == "" {
@@ -1667,11 +1681,26 @@ func freePort() (int, error) {
 // pluginListWait one provider's model list in a listing: a plugin stuck on
 // its vendor (a sign-in refused and tried again) is given up on by itself,
 // within init's and refreshDeadline's own bounds, rather than holding up
-// every plugin loaded or listed with it. Tests shorten them.
+// every plugin loaded or listed with it. Tests shorten them; a load's is
+// loadWait's own unless one does.
 var (
-	pluginLoadWait = 20 * time.Second
+	pluginLoadWait time.Duration
 	pluginListWait = 20 * time.Second
 )
+
+// loadWait is how long one plugin's load is given: 20 seconds, and a minute
+// in a test binary. On a machine busy with other suites the repo's fake
+// plugin took over 20s to load, and the test found no plugin to sign in to
+// (TestAgyTUIGeminiPoolOutKeepsClaudeOnTheAccount).
+func loadWait() time.Duration {
+	switch {
+	case pluginLoadWait > 0:
+		return pluginLoadWait
+	case os.Getenv(testSandbox) != "":
+		return time.Minute
+	}
+	return 20 * time.Second
+}
 
 // heavyMB is how much memory a host may hold before it is replaced:
 // past it, and still past it after a full collection, the host says so

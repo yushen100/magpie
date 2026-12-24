@@ -77,6 +77,20 @@ bridge reads from that file (cache TTL, env) are still read
 ([providers and accounts](providers-accounts.md), *Accounts kept apart from
 Claude Code*).
 
+A saved account's directory says which sign-in it was made of
+([claude_dir_mark.go](../../internal/provider/claude_dir_mark.go), #11245):
+magpie writes `.magpie-sign-in` beside the sign-in it puts there, the same
+mark as the saved login's `dirMark`, and each sign-in to the account, an
+import, one carried in from another computer and another one found in Claude
+Code's own store make a new mark. `readClaudeDirOf` reads a directory of
+another mark as holding none, so a run still going on the old sign-in,
+which empties or refreshes it once the account has been signed in to again,
+neither marks the new one expired nor replaces it. A mark that can't be
+read is unknown (`errClaudeDirUnread`), and a login saved before the mark
+has none and trusts its directory. The sign-in is put there under Claude
+Code's own refresh locks (`claudeRefreshLocksIn`); `claudeSavedDir` waits
+for a refresh under way without holding `loginsMu`.
+
 Each build magpie downloads is asked whether it loads the helper's tap
 (`internal/claudecode/preload.go`): it is run with `--version` and
 `BUN_OPTIONS=--preload <script>`, the script printing a word of its own
@@ -128,6 +142,54 @@ Agents page still shows the first on PATH, the one a terminal runs. A
 sign-in whose Claude Code says "unknown option" or "unknown command" says
 it is too old, with its version and path, and how to update it
 (`claudeTooOld`).
+
+### A model served to newer Claude Codes only (`claude_newer.go`)
+
+Anthropic can refuse a request as made by too old a Claude Code: a 400
+with the code `claude_code_version_too_old`, for a model ("Claude Code
+2.1.219 does not support this model; version 2.1.255 or newer is
+required") or for an account's organization. The runs are held at
+`lastLoading` for its tap, so a new model can bring it any day. The
+wording is Claude Code's errors page's; no real refusal was seen, and the
+tests imitate it. How the two modes hand one on was tried with 2.1.337
+and 2.1.357 against a stand-in API: `-p`'s result carries
+`api_error_code`, the transcript `apiErrorCode`, which the helper passes
+on (`claudetui.Translator`).
+
+`claudeTooOldIn` reads it by the code, else by those words of a 400; any
+other 400 goes back as it is. What it asks for is kept till magpie
+restarts (`claudeNeeds`, `claudecode.Need`): by the model alone when the
+refusal is the model's, else by the account and the model. When nothing
+of the reply has reached the client (`relay` hands it back as
+`redoAsNewer`), the turn is asked again once on a Claude Code that is
+new enough (`serveSubscriptionAs`, redo `newer`), and the model's next
+turns start there (`onNewerClaude`, `Request.newerClaude`). Another
+model's stay where they were, and with no refusal kept a request is what
+it was. The same goes for the provider editor's test of a model
+(`askClaude`).
+
+The newer one is the user's own when that is new enough, else a second
+download in `<cache>/claude-code/newer/<version>/` beside the held one
+(`claudecode.ForNeed`, `FetchNewer`): Anthropic's newest release, tap or
+no tap, only with Download Claude Code automatically on, one download at
+a time, and none asked for within ten minutes of one that didn't help.
+`KeepCurrent` removes it once the user's own or the held one is as new
+(`tidyNewer`). A turn waits `newerWait` for it, then is a 503 worded as
+the first download's is, so no account rests. With the download off, for
+a Claude Code in WSL, or when Anthropic's newest release is still too
+old, the refusal goes back with the version needed and what to do. A turn
+whose reply had begun, or that was asked again already, is answered with
+the refusal too, a 400 that rests nobody.
+
+The user's mode is kept. The newest releases load no tap, so in the
+interactive mode their replies come whole from the transcript, and auto
+mode's check doesn't come back: a request with `safeguards` runs there as
+`-p` (`Request.guardPrint`, `claudePrint` code `auto-mode`), whose stream
+carries it. The provider editor says both while they hold
+(`ClaudeMode.Newer`, `Guard`): the models served so, not one an
+organization's policy asks it for, and whether the last request for the
+check ran as `-p`. `claude_newer_test.go` holds each case,
+`internal/claudecode/newer_test.go` the download.
 
 A run is started with `--dangerously-skip-permissions` (`claudeCLIArgs`):
 its only tools are magpie's MCP ones, answered by the client, and
@@ -479,18 +541,42 @@ talks to it as it talks to `-p`: stream-json in and out. The helper:
   `TestReadyQuestionReadAgainWaitsAgain` and
   `TestReadyLeavesAQuestionThatStaysToItsUser` hold it;
 - pastes each user message into the prompt (bracketed paste) and presses
-  Enter. A message opening with `/`, `!`, `#` or `&` is pasted after
-  `[user message]` and a line break (`userMark`), so it is words, not a
-  command (`pasteable`), whether or not a turn is going. A line break
-  alone held nothing: Claude Code 2.1.346 trims the message and ran
-  `/bug` as its command, a feedback dialog that took the turn, which went
-  to `-p` after 45s. Bidi marks are
+  Enter. A message opening with `/`, `!`, `#` or `&`, or that is one of
+  `exitWords`, is pasted after `[user message]` and a line break
+  (`userMark`), so it is words, not a command (`pasteable`), whether or
+  not a turn is going and whatever blank stands round it (`unread`). A
+  line break alone held nothing: Claude Code 2.1.346 trims the message and
+  ran `/bug` as its command, a feedback dialog that took the turn, which
+  went to `-p` after 45s. Bidi marks are
   taken out first (`bidiMark`): Claude Code 2.1.332 holds a message it
   took them out of for review, and the run ended in a 502. It holds a
   message that opens with `/` or `!`, or is `exit` or `quit`, after
   taking out any invisible character, so such a message goes without its
   format characters (`heldBare`, `noFormat`). C1 controls go too, and
   U+2028 and U+2029 become line breaks;
+- is given the caller's message as text only
+  ([claude_words.go](../../internal/gateway/claude_words.go)): the request
+  Claude Code makes holds what the caller sent, and nothing is added to
+  it. The first message, a later one and words queued beside tool results
+  (`subscriptionRun.queue`) all pass through `callerWords`, for every
+  caller alike, one on this computer or not. They are judged as Claude
+  Code reads them, composed (NFC) and without what shows as nothing
+  (`TestCallerWordsAsComposed`). A `-p` run has the words as the caller
+  wrote them, but for the name of one of Claude Code's agents (`asks`): a
+  rule in its settings sees to the rest (`textOnlyRule`), from
+  the oldest Claude Code it was measured on (`textRuleFrom`); an older
+  one, one in WSL and one of unknown version have all of `callerWords`.
+  The interactive mode can't have the rule, which would refuse the images
+  it pastes as files. Claude Code's "ultracode" keyword is off in every
+  run's settings (`claudeRunSettings`): the interactive mode added a line
+  to a message with the word. In `-p` a text that begins with "/" has a
+  space before it (`callerWords.print`), so it goes to the model as it was
+  written; every text of a message alike, and in a later turn too. One
+  queued beside a tool's result is marked `[user message]` instead
+  (`callerWords.queued`): with a space Claude Code kept it until the turn
+  was over, and the model answered without it. A new place that tells
+  Claude Code a caller's words passes them through `run.words`
+  (`TestClaudeRunToldTextOnly`, `TestClaudeRunToldSlashFirst`);
 - types a message's words in parts (`parts`, `typeText`), each a
   bracketed paste Claude Code takes as typed: at most 780 UTF-16 units (a
   tab counts four), two line breaks and 1000 bytes with its marks. Claude
@@ -512,7 +598,19 @@ talks to it as it talks to `-p`: stream-json in and out. The helper:
   start, the instructions, and the end, the turn to answer, stay typed.
   `TestParts`, `TestShimTypesLongMessages` (red on the whole paste) and
   `TestShimPastesTheMiddleOfAHugeMessage` hold it. A line that is only an
-  image's path, in words, is no longer read by Claude Code as that file;
+  image's path, in words, is no longer read by Claude Code as that file.
+  As it ends, Claude Code keeps such a middle for its prompt's history, in
+  `<config>/paste-cache/<hash of the text>.txt` with a line of
+  `history.jsonl` naming it, and clears it after 30 days. The helper
+  removes it once Claude Code has ended (`dropPastes`), and only one surely
+  of its run: the folder is the user's own Claude Code's too, and a text the
+  user pasted as well has the same file. It is written since the run began,
+  a piece of what the run pasted, and named by one line of `history.jsonl`,
+  of the run's session, which is read last. When a line can't be parsed, the
+  folder is a link, or the file or `history.jsonl` changed meanwhile, it
+  stays. `history.jsonl` is only read, and only by a run that pasted such a
+  middle (`TestDropPastes`, `TestShimLeavesNoLongPaste`). A helper killed
+  outright and a Claude Code in a WSL distro leave the file;
 - pastes a message's images as files (`userPieces`, `writeImage`): each
   base64 image is written to `image-N.<ext>` (0600) in a
   `claude-images-*` temp folder (`dropLeft` also sweeps legacy
@@ -531,7 +629,14 @@ talks to it as it talks to `-p`: stream-json in and out. The helper:
   show or a `[Pasted text #N` with N past the paste before (`shown`):
   images and pasted text are numbered together, and the prompt drawn
   again shows the earlier ones (`TestShimWaitsForWordsNamingImages`,
-  `TestShimPastesImages`). Both are looked for in what was drawn since
+  `TestShimPastesImages`). Words are looked for as they are seen
+  (`seenForm`): composed (NFC), without what shows as nothing, as Claude
+  Code draws a message and records it (`wholeIn`). Looked for as written,
+  one in Hindi or with accents typed in two waited out ten seconds and
+  could be asked a second time (`TestShimSendsWordsHoweverTheyAreTyped`,
+  `TestWholeInAsRead`). That is for comparing: Claude Code is given the
+  text as written, and two letters that only look alike stay two (never
+  NFKC). Both are looked for in what was drawn since
   the paste and at the end of the prompt as the screen shows it, the rows
   between its last two rules (`prompt`, `imageTaken`, `textTaken`): a
   prompt grown past a row is drawn again only where it changed, so the
@@ -539,7 +644,17 @@ talks to it as it talks to `-p`: stream-json in and out. The helper:
   images between words, 2.1.319 drew "3" of `[Image #33]`, the helper
   waited out `pasteWait` and ended with exit status 1, a 502 to the
   client (#5654, `TestShimSeesPastesOnAPromptDrawnInPart`, a real run's
-  bytes). The transcript holds real image blocks, and
+  bytes). Claude Code 2.1.332 wraps the prompt at 98 wide characters a
+  row, in the middle of a word where it has no space (Chinese, Japanese,
+  Korean, a mark: `[Ima` and `ge #1]`), so a row's end is kept as a line
+  break (`screenText`) and the words and marks are matched with a line
+  break allowed between any two characters, or for a space of theirs
+  (`wordsIn`, `wrapped`). A space within a row is still needed: words
+  read with spaces left out would take another message's. Rows joined
+  with a space made 99 to 113 characters of Chinese wait out `pasteWait`
+  every turn, and an image after them fall back to `claude -p` (#11113,
+  `TestPromptWrappedMidWordSeenTaken`, `TestPromptSpaceAtWrapOnly`).
+  The transcript holds real image blocks, and
   Claude Code notes each one's path to the model (`[Image: source: …]`).
   The folder is removed once its message is sent (Claude Code has read
   the files by then), and when the helper ends, on SIGINT, SIGTERM and
@@ -984,6 +1099,36 @@ its marks with the interactive mode on only for this
 (`serveSubscriptionAs`). `TestClaudeTUIClassifierKeepsLongMarksAsPrint`
 holds it, with and without the header.
 
+A one-shot request that marks nothing itself is the same case without
+the marks (`claude_own_marks.go`): no tools, no reply, every message the
+user's and every part that goes as the human's words a text, asked
+afresh each call with a long text grown at its end and a tail that
+changes. DeepSeek Harness's auto review is one (BoxMrChen on X, a fifth
+of a week's plan in a morning): its policy as the system, then one user
+text of the session's instructions and tool calls so far and the action
+to judge. Pasted into a fresh interactive run, or sent by `-p` with
+Claude Code's own marks, each call read only Claude Code's prompt and
+wrote the whole text again. The bridge cuts such a text into blocks
+(`ownCuts`: at a line's end 4–8KB after the last cut, else 8KB on at a
+character's start, so a cut depends on the text before it only) and
+remembers each boundary by a hash of what comes before it, seeded by the
+account, model, system and the other parts of the run's identity
+(`ownSeen`, an hour, 32,768 at most). A request that repeats a boundary
+of a recent one, at `marksPrintAt` or more of its text with the
+interactive mode on, `ownMarksAt` (4KB) when its run is `-p` anyway, is
+given magpie's own marks (`ownMarks`, four at most): on the last
+boundary an earlier run marked, which it reads; the last it repeats; and
+its own last two, which the next call reads. It then runs as a
+`clientCache` whose marks are magpie's (`clientCache.own`): `-p` with
+`DISABLE_PROMPT_CACHING=1`, `claudePrint` code `cache-marks`, the TTL
+the run's. The first long call runs as before (nothing is remembered
+yet), the second writes at the boundaries, and each one after reads all
+but the last block or two. `TestOneShotReviewsReadTheirCache` sends
+eight DSH-shaped reviews through Messages and Chat, the interactive mode
+on and off, and models Anthropic's cache over what each run was told;
+`TestOneShotOnceKeepsInteractive` holds a paste that repeats nothing
+long, and a request with tools, in the interactive mode.
+
 A JSON schema is answered through an answer tool of magpie's
 (`claude_tui_schema.go`): interactive Claude Code takes `--json-schema`
 and does nothing with it (2.1.316, a real run: its result's
@@ -1137,6 +1282,33 @@ another, is let go, the log saying why, and the turn starts a run anew
 `TestClaudeTUIEffortChangeWithoutTapStartsAnew`,
 `TestClaudeTUIEffortRefusedStartsAnew`,
 `TestTapAsksTheGuardFilesEffort`).
+
+A turn asked fast goes in Claude Code's own fast mode (k0255947 on X:
+a Claude subscription had none in magpie): an Anthropic client's
+`speed: "fast"`, a Chat or Responses client's `service_tier: "priority"`
+(Codex's Fast), or magpie's own pick (the bolt, a group member set Fast,
+the model's speed in Model settings), which `withFast` puts on the body
+as for a key (`provider.CanFast` is true for a Claude account's model
+`ClaudeFast` names: Opus 5.5, Opus 5 and Fable 5.2; Opus 4.8's was taken
+away on 11-30). `claudeRunsFast` decides it per turn: asked fast, a
+model with fast mode, and not while magpie spends no extra usage on the
+account (`provider.ClaudeExtraHeld`: Spend extra usage off, or the
+account's Usage credits cap reached), since Anthropic bills a
+subscription's fast mode to its usage credits alone; held so, the turn
+goes at the usual speed and the log says why. A run starts with
+`fastMode: true` in its `--settings` (`claudeFastRunSettings`), which
+Claude Code reads as its `/fast`, and every run sets
+`CLAUDE_CODE_SKIP_FAST_MODE_NETWORK_ERRORS=1`, so a fast-mode check
+that can't reach Anthropic doesn't turn it off. The request is real
+Claude Code's own, with its `speed` and beta; the log's tier says
+`fast` (`noteWireTier`). A later turn asking the other speed goes on in
+a `-p` run, told by `apply_flag_settings` (`setFast`); the interactive
+mode reads `fastMode` only as it starts, so its run is let go and the
+turn starts one anew (`TestClaudeRunGoesFast`,
+`TestClaudeRunFastOnlyWhereItCan`, `TestClaudeTUIRunGoesFast`,
+`TestClaudeFastPick`). Not covered: whether the account may use fast
+mode at all (usage credits on at claude.ai, and on Team or Enterprise
+an Owner's say), which only Anthropic's answer tells.
 
 A run with no `.live` file (no tap, a Claude Code not on
 `FetchSession`, or no request yet) can't be given them. Its classifier
@@ -1385,7 +1557,11 @@ opens, kept 30 seconds and dropped when the setting changes, not in
 `missing` (no Claude Code found), `os` and `no-shim`. Beside
 the switch: turned off, that every request runs as claude -p; on where
 the interactive mode can't run, that Claude requests fail, and why;
-otherwise the last request, when it was the interactive mode's. A
+otherwise the last request, when it was the interactive mode's. Under
+it, while the interactive mode is on, `ccNotes` says which models'
+replies come whole and that auto mode's requests run as claude -p, when
+they do ([A model served to newer Claude Codes
+only](#a-model-served-to-newer-claude-codes-only-claude_newergo)). A
 subscription with Only switch serves nothing through magpie and shows no
 row.
 
@@ -1465,7 +1641,8 @@ that can't load its session does): a new Claude Code told the whole
 conversation waits on the same thing, and the turn was answered 502 after
 twice 45s (sowhynot). `TestClaudeTUINoPromptNotTriedAgain` holds both.
 A Claude Code that drew nothing in that time (0 bytes read) is said with
-what it runs meanwhile, from `ps` (`undrawn`, macOS and Linux): its
+what it runs meanwhile, asked of the kernel (`undrawn`, macOS and Linux;
+not of `ps`, whose answer can come after the caller is gone, #11233): its
 Keychain read of its sign-in, `security find-generic-password`, has no
 time limit in Claude Code, and one held by a Keychain window or a locked
 keychain is named with what to do; any other command is named by its
@@ -1749,7 +1926,10 @@ are let go before any conversation's (`trimShelf`).
 `TestClaudeFollowUpOfAOneOffFirstTurnGoesOnFromItsSession` (both modes,
 both protocols: the second run resumes the first run's session, whose file
 begins with the bytes the first run wrote, and is told the new turn alone)
-and `TestClaudeOneOffSessionsKeepConversationsOnTheShelf`.
+and `TestClaudeOneOffSessionsKeepConversationsOnTheShelf`. A session whose
+reply's line isn't written yet as the gateway stops isn't kept for the next
+start (`savedSession.answered`): its run ends then, so the line never comes.
+`TestQuitKeepsNoTitleWithoutItsReply` holds it.
 
 A Codex thread's instructions carry its collaboration mode (a
 `<collaboration_mode>` part of a developer message: Default or Plan).
@@ -1978,8 +2158,10 @@ magpie ends a run (`abort`) by asking Claude Code to end with SIGTERM
 removes `~/.claude/.oauth_refresh.lock` as it exits on SIGTERM (2.1.299
 exits within half a second), and the SIGKILL magpie sent before left the
 lock for the next requests to fail on (#2195). The run counts as ended at
-once; the gateway stopping (`abortAll`) waits for every tree. Covered by
-`TestClaudeAbortAllowsLockCleanup` and `TestTreeStop*`.
+once; the gateway stopping (`abortAll`) waits for every tree, those of the
+runs that count as ended included (`subscriptionBridge.leaving`). Covered by
+`TestClaudeAbortAllowsLockCleanup`, `TestTreeStop*` and
+`TestQuitWaitsForAClaudeCodeLetGoBefore`.
 
 ## A side question after a reply (#1638)
 
@@ -3343,6 +3525,7 @@ go test -tags nogui ./internal/gateway/ -run '^TestClaudeTUIChosen$' -count=1
 go test ./internal/claudetui/ ./internal/tuidrive/ -count=1
 go test -tags nogui ./internal/claudecode/ -count=1
 go test -tags nogui ./internal/claudecode/ -run TestKeepCurrent -count=1
+go test -tags nogui ./internal/gateway/ -run 'TooOld|ClaudeNeedOf|ClaudeNewer|ClaudeModeNewer' -count=1
 go test -tags nogui ./internal/gateway/ -run '^TestClaudeCodeGivenTheBridgeForASOCKSProxy$' -count=1
 go test -tags nogui ./internal/provider/ -run '^TestClaudeSignInBridgesASOCKSProxy$' -count=1
 go test -tags nogui ./internal/netproxy/ -run '^TestEnvForBunWith' -count=1
@@ -3370,7 +3553,7 @@ last mode and so says nothing of one request. The note rides the request's
 context (`withEntry`, `claude_entry.go`) and `serve` copies it onto the try
 (`Try.Entry` "tui" or "print", `Try.EntryWhy` the `claudePrint` code that
 chose -p: off, os, missing, no-shim, image, third-party, unpasted,
-cache-marks). The
+auto-mode, cache-marks). The
 Routing page's request row shows a TUI or -p chip with the reason in its
 title (`entryNote` in the routing plugin's client.js), so the plan cost of
 a request can be told from how it ran (Anotiaww on X,

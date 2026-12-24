@@ -160,6 +160,7 @@
   <article>
     <p class="eyebrow" id="overview">文档 · 插件</p>
     <h1>编写插件</h1>
+    <div class="callout lead" id="own-repo"><b>插件放在你自己的仓库就行。</b>不用提交到 <a href="https://github.com/magpie-community/plugins">magpie-community/plugins</a>，那个仓库也不收外部的新插件。放在你自己的 GitHub 仓库里，给仓库打上 <code>magpie-plugin</code> 这个 topic，几分钟内 magpie 的<span class="ui">插件</span>页就会列出它，署你自己的名字。详见<a href="#publish">发布与上架</a>。</div>
     <p class="lede">插件负责登录某个服务、替它发请求。magpie 把插件变成一个供应商，所有 agent 都能用，多账号、故障切换、用量这些也都有。magpie 运行的是 <a href="https://opencode.ai/docs/plugins/">OpenCode 的供应商插件</a>，为 OpenCode 写的插件不用改就能在这里用；注册了供应商的 <a href="https://github.com/earendil-works/pi">pi</a> 扩展包也能直接用（见 <a href="#pi">pi 扩展包</a>）。本页讲插件作者需要知道的：magpie 调用哪些钩子、拿到返回值后做什么，以及怎么测试、发布和上架插件。</p>
 
     <div class="callout"><b>一段话说清楚。</b>插件是一个 npm 包、一个 git 仓库或一个文件夹。它的模块导出一个 async 函数，形式是 OpenCode v1 插件。magpie 把所有插件加载进同一个 <a href="https://bun.sh">Bun</a> 进程，也就是<em>插件宿主</em>。函数返回一组钩子：
@@ -285,7 +286,7 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
         <ul>
           <li>社区的包（<code>@magpie-community/*</code>）在 magpie 启动后不久自动更新，之后每小时一次。</li>
           <li>每个插件的页面上有<span class="ui">自动更新</span>开关：关掉后，社区的包停在现有版本；打开后，其他包（或 git 仓库）也会这样自动更新。<code>magpie plugin autoupdate &lt;名称&gt; on|off|default</code> 效果相同。开关关着时，已迁移到该插件的订阅仍会把它升到所需的版本，不会更高。</li>
-          <li>其他包有新版本时，<span class="ui">插件</span>上会出现一个小圆点，侧栏里的<span class="ui">已安装</span>显示“1 个更新”。这时打开插件会直接到已安装，顶部列出有新版本的插件和<span class="ui">全部更新</span>；用户点一下或运行 <code>magpie plugin update</code> 更新。</li>
+          <li>其他包有新版本时，<span class="ui">插件</span>上会出现一个小圆点，侧栏里的<span class="ui">已安装</span>显示“1 个更新”。这时打开插件会直接到已安装，顶部列出有新版本的插件和<span class="ui">全部更新</span>；用户点一下或运行 <code>magpie plugin update</code> 更新。已停用的插件不在其中，版本保持不变，重新启用后再更新。</li>
           <li>固定了版本的写法（<code>name@1.2.3</code>）会停在那个版本，直到用户自己更新：<span class="ui">更新到 …</span>、<span class="ui">全部更新</span>和 <code>magpie plugin update</code> 会装上最新版并取消固定。</li>
           <li>git 仓库没有版本号可比。它的分支或标签（不写 <code>#ref</code> 时是默认分支）指向的提交和 Bun 装的那个不一样时，才显示有更新：GitHub 上的通过 GitHub API 查询，其他主机用 <code>git ls-remote</code>，最多每十分钟问一次，每小时的检查也会再问。固定到某个提交的写法不会有更新。这一行会显示已安装的提交。</li>
         </ul></li>
@@ -647,6 +648,7 @@ magpie quota                             <span class="c"># acme · Pro · 5h 37%
     used: 37,                   <span class="c">// 百分比；超用时大于 100</span>
     resetsAt: <span class="s">"2026-10-03T18:00:00Z"</span>, <span class="c">// 或 resetSecs: 3600</span>
     span: 18000,                <span class="c">// 窗口长度，单位秒</span>
+    startsAt: <span class="s">"2026-10-03T13:00:00Z"</span>, <span class="c">// 窗口的开始时间，厂商给了就写；额度条用它标出时间过了多少</span>
     display: <span class="s">"370 / 1000 credits"</span>,
     amount: 370, limit: 1000, unit: <span class="s">"credits"</span>, <span class="c">// 按数量计时，窗口自己的用量</span>
     model: <span class="s">"opus"</span>,              <span class="c">// 只统计 id 含这个词的模型</span>
@@ -827,7 +829,7 @@ m plugin logout acme</pre>
     <h2 id="publish"><a class="anchor" href="#publish">发布与上架</a></h2>
     <ul>
       <li><b>npm。</b>照常发布。用户可以按名字添加（<code>magpie plugin add opencode-acme-auth</code>），按版本（<code>…@0.2.0</code>），从 git，或从文件夹。</li>
-      <li><b>链接。</b><code>https://usemagpie.ai/p/opencode-acme-auth</code>、<code>https://usemagpie.ai/p/@acme/opencode-auth</code>、<code>https://usemagpie.ai/p/github/owner/repo</code>（可在插件详情页点<span class="ui">分享</span>直接复制），或直接用 <code>magpie://plugin?name=…</code>，在浏览器里打开就会自动打开 magpie 的<span class="ui">插件</span>页并弹出该插件的详情弹窗：README、发布者和<span class="ui">安装</span>按钮，由用户自己点。链接本身不安装任何东西。它只接受 npm 包名或 <code>github:owner/repo</code>，不接受版本、ref、路径、其他 git 托管或 URL；未收录的插件会注明 magpie 没有人审核过它。</li>
+      <li><b>链接。</b><code>https://usemagpie.ai/p/opencode-acme-auth</code>、<code>https://usemagpie.ai/p/@acme/opencode-auth</code>、<code>https://usemagpie.ai/p/github/owner/repo</code>（可在插件详情页点<span class="ui">分享</span>直接复制），或直接用 <code>magpie://plugin?name=…</code>，在浏览器里打开就会自动打开 magpie 的<span class="ui">插件</span>页并弹出该插件的详情弹窗：README、发布者和<span class="ui">安装</span>按钮，由用户自己点。链接本身不安装任何东西。它只接受 npm 包名或 <code>github:owner/repo</code>，不接受版本、ref、路径、其他 git 托管或 URL；未收录的插件会注明 magpie 不审阅它。</li>
       <li><b>搜索。</b><span class="ui">插件</span>里的搜索会向 npm 查询 <code>&lt;关键词&gt; opencode</code>，显示名字或 keywords 里同时含有 <code>opencode</code> 和 <code>auth</code>、<code>plugin</code>、<code>provider</code> 之一的包。keywords 写成 <code>["opencode", "opencode-plugin", "&lt;厂商&gt;"]</code> 就可以。它还会查询 <code>keywords:pi-package &lt;关键词&gt;</code>，显示名字或 keywords 里提到 <code>auth</code> 或 <code>provider</code> 的 pi 扩展包。</li>
       <li><b>README。</b>插件在 magpie 里的详情页显示它在 npm 上的 README。写清楚它登录什么、怎么登录、登录信息存在哪里、有哪些模型。</li>
       <li><b>推荐列表。</b><span class="ui">插件</span>页推荐的是 magpie 社区自己的插件，来自社区仓库 <a href="https://github.com/magpie-community/plugins/blob/main/registry.json"><code>registry.json</code></a>。magpie 最多每六小时拉取一次，并内置一份副本，拉不到时使用。它只收录该仓库 <code>packages/</code> 里的包，不收录放在你自己仓库里的插件：你的插件用下面的 GitHub 话题自己上架。条目长这样：
@@ -838,7 +840,7 @@ m plugin logout acme</pre>
   <span class="s">"summary"</span>: { <span class="s">"en"</span>: <span class="s">"Your Acme Coding Plan."</span>, <span class="s">"zh"</span>: <span class="s">"使用你的 Acme Coding Plan。"</span> } }</pre>
         </div>
         中间件的条目写 <code>"kind": "middleware"</code>，不写 <code>providers</code>，列在<span class="ui">网关中间件</span>下。其他类型也一样：<code>"kind": "tools"</code> 列在<span class="ui">给 Agent 的工具</span>下，<code>"kind": "page"</code> 列在<span class="ui">页面</span>下，<code>"kind": "agent"</code> 列在 <span class="ui">Agent</span> 下。这些分组里是社区自己的包，条目写着 <code>"community": true</code>。<code>MAGPIE_PLUGIN_MARKET=&lt;url&gt;</code> 让 magpie 改用另一份列表，可以用来检查你的条目；设为 <code>off</code> 则只用内置副本。</li>
-      <li><b>GitHub 标签。</b>在 GitHub 上打了 <code>magpie-plugin</code> topic 的仓库，会显示在 <span class="ui">插件 → 发现 → 非官方插件 · GitHub</span> 里，Star 多的在前，并标明没有人审阅过。<code>package.json</code> 要放在仓库根目录；插件放在大仓库的某个文件夹里时，在仓库根目录放一个 <code>magpie-plugin.json</code>，写明文件夹，比如 <code>{"path": "extensions/magpie"}</code>，magpie 就读那个文件夹里的 <code>package.json</code>、入口文件和 README。文件夹里的插件要发布到 npm 且 <code>repository</code> 指向这个仓库才会显示，因为没法从 GitHub 只安装一个文件夹。发布到 npm 且 <code>repository</code> 指向这个仓库的，从 npm 安装；否则按仓库当前的代码安装，所以它加载的文件必须提交进仓库：<code>dist</code> 只在发布时才构建的仓库不会显示。fork、已归档的仓库和 magpie-community 自己的仓库也不显示。magpie 最多每十分钟问一次 GitHub，仓库打上标签后几分钟内就会出现。卡片显示 <code>package.json</code> 里 <code>"magpie": { "icon": "…" }</code> 给的图标，没有就显示拼图图标。许可证取 GitHub 从仓库 <code>LICENSE</code> 文件识别出的那个；GitHub 认不出是哪种许可证（显示 <code>NOASSERTION</code>，比如 MIT 正文多加了一行）或者没有这个文件时，卡片显示 <code>package.json</code> 的 <code>license</code>。从 npm 安装的插件显示 <code>package.json</code> 里的。</li>
+      <li><b>GitHub 标签。</b>在 GitHub 上打了 <code>magpie-plugin</code> topic 的仓库，会显示在 <span class="ui">插件 → 发现 → 非官方插件 · GitHub</span> 里，Star 多的在前，并标明 magpie 不审阅它们。<code>package.json</code> 要放在仓库根目录；插件放在大仓库的某个文件夹里时，在仓库根目录放一个 <code>magpie-plugin.json</code>，写明文件夹，比如 <code>{"path": "extensions/magpie"}</code>，magpie 就读那个文件夹里的 <code>package.json</code>、入口文件和 README。文件夹里的插件要发布到 npm 且 <code>repository</code> 指向这个仓库才会显示，因为没法从 GitHub 只安装一个文件夹。发布到 npm 且 <code>repository</code> 指向这个仓库的，从 npm 安装；否则按仓库当前的代码安装，所以它加载的文件必须提交进仓库：<code>dist</code> 只在发布时才构建的仓库不会显示。fork、已归档的仓库和 magpie-community 自己的仓库也不显示。magpie 最多每十分钟问一次 GitHub，仓库打上标签后几分钟内就会出现。卡片显示 <code>package.json</code> 里 <code>"magpie": { "icon": "…" }</code> 给的图标，没有就显示拼图图标。许可证取 GitHub 从仓库 <code>LICENSE</code> 文件识别出的那个；GitHub 认不出是哪种许可证（显示 <code>NOASSERTION</code>，比如 MIT 正文多加了一行）或者没有这个文件时，卡片显示 <code>package.json</code> 的 <code>license</code>。从 npm 安装的插件显示 <code>package.json</code> 里的。</li>
       <li><b>npm。</b>在插件页搜索时，npm 上名字或 <code>keywords</code> 里带 <code>magpie</code> 的包都能搜到，显示在 <span class="ui">npm 上的插件</span> 里，不管有没有打 GitHub 标签。在 <code>keywords</code> 里写上 <code>magpie</code> 或 <code>magpie-plugin</code>，在 <code>description</code> 里写清楚它做什么：搜索按包名、keywords 和 description 里的词来找。</li>
       <li><b>社区包。</b><a href="https://github.com/magpie-community/plugins">magpie-community/plugins</a> 放的是 magpie 维护者自己照看的插件，不接收外部的新包：它收录什么，就是在以自己的名义分发什么。你的插件请从自己的仓库发布，并按上面打上话题。这些包：
         <ul>
@@ -853,7 +855,7 @@ m plugin logout acme</pre>
     <p>可选的异步 <code>onResponse(reply, ctx)</code> 在输出完成后接收尽力投递的通知，不修改回复，也不阻塞实时流。工具声明和工具循环由客户端负责。</p>
     <p>可选的异步 <code>onSignIn(event, ctx)</code> 在订阅账号需要重新登录时收到通知：<code>event</code> 为 <code>{provider, providerName, account, state, endsAt?}</code>，<code>state</code> 是 <code>signed-out</code>，或 Claude 登录七天内到期时的 <code>ending</code>。每次失效只通知一次，直到账号恢复可用，不含任何令牌。钩子文件可以只导出 <code>onSignIn</code>。</p>
 <p>它在 Bun 中运行，每个 Agent 请求调用一次，位于 JS 网关中间件之前，对所有供应商生效，包括 Codex 自己的 ChatGPT 登录。body 是 Agent API 请求对象；ctx 包含 <code>protocol</code>、<code>model</code>、<code>stream</code>、<code>path</code>、<code>agent</code>、<code>caller</code>、<code>key</code>、<code>session</code>、<code>cwd</code>、<code>query</code>、<code>options</code>、<code>signal</code>。<code>caller</code> 是 <code>{agent, name, via}</code>，与<a href="#middleware">中间件</a>的 <code>ctx.caller</code> 相同，<code>onRequest</code> 和 <code>onResponse</code> 里都有。<code>key</code> 是 <code>{id, name}</code>，请求所用的网关密钥，和网关密钥页列出的一样；没有密钥时不存在，也从不包含密钥本身。请求钩子不能拒绝请求；中间件的 <code>ctx.reject</code> 可以，而且在问任何供应商之前。query 是最后一条用户文本，不含工具结果和图片；缺失身份信息为空，HTTP Authorization 不传入。</p>
-<p>返回对象替换请求，undefined 保留此前请求。改动模型、流式、客户端工具或工具选择的钩子会被回滚，算作失败，这次请求不会调用它的 <code>onResponse</code>。每个钩子收到独立副本，失败或返回 undefined 时丢弃其原地修改。成功修改按启用顺序传给后续插件。每个钩子默认 1 秒；选项 <code>gatewayTimeoutMs</code> 可设为 100 到 30000 毫秒的整数，超出范围时取较近的边界。整条链按预算求和，限制为 2 到 10 秒；若最长的单个钩子超时更长，则以它为准。宿主启动最多 11 秒；启动之后的 RPC 为链预算加 1 秒（至少 11 秒），启动再慢也不占钩子的时间。设置 → 插件提供选项编辑及调用次数、耗时、失败与最近结果。<code>ctx.report(code, bytes)</code> 只接受 ready/empty/unbound/unauthorized/unavailable/invalid/skipped 和字节数；不保存私有文本，重载后统计清零。fetch 应使用 <code>ctx.signal</code>。异常、畸形返回、超时、宿主正忙于启动时保留原请求。Bun 插件具有宿主权限，只安装可信代码。</p>
+<p>返回对象替换请求，undefined 保留此前请求。改动模型、流式、客户端工具或工具选择的钩子会被回滚，算作失败，这次请求不会调用它的 <code>onResponse</code>。每个钩子收到独立副本，失败或返回 undefined 时丢弃其原地修改。成功修改按启用顺序传给后续插件。每个钩子默认 1 秒；选项 <code>gatewayTimeoutMs</code> 可设为 100 到 30000 毫秒的整数，超出范围时取较近的边界。用户没保存时，用插件在 <code>magpie.options</code> 里声明的值。整条链按预算求和，限制为 2 到 10 秒；若最长的单个钩子超时更长，则以它为准。宿主启动最多 11 秒；启动之后的 RPC 为链预算加 1 秒（至少 11 秒），启动再慢也不占钩子的时间。设置 → 插件提供选项编辑及调用次数、耗时、失败与最近结果。<code>ctx.report(code, bytes)</code> 只接受 ready/empty/unbound/unauthorized/unavailable/invalid/skipped 和字节数；不保存私有文本，重载后统计清零。fetch 应使用 <code>ctx.signal</code>。异常、畸形返回、超时、宿主正忙于启动时保留原请求。Bun 插件具有宿主权限，只安装可信代码。</p>
 <p>用 <code>magpie plugin add ./my-plugin</code> 安装，<code>magpie plugin options my-plugin '&lbrace;"serverUrl":"http://127.0.0.1:8000"&rbrace;'</code> 设置选项。on/off 和选项变更触发宿主重载；仅修改源码需主动触发配置重载。内部标题和分类请求跳过此钩子。</p>
 
     <h2 id="middleware"><a class="anchor" href="#middleware">网关中间件</a></h2>
@@ -1114,7 +1116,7 @@ document.getElementById(<span class="s">"calls"</span>).textContent = `${s.calls
     </ul>
 
     <h3 id="panels"><a class="anchor" href="#panels">放进 magpie 自己页面里的面板</a></h3>
-    <p>插件还可以往 magpie 自己画的页面里加面板。每个面板是插件文件夹里的一个小页面，桥接脚本、读取、选项和沙盒都跟页面一样。它放在一张卡片里，上面是它的标题，高度随它画出来的内容。</p>
+    <p>插件还可以往 magpie 自己画的页面里加面板。每个面板是插件文件夹里的一个小页面，桥接脚本、读取、选项和沙盒都跟页面一样。它放在一张卡片里，上面是它的标题，高度随它画出来的内容。面板没有自己设背景时，透出的就是卡片的颜色。</p>
     <div class="code">
       <span class="lang">package.json</span>
       <button class="copy" data-copy="pn-pkg">复制</button>

@@ -358,19 +358,32 @@ func VideomakerMissingOf(v string) string {
 // second from the key's balance, and a key set up for chat would
 // otherwise take videos a subscription made before. A WorkBuddy plan's
 // are never picked, as its images aren't (AutoDrawer): each costs the
-// plan's credits.
+// plan's credits. One kept to some agents (provider.KeptToSome) only when
+// no other can: not every agent may film with it.
 func AutoVideomaker() string {
 	// the provider the pick is held to makes them while it can (heldPick,
 	// auto_picks.go): one added later doesn't take it over
 	held := heldPick(slotVideo)
-	m := autoVideomaker(held)
-	settlePick(slotVideo, held, held != "" && providerOfRef(m) == held, providerOfRef(m))
+	m := autoVideomaker(held, false)
+	films := held != "" && providerOfRef(m) == held
+	if m == "" || held != "" && !films {
+		// the held one is kept to some agents: its hold stays for when it
+		// is every agent's again
+		k := autoVideomaker(held, true)
+		films = held != "" && providerOfRef(k) == held
+		if m == "" {
+			m = k
+		}
+	}
+	settlePick(slotVideo, held, films, providerOfRef(m))
 	return m
 }
 
-func autoVideomaker(held string) string {
+// autoVideomaker is AutoVideomaker's pick of the providers that are kept
+// to some agents, or of those that are not.
+func autoVideomaker(held string, kept bool) string {
 	if held != "" {
-		if p, err := provider.Find(held); err == nil && p.On() && !p.DecideOnly() && !filmsWorkBuddy(*p) {
+		if p, err := provider.Find(held); err == nil && p.KeptToSome() == kept && p.On() && !p.DecideOnly() && !filmsWorkBuddy(*p) {
 			if ms := autoVideomakers(*p); len(ms) > 0 {
 				return p.ID + "/" + ms[0].ID
 			}
@@ -378,7 +391,7 @@ func autoVideomaker(held string) string {
 	}
 	paid := ""
 	for _, p := range provider.All() {
-		if !p.On() || p.DecideOnly() || filmsWorkBuddy(p) {
+		if !p.On() || p.DecideOnly() || p.KeptToSome() != kept || filmsWorkBuddy(p) {
 			// a WorkBuddy plan's videos cost its credits: it makes them
 			// only with its model picked or named, as it draws
 			continue
@@ -507,6 +520,7 @@ func readFilming(r *http.Request) (filming, error) {
 		if err != nil {
 			return f, err
 		}
+		body = onceNamed(body)
 		var in struct {
 			Model           string          `json:"model"`
 			Prompt          string          `json:"prompt"`
@@ -1224,8 +1238,10 @@ func (s *Server) videosCreate(w http.ResponseWriter, r *http.Request) {
 	tries := []provider.Member{{Provider: p, Model: model}}
 	if isGroup {
 		var paused []provider.Paused
-		if ms, paused = provider.PausedOut(g.Live(), ms, ruleAgentOf(r), "", ruleClock()); len(ms) == 0 && len(paused) > 0 {
-			refuse(503, pausedError(f.Model, paused))
+		if ms, paused = provider.PausedOut(g.Live(), ms, ruleAgentOf(r), "", ruleClock(), amountUsed); len(ms) == 0 && len(paused) > 0 {
+			st, msg, back := pausedRefusal(f.Model, paused, withKey(r.Context()), ruleClock())
+			retryAfterOn(w, back)
+			refuse(st, msg)
 			return
 		}
 		var keeps map[string]bool
@@ -1241,6 +1257,7 @@ func (s *Server) videosCreate(w http.ResponseWriter, r *http.Request) {
 			tries = t
 		}
 	}
+	f.Extra = heldExtra(r, tries, f.Extra)
 	call.To = provider.Chat
 	prompt := f.Prompt
 	var hits, extra maskHits
@@ -1302,8 +1319,10 @@ func (s *Server) videosCreate(w http.ResponseWriter, r *http.Request) {
 		side.tryAt(candidateOf(v.p, m.Model), at)(code, err)
 		// a group's next member is asked as a chat's would be: while this
 		// one can't make videos, its vendor fails, is out of quota or
-		// doesn't serve the model; a refusal of the request is the request's
-		if err == nil || ctx.Err() != nil || i+1 == len(tries) || !v.unfit && !retryableOn(v.p, code, []byte(err.Error())) {
+		// doesn't serve the model, or its moderation turned the prompt or
+		// images away (mediaRefused, #11111); any other refusal of the
+		// request is the request's
+		if err == nil || ctx.Err() != nil || i+1 == len(tries) || !v.unfit && !retryableOn(v.p, code, []byte(err.Error())) && !mediaRefused(code, err) {
 			break
 		}
 		skipped = append(skipped, m.Provider.ID+"/"+m.Model+": "+err.Error())
@@ -1316,10 +1335,12 @@ func (s *Server) videosCreate(w http.ResponseWriter, r *http.Request) {
 		if len(skipped) > 0 {
 			msg += " (tried first: " + call.Fallback + ")"
 		}
-		side.end(p, model, code, errors.New(msg), Usage{})
-		fail(code, msg)
+		code, err = agentLeft(r, code, errors.New(msg))
+		side.end(p, model, code, err, Usage{})
+		fail(code, err.Error())
 		return
 	}
+	code, err = agentLeft(r, code, err)
 	b, remote, custom, field, onKey := v.answer, v.remote, v.custom, v.field, v.onKey
 	call.Millis, call.Status = time.Since(start).Milliseconds(), code
 	var started map[string]any
@@ -1336,8 +1357,10 @@ func (s *Server) videosCreate(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		cost = mediaCost(p, model, start, filmUse(model, f))
 	}
-	appendUsage(r, usage.Record{RouteID: side.id(), Operation: "generate_content", Time: start, Agent: call.Agent, Via: call.Via, Provider: p.ID, Host: p.Where(), Model: model, Requested: call.Model, ProviderAccount: accountOf(p),
-		Millis: call.Millis, Status: call.Status, Session: sessionOf(r.Header), OwnCost: cost})
+	rec := usage.Record{RouteID: side.id(), Operation: "generate_content", Time: start, Agent: call.Agent, Via: call.Via, Provider: p.ID, Host: p.Where(), Model: model, Requested: call.Model, ProviderAccount: accountOf(p),
+		Millis: call.Millis, Status: call.Status, Session: sessionOf(r.Header), OwnCost: cost}
+	canceledOn(&rec, call.Status, err)
+	appendUsage(r, rec)
 	if err != nil {
 		call.Error = err.Error()
 		s.record(call)
@@ -1583,7 +1606,7 @@ func videoAsker(r *http.Request, p provider.Provider) (provider.Provider, string
 		return p, ""
 	}
 	if !p.IsRemoteMagpie() && (filmsOpenAI(p) || filmsMiniMax(p) || filmsDashScope(p) || filmsWorkBuddy(p) || arkMedia(p) && len(customVideomakers(p)) > 0) {
-		if p.Key == "" && p.Account == nil || accountAllowed(who, candidate{p: p}) {
+		if p.Key == "" && p.Account == nil && !who.Bars(p.ID) || accountAllowed(who, candidate{p: p}) {
 			return p, ""
 		}
 		return p, keyAccountsError(who, p.ID)

@@ -15,12 +15,14 @@ import (
 // read it take from it: the turn count (turnOf), the folder its agent
 // works in and whether that is a git repository, as the text says
 // (dirOf, tellWorkPlace), and whether it is the agent compacting its
-// conversation (compacting). A body that doesn't parse says none of them.
+// conversation (compacting), or going on from the summary of one it
+// compacted (compactedAt). A body that doesn't parse says none of them.
 type bodyFacts struct {
 	turn     int
 	within   bool
 	dir, git string
 	compact  bool
+	summary  bool
 }
 
 // factsOf is bodyFacts of body, read in protocol proto. Each of its
@@ -112,6 +114,14 @@ func readFacts(proto provider.Protocol, body []byte) bodyFacts {
 	if f := factsParsed.Load(); f != nil {
 		(*f)(body)
 	}
+	if f, ok := factsSoFar(proto, body); ok {
+		return f
+	}
+	return wholeFacts(proto, body)
+}
+
+// wholeFacts is readFacts of every message of body.
+func wholeFacts(proto provider.Protocol, body []byte) bodyFacts {
 	req, err := parseIn(proto, body, true)
 	if err != nil {
 		return bodyFacts{}
@@ -122,6 +132,7 @@ func readFacts(proto provider.Protocol, body []byte) bodyFacts {
 	f.dir = strings.Clone(f.dir)
 	f.git = strings.Clone(f.git)
 	f.compact = compacting(req)
+	f.summary, _ = compactedAt(req)
 	return f
 }
 

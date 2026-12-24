@@ -1,10 +1,6 @@
 package redact
 
 import (
-	"bytes"
-	"crypto/hmac"
-	"crypto/sha256"
-	"hash"
 	"maps"
 	"math"
 	"slices"
@@ -12,7 +8,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"unsafe"
 )
 
 // A value masked once is masked again wherever it is in a request, as it
@@ -94,6 +89,9 @@ var (
 	// known are the values matched as known, by their first minKnown
 	// bytes; guarded by mu, as values is
 	known = map[string][]knownValue{}
+	// crowded are those of a start more than knownFew of them have, by it,
+	// in place of known's list (crowded.go)
+	crowded = map[string]*crowd{}
 	// sources are the finders of each known value, by value; a value with
 	// no entry (remembered from a sent cache of an earlier build) is
 	// covered by coversKind as before. Guarded by mu.
@@ -105,6 +103,10 @@ var (
 	// remembers is good only at the knownGen it was made at
 	knownGen atomic.Uint64
 )
+
+// knownTried, set by a test, is told how many values and forks of a crowd
+// were gone through to add a value, or for a text.
+var knownTried func(n int)
 
 func gram(s string, i int) uint32 {
 	g := uint32(s[i]) | uint32(s[i+1])<<8 | uint32(s[i+2])<<16 | uint32(s[i+3])<<24
@@ -119,19 +121,35 @@ func addKnown(p, v string) {
 	if kind == "TERM" || len(v) < minKnown {
 		return
 	}
-	head := v[:minKnown]
-	for i, k := range known[head] {
-		if k.v == v {
-			// one value under two kinds: the same one wins whichever came
-			// first, so it is the same after reindexKnown
-			if p < k.p {
-				known[head][i] = knownValue{v, p, kind}
+	head, k := v[:minKnown], knownValue{v, p, kind}
+	if c := crowded[head]; c != nil {
+		changed, tried := c.add(k)
+		if changed {
+			knownGen.Add(1)
+		}
+		if knownTried != nil {
+			knownTried(tried)
+		}
+		return
+	}
+	few := known[head]
+	if knownTried != nil {
+		knownTried(len(few))
+	}
+	for i := range few {
+		if few[i].v == v {
+			if few[i].better(k) {
 				knownGen.Add(1)
 			}
 			return
 		}
 	}
-	known[head] = append(known[head], knownValue{v, p, kind})
+	if few = append(few, k); len(few) > knownFew {
+		crowded[head] = newCrowd(few)
+		delete(known, head)
+	} else {
+		known[head] = few
+	}
 	g := gram(v, 0)
 	knownBits[g/64] |= 1 << (g % 64)
 	knownGen.Add(1)
@@ -141,6 +159,7 @@ func addKnown(p, v string) {
 // called with mu held.
 func reindexKnown() {
 	known = map[string][]knownValue{}
+	crowded = map[string]*crowd{}
 	knownBits = [1 << 14]uint64{}
 	knownGen.Add(1)
 	for p, v := range values {
@@ -546,17 +565,30 @@ func knownSpans(s string, o Options) []span {
 	}
 	mu.RLock()
 	defer mu.RUnlock()
-	if len(known) == 0 {
+	if len(known) == 0 && len(crowded) == 0 {
 		return nil
 	}
 	var out []span
+	var near []knownValue // a crowd's values that may be at i
+	tried := 0
 	end := 0 // where the values found so far end
 	for i := 0; i+minKnown <= len(s); i++ {
 		if g := gram(s, i); knownBits[g/64]&(1<<(g%64)) == 0 {
 			continue
 		}
 		var best *knownPick
-		for _, k := range known[s[i:i+minKnown]] {
+		head := s[i : i+minKnown]
+		here := known[head]
+		if c := crowded[head]; c != nil {
+			var n int
+			near, n = c.startOf(s[i:], near[:0])
+			here, tried = near, tried+n
+		}
+		for _, k := range here {
+			tried++
+			if !strings.HasPrefix(s[i:], k.v) {
+				continue
+			}
 			srcs, sourced := sources[k.v]
 			pick, ok := o.pickKnown(s, i, k, srcs, sourced)
 			if !ok {
@@ -574,7 +606,7 @@ func knownSpans(s string, o Options) []span {
 					continue
 				}
 			}
-			if best != nil && len(k.v) <= len(best.v) || !strings.HasPrefix(s[i:], k.v) || !standsAlone(pick.kind, s, i, i+len(k.v)) {
+			if best != nil && len(k.v) <= len(best.v) || !standsAlone(pick.kind, s, i, i+len(k.v)) {
 				continue
 			}
 			if pick.cat == "" && pick.by != knownByPlugin && pick.by != knownByYours && packageAt(s, i, i+len(k.v)) {
@@ -590,6 +622,9 @@ func knownSpans(s string, o Options) []span {
 			out = append(out, span{i, i + len(best.v), best.kind, ByKnown, best.score, false, best.by, best.cat})
 			end = i + len(best.v)
 		}
+	}
+	if knownTried != nil {
+		knownTried(tried)
 	}
 	return out
 }
@@ -822,16 +857,6 @@ func sentSpansOf(pl []sentPlace) []span {
 	return sp
 }
 
-// sentSpans is find()'s spans (modelSpans or knownSpans, as what says) for
-// text going to a vendor: the same as the first time s was masked on
-// o.Route under what o covers.
-type pooledHMAC struct {
-	h   hash.Hash
-	key []byte
-}
-
-var sentHMACPool sync.Pool
-
 // appendSentHeaderV2 is the header previous versions hashed. A text
 // remembered by them stays reachable while this build adds no rule packs
 // to what it masks.
@@ -967,16 +992,15 @@ func sentKnownStored(sp []span) []span {
 
 // restoreSentKnown turns a cached known value's stored finder back into
 // its knownSource, so subsequent texts keep the same switch, including
-// after a restart or when plugins share a label.
+// after a restart or when plugins share a label. It changes sp, which is
+// the caller's own (sentSpansOf).
 func restoreSentKnown(s string, o Options, sp []span) []span {
 	if len(sp) == 0 {
 		return sp
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	out := make([]span, len(sp))
 	for i, f := range sp {
-		out[i] = f
 		if f.start < 0 || f.end > len(s) || f.start > f.end {
 			continue
 		}
@@ -984,7 +1008,7 @@ func restoreSentKnown(s string, o Options, sp []span) []span {
 		if f.by == ByKnown {
 			if f.cat != "" || o.unsourcedPluginKind(f.kind) {
 				addKnownSourceLocked(v, knownSource{kind: f.kind, cat: f.cat, by: knownByPlugin, score: f.score})
-				out[i].origin = knownByPlugin
+				sp[i].origin = knownByPlugin
 			}
 			continue
 		}
@@ -993,32 +1017,21 @@ func restoreSentKnown(s string, o Options, sp []span) []span {
 			continue
 		}
 		addKnownSourceLocked(v, knownSource{kind: f.kind, cat: f.cat, by: by, score: f.score})
-		out[i].by = ByKnown
-		out[i].origin = by
+		sp[i].by = ByKnown
+		sp[i].origin = by
 	}
-	return out
+	return sp
 }
 
+// sentKeyFor is s's key in sentMemo, by what is remembered of it and what
+// o masks. The keys are kept on disk: what they are made of never changes.
 func sentKeyFor(curKey []byte, s string, what byte, o Options, legacy bool) sentKey {
-	ph, _ := sentHMACPool.Get().(*pooledHMAC)
-	if ph == nil || !bytes.Equal(ph.key, curKey) {
-		ph = &pooledHMAC{h: hmac.New(sha256.New, curKey), key: bytes.Clone(curKey)}
-	} else {
-		ph.h.Reset()
+	k := o.keys
+	if k == nil {
+		k = takeKeys()
+		defer giveKeys(k)
 	}
-	var hdr [256]byte
-	if legacy {
-		ph.h.Write(appendSentHeaderV2(hdr[:0], what, o))
-	} else {
-		ph.h.Write(appendSentHeader(hdr[:0], what, o))
-	}
-	if len(s) > 0 {
-		ph.h.Write(unsafe.Slice(unsafe.StringData(s), len(s)))
-	}
-	var k [32]byte
-	ph.h.Sum(k[:0])
-	sentHMACPool.Put(ph)
-	return sentKey(k[:16])
+	return k.sent(curKey, s, what, &o, legacy)
 }
 
 // sentLegacyHeaderSafe says an entry stored under the previous header may
@@ -1095,6 +1108,9 @@ func sentMark(what byte, s string, o Options) {
 	}
 }
 
+// sentSpans is find()'s spans (modelSpans or knownSpans, as what says) for
+// text going to a vendor: the same as the first time s was masked on
+// o.Route under what o covers.
 func sentSpans(what byte, s string, o Options, find func() []span) []span {
 	knownOnes := what == sentKnown || what == sentSigned
 	if !o.Secrets && !o.Personal || knownOnes && len(s) < minKnown {
@@ -1189,4 +1205,5 @@ func resetSent() {
 	sentFile.fresh, sentFile.lost = nil, true // the file is written whole, without what was let go of
 	sentFile.Unlock()
 	resetKept()
+	resetClean()
 }

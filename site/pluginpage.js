@@ -9,10 +9,12 @@
 //   /p/<pkg>                     unscoped npm package
 //   /p/@<scope>/<pkg>            scoped npm package
 //   /p/github/<owner>/<repo>     GitHub repository (github:owner/repo)
+//   /p/<…>?icon                  the plugin's own data:image icon, decoded
 // Also redirects /plugin?name=<spec> and /p/github:<owner>/<repo> to the
 // canonical /p/... path.
 
 import { esc, langOf, randomNonce, THEME, headers, day } from "./groups.js";
+import { dataPicture, isDataPicture, pictureHeaders } from "./picture.js";
 
 const SITE = "https://usemagpie.ai";
 const CACHE = "https://cache.usemagpie.ai/";
@@ -124,7 +126,7 @@ const T = {
     copy: "Copy",
     copied: "Copied",
     unofficial: "Unofficial plugin — magpie opens its details first and installs nothing until you press Install.",
-    unlisted: "Not listed in magpie’s catalog — nobody at magpie has reviewed it. magpie opens its details first and installs nothing until you press Install.",
+    unlisted: "Not listed in magpie’s catalog — magpie doesn’t review it. magpie opens its details first and installs nothing until you press Install.",
     fine: "magpie opens the plugin’s detail dialog — nothing is installed until you press Install.",
     docs: "Plugins",
     gone: "This link doesn’t name a valid magpie plugin.",
@@ -152,7 +154,7 @@ const T = {
     copy: "复制",
     copied: "已复制",
     unofficial: "非官方插件：magpie 会先打开它的详情弹窗，不会在你点击安装前自动安装任何内容。",
-    unlisted: "未收录插件：magpie 没有审核过它。magpie 会先打开详情弹窗，确认后再由你点击安装。",
+    unlisted: "未收录插件：magpie 不审阅它。magpie 会先打开详情弹窗，确认后再由你点击安装。",
     fine: "打开后只会展示插件详情弹窗，点击安装前不会自动安装。",
     docs: "插件文档",
     gone: "这个链接没有指定有效的 magpie 插件。",
@@ -180,7 +182,7 @@ const T = {
     copy: "コピー",
     copied: "コピーしました",
     unofficial: "非公式プラグインです。magpie はまず詳細ダイアログを開き、インストールを押すまで何もインストールしません。",
-    unlisted: "一覧にないプラグインです。magpie の誰もレビューしていません。まず詳細ダイアログが開き、確認後にご自身でインストールします。",
+    unlisted: "一覧にないプラグインです。magpie はレビューを行いません。まず詳細ダイアログが開き、確認後にご自身でインストールします。",
     fine: "プラグインの詳細ダイアログを開くだけです。インストールを押すまで自動では追加されません。",
     docs: "プラグイン",
     gone: "有効な magpie プラグインを指していないリンクです。",
@@ -326,10 +328,16 @@ const MONO_ICONS = new Set([
   "ollama.svg", "vercel.svg", "longcat.svg", "vscode.svg", "pi.svg",
 ]);
 
-function safeIcon(ic) {
+// safeIcon is where the page's <img> finds a plugin's icon: a curated
+// slug from /icons/, an https picture through /api/icon, or a data:image
+// URI (a package.json's magpie.icon, as most Discover plugins give theirs)
+// from the page's own ?icon, which keeps the page small and its CSP's
+// img-src 'self'.
+function safeIcon(ic, spec) {
   if (typeof ic !== "string" || !ic) return null;
   const local = LOCAL_ICONS[ic];
   if (local) return { src: "/icons/" + local, mono: MONO_ICONS.has(local) };
+  if (isDataPicture(ic)) return { src: pluginPath(spec) + "?icon", mono: false };
   if (!ic.startsWith("https://")) return null;
   try {
     const u = new URL(ic);
@@ -371,6 +379,28 @@ function gone(lang) {
   );
 }
 
+// listingOf is the plugin's entry in the community registry and in the
+// Discover list, each null when it has none.
+async function listingOf(spec, ctx, opts) {
+  const ghLow = spec.startsWith("github:") ? spec.slice(7).toLowerCase() : "";
+  const [regData, tagData] = await Promise.all([
+    opts.registry ? opts.registry() : registryData(ctx),
+    opts.tagged ? opts.tagged() : Promise.resolve(null),
+  ]);
+  const reg = (regData?.plugins || []).find((p) => p && p.package === spec) || null;
+  const tag = (tagData?.plugins || []).find((p) => p && (p.spec === spec || (ghLow && typeof p.repo === "string" && p.repo.toLowerCase() === ghLow))) || null;
+  return { reg, tag };
+}
+
+// ownIcon serves /p/<spec>?icon: the data:image icon the plugin's listing
+// gives, decoded, as /api/icon serves an https one.
+async function ownIcon(spec, ctx, opts) {
+  const { reg, tag } = await listingOf(spec, ctx, opts);
+  const pic = dataPicture(reg?.icon) || dataPicture(tag?.icon);
+  if (!pic) return new Response("no picture\n", { status: 404, headers: { "Cache-Control": "public, max-age=300" } });
+  return new Response(pic.bytes, { headers: pictureHeaders(pic.type, 3600) });
+}
+
 // page handles /p/... and /plugin?name=... on usemagpie.ai, or returns null
 // for any other path.
 export async function page(req, env, ctx, opts = {}) {
@@ -391,22 +421,15 @@ export async function page(req, env, ctx, opts = {}) {
 
   const parsed = parsePluginPath(url.pathname);
   if (!parsed) return gone(lang);
+  if (url.searchParams.has("icon")) return ownIcon(parsed.spec, ctx, opts);
   if (!parsed.canonical) return Response.redirect(`${SITE}${pluginPath(parsed.spec)}${keepLang}`, 301);
 
   const spec = parsed.spec;
-  const isGH = spec.startsWith("github:");
-  const gh = isGH ? spec.slice(7) : "";
-  const ghLow = gh.toLowerCase();
   const now = opts.now ?? Date.now();
 
-  const [regData, tagData, counts] = await Promise.all([
-    opts.registry ? opts.registry() : registryData(ctx),
-    opts.tagged ? opts.tagged() : Promise.resolve(null),
-    countsOf(env, spec, now),
-  ]);
-
-  const reg = (regData?.plugins || []).find((p) => p && p.package === spec) || null;
-  const tag = (tagData?.plugins || []).find((p) => p && (p.spec === spec || (ghLow && typeof p.repo === "string" && p.repo.toLowerCase() === ghLow))) || null;
+  const isGH = spec.startsWith("github:");
+  const gh = isGH ? spec.slice(7) : "";
+  const [{ reg, tag }, counts] = await Promise.all([listingOf(spec, ctx, opts), countsOf(env, spec, now)]);
 
   const t = T[lang];
   const listed = !!(reg || tag);
@@ -424,7 +447,7 @@ export async function page(req, env, ctx, opts = {}) {
   const stars = Number(tag?.stars) || 0;
   const license = tag?.license || "";
   const sourceURL = safeSourceURL(spec, tag);
-  const icon = safeIcon(reg?.icon) || safeIcon(tag?.icon);
+  const icon = safeIcon(reg?.icon, spec) || safeIcon(tag?.icon, spec);
   const link = deepLink(spec);
   const cli = `magpie plugin add ${spec}`;
 

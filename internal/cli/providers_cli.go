@@ -42,7 +42,7 @@ const providerUsage = `usage:
   magpie provider show <id>               the same
   magpie provider add <preset> <key|->    add a preset vendor   e.g. magpie provider add deepseek sk-… (- reads the key from stdin)
                                           again, it adds another (deepseek-2); k=v pairs too: id, name, header.X-Foo
-  magpie provider add <name> k=v…         add a custom vendor   k: url, anthropic, responses, gemini, decide, key, models, catalog, icon, header.X-Foo, balance, balance.path, balance.method, balance.token, models.url, media.url, media.api, list, search, user-agent,
+  magpie provider add <name> k=v…         add a custom vendor   k: url, anthropic, responses, gemini, decide, decisions, key, models, catalog, icon, header.X-Foo, balance, balance.path, balance.method, balance.token, models.url, media.url, media.api, list, search, user-agent,
                                           access.key, access.secret (a Volcengine access key, or a Tencent Cloud SecretId and SecretKey, for its plan's windows;
                                           on Amazon Bedrock an AWS access key, which signs requests in place of an API key),
                                           access.token (a temporary AWS access key's session token)
@@ -105,9 +105,10 @@ const providerUsage = `usage:
                                           errors=pass sends the agent its errors as the vendor sent them:
                                           asked once, nothing read into them, no other provider tried;
                                           errors=magpie, the default, has magpie handle them
+                                          stream=only always asks the vendor streamed, gathering SSE into
+                                          JSON when a client sends stream:false (for stream-only relays);
                                           stream=off asks the vendor for every reply whole, for a relay
-                                          whose streams hang; magpie streams it to an agent that asked
-                                          for a stream; stream=on, the default, asks replies streamed
+                                          whose streams hang; stream=on, the default, follows the request
   magpie provider key <id> <key|->        change the API key (- or --stdin reads it from stdin, out of the shell's history)
   magpie provider keys <id> [add [key…|-]]   print every key, one a line, or add keys (as words,
                                           or one a line on stdin), to carry them to another magpie
@@ -116,7 +117,7 @@ const providerUsage = `usage:
   magpie provider models <id> [ids…]      fetch the vendor's model list, or choose which models to expose:
                                           ids… replace the list, +id adds one, -id takes one out, all: the default,
                                           none: serve none of them, its balance and usage still shown,
-                                          best: only the newest of each family it lists (Opus 5.6 replaces 5.5 once listed),
+                                          best: only the newest of each family it lists (Opus 5.6 replaces 5.5 once listed; Bedrock serves both),
                                           free: only those it lists free, as they change (both fetch its list every 6h)
   magpie provider refresh <id>            fetch the vendor's model list again (as the app's Fetch models)
   magpie provider refresh-every <id> [6h|1d|off]
@@ -134,6 +135,10 @@ const providerUsage = `usage:
   magpie provider account-cap <id> <account> --window <name> [percent|none|default]
                                           a share for one window alone (e.g. "5 hours" 50): none is no cap on it,
                                           default has it follow the account's cap
+  magpie provider account-cap <id> <account> --window <name> pace|no-pace
+                                          keep a window to its pace, with or without a share: past its first 5%,
+                                          the account stops while more of it is used than its time gone by, and
+                                          goes on once time has caught up (no-pace: no longer)
   magpie provider account-cap <id> <account> --window <name> --amount <n|off>
                                           a fixed amount of a window counted in a unit (e.g. "Daily credits" 300),
                                           by the vendor's count, spending outside magpie included
@@ -149,10 +154,12 @@ const providerUsage = `usage:
                                           how much an API key may spend, in USD as the Usage page prices its calls,
                                           a day (the default), a month or in all from now: at it, routing takes the
                                           key for used up and goes on to the other keys and the fallbacks
-  magpie provider budget <id> [day|week|month <amount>|off]
+  magpie provider budget <id> [day|week|month <amount>|<n> tokens [--cache-reads]|tokens off|off]
                                           how much a provider of API keys may spend a day, a week or a month, every
-                                          key and model together, in USD (or ¥) as the Usage page prices its calls:
-                                          at one, routing skips the provider until that period renews
+                                          key and model together, in USD (or ¥) as the Usage page prices its calls,
+                                          or how many tokens it may use (100m tokens: uncached input, output and
+                                          cache writes; --cache-reads counts cache reads too), whoever asks: at one,
+                                          routing skips the provider until that period renews
   magpie provider key-rate <id> [key [rate|default | factor <f>|default]]
                                           the price rate one API key bills at against the official price, as a relay
                                           bills its key groups apart (e.g. 0.5): the Usage page counts that key's calls
@@ -209,6 +216,14 @@ const providerUsage = `usage:
                                           off: one that fails without saying why (a relay's 5xx) doesn't
                                           rest at all, while out of quota, its key refused or rate limited
                                           still rests it
+  magpie provider agents <id> [all|<agent>,…]
+                                          the agents that alone may use it (claude,codex; magpie for magpie's
+                                          own requests), or all: another agent isn't shown its models, and a
+                                          request of its for one goes to the model's fallbacks or is refused
+  magpie provider limit-rest <id> [both|quota|never]
+                                          what sets a key or account aside: out of quota or rate limited
+                                          (both, the default), only once its quota is used up, so a 429 with
+                                          quota left doesn't, or never; for a provider you added or a plugin's
   magpie provider limit-rest-cap <id> [5m|30m|2h|1d|default]
                                           the most a key or account sits out once the vendor says it is out of
                                           quota or credit or rate limited, a reset time it names included
@@ -257,6 +272,9 @@ const providerUsage = `usage:
                                     url=https://my-proxy.example.com asks a gateway that answers as Vertex AI does)
        magpie provider add "My Decider" decide=https://decide.example.com/v1 key=sk-… models=my-decision-model
                                    (a System One API, POST …/systemone: it routes groups, its models are never an agent's)
+       magpie provider set my-relay decisions=https://api.openai.com/v1
+                                   (OpenAI's Decisions API, POST …/decisions, asked there with its key, chat staying at
+                                    its url; decisions= alone asks it where chat goes again)
        magpie provider add anthropic sk-… id=anthropic-ws2 name="Anthropic WS2" header.anthropic-workspace-id=wrkspc_…
        magpie provider set my-relay models.url=https://relay.example.com/api/models catalog=
        magpie provider set my-relay media.url=https://relay.example.com/v3 media.api=ark
@@ -526,7 +544,9 @@ func models(args []string) error {
 		v1 = a.V1(advertisedURL()) // the address magpie writes it (#10853)
 		entries, hidden = provider.CatalogFor(agentID)
 	}
-	if _, only := provider.PickedModels(agentID); len(entries) == 0 && agentID != "" && only {
+	if _, only := provider.PickedModels(agentID); len(entries) == 0 && len(hidden) > 0 && len(provider.KeptEntries(agentID)) == len(hidden) {
+		fmt.Println(amber.Render("!"), agentID, "is shown none of them: every provider is kept to other agents", muted.Render("· magpie provider agents <id> all"))
+	} else if len(entries) == 0 && agentID != "" && only {
 		fmt.Println(amber.Render("!"), agentID, "is shown none of them: it is shown only the models picked for it, and none is", muted.Render("· tick some in its list on the Agents page, or magpie visible "+agentID+" --show-new"))
 	} else if len(entries) == 0 && agentID != "" {
 		names, _ := provider.VisibleTo(agentID)
@@ -599,10 +619,13 @@ func notExposed(p provider.Provider) ([]string, string) {
 		}
 	}
 	why := "not picked"
-	if !p.Picking() && p.BestInFamily {
+	if away := p.PicksAway(); len(away) > 0 {
+		why = "only " + listSome(away, 6) + " picked, not in its list now"
+	} else if !p.Picking() && p.BestInFamily {
 		why = "best in family: an older one of its family"
-		// a family past the first 24 is left out whole (#9871)
-		if len(shown) >= 24 && len(catalog.BestInFamily(p.Available())) > len(shown) {
+		// a family past the first 48 is left out whole (#9871,
+		// provider's bestMany)
+		if len(shown) >= 48 && len(p.BestOf(p.Available())) > len(shown) {
 			why += fmt.Sprintf(", or past the first %d", len(shown))
 		}
 	} else if !p.Picking() && p.FreeOnly {
@@ -880,6 +903,10 @@ func providerCmd(args []string) error {
 		return quotaRestCmd(rest)
 	case "rest-cap":
 		return restCapCmd(rest)
+	case "agents":
+		return onlyAgentsCmd(rest)
+	case "limit-rest":
+		return limitRestCmd(rest)
 	case "limit-rest-cap":
 		return limitRestCapCmd(rest)
 	case "retry-in-place":
@@ -1046,6 +1073,10 @@ func providerCmd(args []string) error {
 			}
 			groupsByModel := routingGroupsByModel(p.ID)
 			p.Models, p.NoModels, p.BestInFamily, p.FreeOnly = picks, none, best, free
+			if len(picks) == 0 {
+				p.DropAway() // all asks for the list, not for the picks it lacks now
+			}
+			p.ByHand = append(p.ByHand, namedPicks(p.ID, picks, rest[1:])...)
 			if err := provider.Save(*p); err != nil {
 				return err
 			}
@@ -1058,6 +1089,7 @@ func providerCmd(args []string) error {
 		ctx, cancel := context.WithTimeout(plugin.UserRefresh(context.Background()), 30*time.Second)
 		defer cancel()
 		before, had := p.ListedIDs()
+		ctx, keys := provider.CountKeysRead(ctx)
 		ms, dropped, taken, err := p.RefetchTaking(ctx)
 		if err != nil {
 			// a Remote magpie not connected to: what to check there
@@ -1071,6 +1103,9 @@ func providerCmd(args []string) error {
 			}
 		}
 		fmt.Println(said...)
+		if keys.Unread > 0 {
+			fmt.Println(amber.Render("!"), keysUnread(keys.Unread, keys.Keys, keys.Err))
+		}
 		if len(taken) > 0 {
 			fmt.Println(green.Render("+"), "newly listed, taken by its auto-include rules:", strings.Join(taken, ", "))
 		}
@@ -1273,6 +1308,10 @@ func showProviderAsking(p provider.Provider, ask bool) error {
 	kv("responses", p.Responses)
 	kv("anthropic", p.Anthropic)
 	kv("gemini", p.Gemini)
+	if p.Decide != p.Chat {
+		kv("decide", p.Decide)
+	}
+	kv("decisions", p.Decisions)
 	if p.Searches {
 		kv("search", "by itself"+muted.Render("  a client's web search goes to it as sent"))
 	}
@@ -1281,6 +1320,17 @@ func showProviderAsking(p provider.Provider, ask bool) error {
 	}
 	if p.PassesErrors() {
 		kv("errors", "pass"+muted.Render("  sent to the agent as the vendor sent them, asked once"))
+	}
+	if p.AsksWhole() {
+		kv("stream", "off"+muted.Render("  replies asked whole and streamed to the agent"))
+	} else if p.AsksStreamOnly() {
+		kv("stream", "only"+muted.Render("  non-streaming requests asked streamed and gathered into JSON"))
+	}
+	if len(p.OnlyAgents) > 0 {
+		kv("agents", strings.Join(p.OnlyAgents, ", ")+muted.Render("  no other agent may use it"))
+	}
+	if v := p.LimitRests(); v != provider.LimitRestBoth {
+		kv("limit-rest", v+muted.Render("  "+limitRestSaid(v)))
 	}
 	if p.MagpieUserAgent {
 		kv("user-agent", "magpie's"+muted.Render("  not the one the agent gave"))
@@ -1481,7 +1531,7 @@ func atAddress(p *provider.Provider, addr string) error {
 func applyPairs(p *provider.Provider, pairs []string) error {
 	workspace := ""
 	quotaEdits := map[string]quotaGroupEdit{}
-	compactionSet := false
+	compactionSet, decisionsSet := false, false
 	for _, kv := range pairs {
 		k, v, ok := strings.Cut(kv, "=")
 		if !ok {
@@ -1498,10 +1548,11 @@ func applyPairs(p *provider.Provider, pairs []string) error {
 			p.Vertex = &x
 			continue
 		}
-		if p.IsVertex() && slices.Contains([]string{"chat", "openai", "responses", "anthropic", "decide", "address"}, strings.ToLower(k)) {
+		if p.IsVertex() && slices.Contains([]string{"chat", "openai", "responses", "anthropic", "gemini", "decide", "decisions", "media.url", "address"}, strings.ToLower(k)) {
 			// asked only at the address its project and location make, so
-			// that its Google token goes nowhere else: one given here would
-			// be dropped without a word
+			// that its Google token goes nowhere else: one given here, any
+			// that Save clears for Vertex AI, would be dropped without a
+			// word (gaudimla, #11134)
 			return fmt.Errorf("%s is asked at its Google Cloud project's own address (project= and location= say where), or at url= with an API key", p.Name)
 		}
 		if len(k) > len("quota.") && strings.EqualFold(k[:len("quota.")], "quota.") {
@@ -1536,6 +1587,11 @@ func applyPairs(p *provider.Provider, pairs []string) error {
 			// a System One root (…/systemone is asked under it): the
 			// provider routes groups, its models any name (#647)
 			p.Decide = v
+		case "decisions":
+			// where OpenAI's Decisions API is asked with its key, apart
+			// from Chat's (#5749, #11134); empty is where Chat goes
+			p.Decisions = v
+			decisionsSet = strings.TrimSpace(v) != ""
 		case "workspace":
 			workspace = strings.TrimSpace(v)
 		case "project", "location", "credentials", "impersonate":
@@ -1595,7 +1651,10 @@ func applyPairs(p *provider.Provider, pairs []string) error {
 		case "catalog":
 			p.Catalog = v
 		case "models":
-			p.Models = splitIDs(v, nil)
+			if p.Models = splitIDs(v, nil); len(p.Models) == 0 {
+				p.DropAway()
+			}
+			p.ByHand = append(p.ByHand, p.Models...) // named here, listed or not
 		case "website":
 			p.Website = v
 		case "keys":
@@ -1784,21 +1843,25 @@ func applyPairs(p *provider.Provider, pairs []string) error {
 			}
 			p.PassErrors = on
 		case "stream":
-			// off: every reply asked whole, streamed to the agent by
-			// magpie, for a relay whose streams hang (Jacknam23118929 on
-			// X); on: asked streamed, the default
-			var off bool
+			// only: always ask upstream streamed and gather SSE into JSON
+			// for non-streaming requests (#10980, okerivy); off: every
+			// reply asked whole and streamed to the agent (Jacknam23118929
+			// on X); on/default: follow the request
+			var off, only bool
 			switch strings.ToLower(v) {
 			case "off", "whole", "no":
 				off = true
+			case "only", "stream-only", "always":
+				only = true
 			case "on", "default", "yes":
 			default:
-				return fmt.Errorf("stream=on|off, not %q", v)
+				return fmt.Errorf("stream=on|only|off, not %q", v)
 			}
-			if off && !p.TakesStreamOff() {
+			if (off || only) && !p.TakesStreamOff() {
 				return fmt.Errorf("%s isn't a provider with an API key; stream= is for one", p.Name)
 			}
 			p.StreamOff = off
+			p.StreamOnly = only
 		case "user-agent", "ua":
 			// agent, the default: a request goes with the User-Agent the
 			// agent that sent it gave (#1851); magpie: magpie's own. A
@@ -2019,6 +2082,11 @@ func applyPairs(p *provider.Provider, pairs []string) error {
 	}
 	if p.Socket != "" && p.Socket != provider.SocketOff && !p.TakesSocket() {
 		return fmt.Errorf("socket=%s: %s has no Responses API of its own to speak a WebSocket to; only ChatGPT or a provider with responses= and a key can", p.Socket, p.Name)
+	}
+	if decisionsSet && !p.TakesDecisions() {
+		// told now that the other pairs are in (url= can make it Azure's):
+		// a sign-in's Save drops it, and the rest are never asked there
+		return fmt.Errorf("decisions=: %s is asked for decisions at its own address; only a provider with an API key takes another, and not Azure, a plugin's or a Remote magpie", p.Name)
 	}
 	if p.NativeCompaction && !p.CarriesCompaction() {
 		if compactionSet {
@@ -2255,12 +2323,30 @@ func ago(t time.Time) string {
 	}
 }
 
-// refreshLive re-fetches the model list of every ready provider not
-// switched off; `magpie sync` calls it after the catalog download. A list
-// that changed says how, as `magpie provider <id> models` does.
-func refreshLive(ctx context.Context) {
+// keysUnread says how many of a provider's keys a fetch of its list didn't
+// read, and why: those keep the models they had (#9997).
+func keysUnread(n, of int, err error) string {
+	return fmt.Sprintf("%d of %d keys not read, which keep the models they had: %s", n, of, termsafe.Text(err.Error()))
+}
+
+// refreshLive is `magpie sync`: models.dev's catalog, then the model list
+// of every ready provider not switched off (provider.RefreshAll). A list
+// that changed says how, as `magpie provider <id> models` does, and one
+// that wasn't read says why; its provider keeps the list it had. A catalog
+// that wasn't read is its error, with the lists asked for all the same.
+func refreshLive(ctx context.Context) error {
+	lists, err := provider.RefreshAll(ctx)
+	if err == nil {
+		fmt.Println(green.Render("✓"), "catalog saved to", catalog.CachePath())
+	}
 	var names []string
-	for _, l := range provider.RefreshLists(ctx) {
+	for _, l := range lists {
+		if l.Unread > 0 {
+			fmt.Fprintf(os.Stderr, "%s %s: %s\n", amber.Render("!"), l.ID, keysUnread(l.Unread, l.Keys, l.Err))
+		} else if l.Err != nil {
+			fmt.Fprintf(os.Stderr, "%s %s: its list wasn't read: %v\n", amber.Render("!"), l.ID, termsafe.Text(l.Err.Error()))
+			continue
+		}
 		n := fmt.Sprint(l.Models)
 		if c := l.Change; c != nil && len(c.Added)+len(c.Removed) > 0 {
 			n += " · " + listChangeNote(c)
@@ -2270,6 +2356,10 @@ func refreshLive(ctx context.Context) {
 	if len(names) > 0 {
 		fmt.Println(green.Render("✓"), "model lists:", strings.Join(names, ", "))
 	}
+	if err != nil {
+		return fmt.Errorf("the models.dev catalog wasn't read: %w", err)
+	}
+	return nil
 }
 
 // keyNote says who the gateway takes any key from: this machine (in a
@@ -2602,10 +2692,11 @@ func keyLabel(k provider.KeyInfo) string {
 // accountCapCmd shows, or sets with a share or off, the usage cap of a
 // subscription's accounts: the share of each window one is used to at most
 // (provider.AccountCaps); with --window <name>, the share of that window
-// alone (provider.AccountWindowCaps); with --amount too, a fixed amount of
+// alone (provider.AccountWindowCaps), or pace and no-pace, whether it is
+// kept to its pace too (provider.AccountWindowPaces); with --amount too, a fixed amount of
 // that window's own unit, credits or requests (provider.AccountWindowAmounts).
 func accountCapCmd(rest []string) error {
-	usage := fmt.Errorf("magpie provider account-cap <id> [account [percent|off]]\n       magpie provider account-cap <id> <account> --window <name> [percent|none|default]\n       magpie provider account-cap <id> <account> --window <name> --amount <n|off>")
+	usage := fmt.Errorf("magpie provider account-cap <id> [account [percent|off]]\n       magpie provider account-cap <id> <account> --window <name> [percent|none|default|pace|no-pace]\n       magpie provider account-cap <id> <account> --window <name> --amount <n|off>")
 	window, windowSet := "", false
 	amount, amountSet := "", false
 	for i := 0; i < len(rest); i++ {
@@ -2655,7 +2746,14 @@ func accountCapCmd(rest []string) error {
 		}
 	}
 	if len(rest) > 2 {
-		if windowSet {
+		if pace, ok := parseWindowPace(rest[2]); ok {
+			if !windowSet {
+				return fmt.Errorf("a pace is kept window by window: name one with --window, e.g. --window weekly pace")
+			}
+			if err := provider.SetWindowPace(p.ID, rest[1], window, pace); err != nil {
+				return err
+			}
+		} else if windowSet {
 			cap, err := parseWindowCap(rest[2])
 			if err != nil {
 				return err
@@ -2696,7 +2794,7 @@ func accountCapCmd(rest []string) error {
 		caps := p.CapsOf(r)
 		if caps.All > 0 {
 			fmt.Printf("%s · capped at %s%% of each usage window\n", name, provider.FormatCap(caps.All))
-		} else if len(caps.Windows) > 0 || len(caps.Amounts) > 0 {
+		} else if len(caps.Windows) > 0 || len(caps.Amounts) > 0 || len(caps.Paces) > 0 {
 			fmt.Println(name, muted.Render("· no cap on its other windows: used to 100%"))
 		} else {
 			fmt.Println(name, muted.Render("· no cap: used to 100%"))
@@ -2710,6 +2808,9 @@ func accountCapCmd(rest []string) error {
 		}
 		for _, w := range slices.Sorted(maps.Keys(caps.Amounts)) {
 			fmt.Printf("  %s · capped at %s of its unit\n", w, strconv.FormatFloat(caps.Amounts[w], 'f', -1, 64))
+		}
+		for _, w := range slices.Sorted(maps.Keys(caps.Paces)) {
+			fmt.Printf("  %s · kept to its pace\n", w)
 		}
 	}
 	return nil
@@ -2729,6 +2830,18 @@ func parseWindowAmount(s string) (float64, error) {
 	return n, nil
 }
 
+// parseWindowPace reads whether a window is kept to its pace as the CLI
+// takes it; ok is false for any other value.
+func parseWindowPace(s string) (on, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "pace":
+		return true, true
+	case "no-pace":
+		return false, true
+	}
+	return false, false
+}
+
 // parseWindowCap reads a window's own share as the CLI takes it: "50",
 // "50%", "99.9", none (off, 100) for no cap on that window, default (-) to
 // follow the account's cap.
@@ -2741,7 +2854,7 @@ func parseWindowCap(s string) (float64, error) {
 	}
 	n, err := provider.ParseCap(s)
 	if err != nil {
-		return 0, fmt.Errorf("a window's cap is a share from %s to %s (percent), with one decimal place at most, none for no cap on it, or default to follow the account's cap, not %q", provider.FormatCap(provider.MinCap), provider.FormatCap(provider.MaxCap), s)
+		return 0, fmt.Errorf("a window's cap is a share from %s to %s (percent), with one decimal place at most, none for no cap on it, default to follow the account's cap, or pace or no-pace to keep it to its pace or not, not %q", provider.FormatCap(provider.MinCap), provider.FormatCap(provider.MaxCap), s)
 	}
 	return n, nil
 }
@@ -2845,8 +2958,8 @@ func accountWeightCmd(rest []string) error {
 	label := accountLabels(*p)
 	for _, r := range refs {
 		name := cmp.Or(label[r], r)
-		if w := p.AccountWeight(r); w > 1 {
-			fmt.Printf("%s · weight %d\n", name, w)
+		if w := p.AccountWeight(r); w != 1 {
+			fmt.Printf("%s · weight %s\n", name, provider.FormatWeight(w))
 		} else {
 			fmt.Println(name, muted.Render("· weight 1"))
 		}
@@ -3142,6 +3255,100 @@ func restCapCmd(rest []string) error {
 	return nil
 }
 
+// onlyAgentsCmd sets or shows the agents a provider is kept to
+// (provider.SetOnlyAgents).
+func onlyAgentsCmd(rest []string) error {
+	const usage = "magpie provider agents <id> [all|<agent>,…]"
+	if len(rest) < 1 || len(rest) > 1 && strings.HasPrefix(rest[1], "-") {
+		return errors.New(usage)
+	}
+	p, err := provider.Find(rest[0])
+	if err != nil {
+		return err
+	}
+	if len(rest) > 1 {
+		only, err := agentIDsOf(strings.Join(rest[1:], ","))
+		if err != nil {
+			return err
+		}
+		if err := provider.SetOnlyAgents(p.ID, only); err != nil {
+			return err
+		}
+		if p, err = provider.Find(p.ID); err != nil {
+			return err
+		}
+	}
+	if len(p.OnlyAgents) == 0 {
+		fmt.Println(green.Render("✓"), bold.Render(p.ID), muted.Render("every agent may use it"))
+		return nil
+	}
+	fmt.Println(green.Render("✓"), bold.Render(p.ID), strings.Join(p.OnlyAgents, ", "), muted.Render("no other agent may use it"))
+	return nil
+}
+
+// agentIDsOf is the agents named in a comma-separated list by their ids,
+// nil for "all" alone. One magpie doesn't know is refused: kept to a name
+// misspelled, a provider would serve nobody.
+func agentIDsOf(list string) ([]string, error) {
+	var out []string
+	all := false
+	for _, w := range strings.Split(list, ",") {
+		switch w = strings.TrimSpace(w); {
+		case w == "":
+		case strings.EqualFold(w, "all"):
+			all = true
+		case strings.EqualFold(w, gateway.OwnAgent):
+			out = append(out, gateway.OwnAgent)
+		default:
+			a, err := agent.Find(w)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, a.ID)
+		}
+	}
+	if all && len(out) > 0 {
+		return nil, errors.New("all, or the agents by name, not both")
+	}
+	if !all && len(out) == 0 {
+		return nil, errors.New("which agents? all for every one")
+	}
+	return out, nil
+}
+
+// limitRestCmd sets or shows what a provider's keys and accounts rest for
+// (provider.LimitRests).
+func limitRestCmd(rest []string) error {
+	if len(rest) < 1 || len(rest) > 2 {
+		return fmt.Errorf("magpie provider limit-rest <id> [both|quota|never]")
+	}
+	p, err := provider.Find(rest[0])
+	if err != nil {
+		return err
+	}
+	if len(rest) > 1 {
+		if err := provider.SetLimitRests(p.ID, strings.ToLower(rest[1])); err != nil {
+			return err
+		}
+		if p, err = provider.Find(p.ID); err != nil {
+			return err
+		}
+	}
+	fmt.Printf("%s · %s\n", p.Name, limitRestSaid(p.LimitRests()))
+	return nil
+}
+
+// limitRestSaid says what a provider's keys and accounts rest for.
+func limitRestSaid(v string) string {
+	switch v {
+	case provider.LimitRestQuota:
+		return "a key or account rests only once its quota is used up: rate limited with quota left, the next request asks it as usual"
+	case provider.LimitRestNever:
+		return "a key or account never rests for a limit: the next request asks it as usual"
+	}
+	return "a key or account rests when it is out of quota or rate limited (magpie's own)"
+}
+
 // limitRestCapCmd sets or shows the most a provider's keys and accounts
 // sit out for a limit, a time the vendor names included (#1421).
 func limitRestCapCmd(rest []string) error {
@@ -3279,6 +3486,23 @@ func editPicks(p provider.Provider, args []string) ([]string, error) {
 		return nil, fmt.Errorf("that leaves no model exposed · to serve none of %s's models: magpie provider models %s none; to keep them for routing groups alone: magpie provider listed %s no", p.Name, p.ID, p.ID)
 	}
 	return picks, nil
+}
+
+// namedPicks are the picks args names, for Provider.ByHand: every id of a
+// whole list, and each +id of a change. Those of them a ChatGPT or Copilot
+// account's list doesn't have are offered as typed (provider.Save), where
+// a pick kept from before is not once the list drops it.
+func namedPicks(pid string, picks, args []string) []string {
+	var out []string
+	for _, a := range args {
+		if len(a) > 1 && a[0] == '+' {
+			a = strings.TrimPrefix(a[1:], pid+"/")
+		}
+		if slices.Contains(picks, a) {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 // routingGroupsByModel records the groups routing to a provider's models

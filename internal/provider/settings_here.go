@@ -22,25 +22,25 @@ import (
 // field of Provider that is in neither it nor the fields that sync.
 var settingFields = []string{
 	// models
-	"ListOff", "Models", "Match", "NoModels", "BestInFamily", "FreeOnly", "PickedFrom", "Delisted", "DelistedAt",
-	"RefreshEvery", "AutoInclude", "Unlisted", "HiddenDrawers", "HiddenVideomakers", "HiddenAPIModels", "Contexts", "Family",
+	"ListOff", "Models", "Match", "NoModels", "BestInFamily", "FreeOnly", "PickedFrom", "Delisted", "DelistedAt", "ByHand",
+	"RefreshEvery", "AutoInclude", "Unlisted", "HiddenDrawers", "HiddenVideomakers", "HiddenAPIModels", "DecisionIDs", "Contexts", "Family",
 	"AccountModels", "AccountModelsAll", "AccountModelsSeen", "AccountAdded",
 	// on or off
 	"Off", "OffUntil",
 	// routing
-	"Fallback", "Routing", "Sink", "UseFirst", "NoStandIn", "Affinity", "AgentAccounts",
+	"Fallback", "Routing", "Sink", "UseFirst", "NoStandIn", "Affinity", "AgentAccounts", "OnlyAgents",
 	// limits and rests
-	"MaxConcurrency", "MaxAccounts", "AccountConcurrency", "AccountWeights", "QueueLimit", "QueueWait", "NoQueue",
-	"FirstToken", "MaxRPM", "MaxSessions", "MaxImages", "ImageSide", "QuotaRest", "QuotaResetAt", "RestCap", "LimitRestOff", "LimitRestCap", "RetryInPlaceOff", "RetryCount", "RetryCodes", "PassCodes",
-	"AccountCaps", "AccountCapsPermille", "AccountWindowCaps", "AccountWindowCapsPermille", "AccountWindowAmounts", "CapStop", "CapCareful", "KeySpendCaps",
+	"MaxConcurrency", "MaxAccounts", "AccountConcurrency", "AccountWeights", "AccountWeightTenths", "QueueLimit", "QueueWait", "NoQueue",
+	"FirstToken", "MaxRPM", "MaxSessions", "MaxImages", "ImageSide", "QuotaRest", "QuotaResetAt", "RestCap", "LimitRestOff", "RateRestOff", "LimitRestCap", "RetryInPlaceOff", "RetryCount", "RetryCodes", "PassCodes",
+	"AccountCaps", "AccountCapsPermille", "AccountWindowCaps", "AccountWindowCapsPermille", "AccountWindowAmounts", "AccountWindowPaces", "CapStop", "CapCareful", "KeySpendCaps",
 	"Budgets",
 	// prices and balances
 	"PriceRate", "CountFree", "Billing", "RateWindows", "KeyOwnBalances", "KeyPriceRates", "TopUpRate",
-	"RateReadHours", "KeyRateFactors", "EndpointPriceRates", "BalanceURL", "BalancePath", "BalanceMethod", "QuotaGroups", "NoBalanceProbe", "BalanceToken",
+	"RateReadHours", "KeyRateFactors", "EndpointPriceRates", "BalanceURL", "BalancePath", "BalanceMethod", "BalanceEvery", "QuotaGroups", "NoBalanceProbe", "BalanceToken",
 	"KeyBalanceAuth",
 	// requests
 	"Headers", "ExtraBody", "ReplyHeaders", "PassHeaders", "Searches", "CodexAsSent", "ImageFilesOff", "NativeFetch", "Flex",
-	"UpstreamProviders", "PromptAsWritten", "AdditionalTools", "AdditionalToolsOff", "PassErrors", "StreamOff", "Patience",
+	"UpstreamProviders", "PromptAsWritten", "AdditionalTools", "AdditionalToolsOff", "PassErrors", "StreamOff", "StreamOnly", "Patience",
 	"Socket", "NativeCompaction", "MagpieUserAgent", "PinUpstream", "Unredacted", "ReplayReasoning",
 	// the connection
 	"InsecureTLS", "HTTP1", "Resolve", "Proxy", "AccountProxies",

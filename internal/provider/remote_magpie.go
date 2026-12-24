@@ -85,6 +85,18 @@ const PricesHeader = "X-Magpie-Prices"
 // DecidersHeader asks a magpie's model list for its decision models too.
 const DecidersHeader = "X-Magpie-Deciders"
 
+// SelvesHeader names magpies by their catalog.Self, comma-separated. On
+// a model list it asks for, it is the magpie asking: the list it gets
+// leaves out what would lead back to it, a model it had from the asker
+// and a routing group whose every member goes back there (@eachg0 on X:
+// two magpies each the other's remote, and the found group of a model
+// both had held the asker's own one). On a request passed on to a remote
+// magpie it is every magpie the request has come through, this one
+// last: the remote passes over a member that goes back to one of them,
+// and a magpie that finds itself in it before the last answers 508
+// (the gateway's withCaller). Only a remote magpie is sent it.
+const SelvesHeader = "X-Magpie-Selves"
+
 // RemoteMagpiePreset is the preset's id.
 const RemoteMagpiePreset = "remote-magpie"
 
@@ -281,7 +293,7 @@ func (p Provider) customRoots() []string {
 	}
 	path := b.Path
 	for _, u := range []string{customCut("chat", p.Chat), customCut("responses", p.Responses), customCut("anthropic", p.Anthropic),
-		customCut("gemini", p.Gemini), customCut("decide", p.Decide), customCut("", p.MediaURL), customCut("", p.ModelsURL), customCut("", p.BalanceURL)} {
+		customCut("gemini", p.Gemini), customCut("decide", p.Decide), customCut("", p.Decisions), customCut("", p.MediaURL), customCut("", p.ModelsURL), customCut("", p.BalanceURL)} {
 		e, err := url.Parse(u)
 		if u == "" || err != nil || !strings.EqualFold(e.Scheme, b.Scheme) || !strings.EqualFold(hostPort(e), hostPort(b)) {
 			continue
@@ -349,6 +361,7 @@ func (p Provider) listHeaders() map[string]string {
 	h[PricesHeader] = "1"
 	h[DecidersHeader] = "1"
 	h[ServingHeader] = "1"
+	h[SelvesHeader] = catalog.Self()
 	return h
 }
 
@@ -390,13 +403,13 @@ func (p Provider) listHeadersAt(u string) map[string]string {
 	return h
 }
 
-// remotePrice is what a remote magpie's list said the model costs there,
-// if it said.
-func (p Provider) remotePrice(model string) (catalog.Price, bool) {
+// remotePrice is what a remote magpie's list said its model of the id own
+// costs there, if it said.
+func (p Provider) remotePrice(own string) (catalog.Price, bool) {
 	if !p.IsRemoteMagpie() {
 		return catalog.Price{}, false
 	}
-	for _, m := range p.liveByID(model) {
+	for _, m := range p.liveByOwnID(own) {
 		if m.Price != nil {
 			return *m.Price, true
 		}
@@ -407,7 +420,7 @@ func (p Provider) remotePrice(model string) (catalog.Price, bool) {
 // RemotePriced reports whether the model's list price is the one a remote
 // magpie's list gave, for the editor to say whose it is.
 func (p Provider) RemotePriced(model string) bool {
-	_, ok := p.remotePrice(model)
+	_, ok := p.remotePrice(p.OwnModelID(model))
 	return ok
 }
 

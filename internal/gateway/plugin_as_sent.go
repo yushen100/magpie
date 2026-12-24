@@ -144,7 +144,12 @@ func asSentQuery(raw string) string {
 func (s *Server) relayAsSent(w http.ResponseWriter, r *http.Request, p provider.Provider, proto provider.Protocol, model string, a *agentRequest, u *Usage) (status int, msg string, done bool) {
 	r = r.WithContext(provider.WithModel(r.Context(), p.ID, model))
 	upstream := provider.UpstreamNameAsIn(wiresOf(r.Context()), p.ID, model, p.SentIDAt(model, sentEffortIf(p, model, proto, a.body)))
-	body := rewriteModel(a.body, upstream)
+	body := heldBody(r, p, proto, upstream, a.body)
+	if proto == provider.Anthropic && keyHeldAt(r, p) != nil {
+		// as sent, but for an advisor the key may not use (advisor.go)
+		body = advisorTools(r, body, p, upstream, wiresOf(r.Context()), keyAllows(r, p))
+	}
+	body = rewriteModel(body, upstream)
 	r = r.WithContext(provider.WithSentName(r.Context(), p.ID, upstream))
 	path := upstreamPath(p, proto, model, upstream)
 	if q := asSentQuery(r.URL.RawQuery); q != "" {
@@ -199,7 +204,7 @@ func (s *Server) relayAsSent(w http.ResponseWriter, r *http.Request, p provider.
 	defer func() { u.add(sniff.usage()) }()
 	// a message_start that counts no prompt tells the request's estimate
 	// (start_usage.go)
-	fill := startFillFor(proto, sse, body)
+	fill := startFillFor(r, proto, sse, body)
 	buf := make([]byte, 32<<10)
 	var rerr error
 	for {

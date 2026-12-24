@@ -1,13 +1,18 @@
 package provider
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/yetone/magpie/internal/catalog"
+	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/settings"
 )
 
@@ -310,5 +315,325 @@ func TestModelIDAtAnAccount(t *testing.T) {
 	}
 	if got, want := SentNameOnIn(wires, "antigravity", "antigravity", "my-flash", ""), AntigravitySentID("flash-9", ""); got != want {
 		t.Errorf("flash-9 listed as my-flash, at no effort, goes out as %q; want the family's default %s", got, want)
+	}
+}
+
+// An id the vendor is asked for is priced as itself when a model's price
+// is read off it, even if the user lists another model by it: Grok Build's
+// fast variant listed by its model's id, a Factory Fast Mode model by its
+// base's, a Mythos by its Fable's, a model by the id of one listed by
+// another id in turn, or two each by the other's (a hand-edited file). Read
+// as the id the other model is listed by, it was priced as that model: the
+// wrong one, or round and round until the stack ran out, as Open Design's
+// -eco was (#8962, Lstions).
+func TestOwnIDPricedAsItself(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("XDG_CACHE_HOME", filepath.Join(home, ".cache"))
+	os.MkdirAll(filepath.Dir(catalog.CachePath()), 0o755)
+	os.WriteFile(catalog.CachePath(), []byte(`{
+	  "xai":{"id":"xai","models":{
+	    "grok-4.7":{"id":"grok-4.7","cost":{"input":2,"output":6}}}},
+	  "anthropic":{"id":"anthropic","models":{
+	    "claude-opus-5-5":{"id":"claude-opus-5-5","cost":{"input":4,"output":20}},
+	    "claude-opus-5":{"id":"claude-opus-5","cost":{"input":5,"output":25}},
+	    "claude-fable-5-2":{"id":"claude-fable-5-2","cost":{"input":8,"output":40}}}}}`), 0o644)
+	catalog.Reset()
+	t.Cleanup(catalog.Reset)
+	s := settings.Load()
+	s.ModelIDs = map[string]string{
+		"grok/grok-4.7":              "grok-4.7-build-fast",
+		"factory/claude-opus-5-5":    "claude-opus-5-5-fast",
+		"anthropic/claude-fable-5.2": "claude-mythos-5.2",
+		"chain/opus":                 "claude-opus-5-5",
+		"chain/claude-opus-5-5":      "claude-opus-5",
+		"swap/claude-opus-5-5":       "claude-opus-5",
+		"swap/claude-opus-5":         "claude-opus-5-5",
+	}
+	if err := settings.Save(s); err != nil {
+		t.Fatal(err)
+	}
+	type price struct {
+		model   string
+		in, out float64
+	}
+	for _, c := range []struct {
+		name string
+		p    Provider
+		want []price
+	}{
+		// twice grok-4.7's
+		{"grok", Provider{ID: "grok", Account: &Account{plugin: &plugin.Provider{ID: "grok"}}},
+			[]price{{"grok-4.7", 4, 12}, {"grok-4.7-build-fast", 4, 12}}},
+		// twice Opus 5.5's
+		{"factory", Provider{ID: "factory", Account: &Account{plugin: &plugin.Provider{ID: "factory"}}},
+			[]price{{"claude-opus-5-5", 8, 40}, {"claude-opus-5-5-fast", 8, 40}}},
+		// Fable 5.2's
+		{"mythos", Provider{ID: "anthropic", Name: "Claude"},
+			[]price{{"claude-fable-5.2", 8, 40}, {"claude-mythos-5.2", 8, 40}}},
+		{"chain", Provider{ID: "chain", Chat: "https://chain.example.invalid/v1"},
+			[]price{{"opus", 4, 20}, {"claude-opus-5-5", 5, 25}}},
+		{"swap", Provider{ID: "swap", Chat: "https://swap.example.invalid/v1"},
+			[]price{{"claude-opus-5-5", 5, 25}, {"claude-opus-5", 4, 20}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if !onSmallStack(t) {
+				return
+			}
+			for _, w := range c.want {
+				if pr, ok := c.p.ListPrice(w.model); !ok || pr.Input != w.in || pr.Output != w.out {
+					t.Errorf("%s ListPrice(%q) = %+v, %v; want $%v/$%v", c.p.ID, w.model, pr, ok, w.in, w.out)
+				}
+			}
+		})
+	}
+}
+
+// A price is a model's own after one rename by the user and one by the
+// vendor's rules (a fast variant its model's, -eco its flash's, a Mythos
+// its Fable's), whatever each is listed by: every pair of the ids below
+// listed one by the other, a whole circle of them at a time, on every
+// provider that renames a model to price it and one that doesn't. A table
+// that led back to where it came from ends too. The five loops of #8962
+// (TestOwnIDPricedAsItself, TestOpenDesignEcoListedAsFlashPriced) are some
+// of these.
+func TestPriceNeverGoesRound(t *testing.T) {
+	if !onSmallStack(t) {
+		return
+	}
+	claudeHome(t)
+	os.MkdirAll(filepath.Dir(catalog.CachePath()), 0o755)
+	os.WriteFile(catalog.CachePath(), []byte(`{
+	  "xai":{"id":"xai","models":{
+	    "grok-4.7":{"id":"grok-4.7","cost":{"input":2,"output":6}}}},
+	  "deepseek":{"id":"deepseek","models":{
+	    "deepseek-v4.1-flash":{"id":"deepseek-v4.1-flash","cost":{"input":0.15,"output":0.6}}}},
+	  "openai":{"id":"openai","models":{
+	    "gpt-5.5":{"id":"gpt-5.5","cost":{"input":3,"output":18}}}},
+	  "anthropic":{"id":"anthropic","models":{
+	    "claude-opus-5-5":{"id":"claude-opus-5-5","cost":{"input":4,"output":20}},
+	    "claude-fable-5-2":{"id":"claude-fable-5-2","cost":{"input":8,"output":40}}}}}`), 0o644)
+	catalog.Reset()
+	t.Cleanup(catalog.Reset)
+	at := func(id string) Provider {
+		return Provider{ID: id, Account: &Account{plugin: &plugin.Provider{ID: id}}}
+	}
+	ps := []Provider{at("opendesign"), at("grok"), at("factory"), at("cursor"), at("copilot"), at("kiro"),
+		{ID: "anthropic", Name: "Claude"}, {ID: "relay", Chat: "https://relay.example.invalid/v1"}}
+	ids := []string{"deepseek-v4.1-flash-eco", "deepseek-v4.1-flash", "grok-4.7-build-fast", "grok-4.7",
+		"claude-opus-5-5-fast", "claude-opus-5-5", "gpt-5.5-fast", "gpt-5.5", "claude-mythos-5.2", "claude-fable-5.2"}
+	type found struct {
+		pr catalog.Price
+		ok bool
+	}
+	unnamed := map[string]found{}
+	priced := 0
+	for _, p := range ps {
+		for _, id := range ids {
+			pr, ok := p.ListPrice(id)
+			unnamed[p.ID+"/"+id] = found{pr, ok}
+			if ok {
+				priced++
+			}
+		}
+	}
+	if priced < len(ps)*4 {
+		t.Fatalf("%d of %d priced by their own ids: the test compares nothing", priced, len(ps)*len(ids))
+	}
+	check := func(what string, by int) {
+		t.Helper()
+		s := settings.Load()
+		s.ModelIDs = map[string]string{}
+		for _, p := range ps {
+			for i, id := range ids {
+				if by != 0 {
+					s.ModelIDs[p.ID+"/"+id] = ids[(i+by)%len(ids)]
+				}
+			}
+		}
+		if err := settings.Save(s); err != nil {
+			t.Fatal(err)
+		}
+		for _, p := range ps {
+			for i, id := range ids {
+				own := ids[(i+by)%len(ids)]
+				want := unnamed[p.ID+"/"+own]
+				if !want.ok {
+					// the id it is listed by is what is left to go by
+					want = unnamed[p.ID+"/"+id]
+				}
+				if pr, ok := p.ListPrice(id); ok != want.ok || !reflect.DeepEqual(pr, want.pr) {
+					t.Errorf("%s: %s %s, %s's id here: %+v, %v; want %+v, %v", what, p.ID, id, own, pr, ok, want.pr, want.ok)
+				}
+				if pr, listed, _ := p.Pricer().Prices(s, id); want.ok && (!listed || pr.Input != want.pr.Input) {
+					t.Errorf("%s: %s %s, %s's id here, on the Providers page: %+v, %v; want %+v", what, p.ID, id, own, pr, listed, want.pr)
+				}
+			}
+		}
+	}
+	for by := 1; by < len(ids); by++ {
+		check(fmt.Sprintf("each listed by the id %d before", by), by)
+	}
+	// a table with a circle in it
+	openDesignSame["deepseek-v4.1-flash"] = "deepseek-v4.1-flash-eco"
+	t.Cleanup(func() { delete(openDesignSame, "deepseek-v4.1-flash") })
+	for by := 0; by < len(ids); by++ {
+		check(fmt.Sprintf("a table's circle, each listed by the id %d before", by), by)
+	}
+}
+
+// What a vendor's own list says of a model's price (a remote magpie's,
+// Copilot's, Kilo's and Cline's free marks, a plugin's price or free mark, a
+// new-api relay's price page) and the hours it bills double in are read by
+// the id the vendor is asked for, one step from the id the user lists the
+// model by and never two: with m-a listed as opus and m-b as m-a, opus
+// costs what m-a does and m-a what m-b does, and m-a has no price where the
+// list gives m-b none, not m-a's (the class of #8962). A price the user set
+// for the id they list it by still wins.
+func TestOwnIDPricedFromTheVendorsList(t *testing.T) {
+	claudeHome(t)
+	t.Setenv("MAGPIE_BUN", "")
+	catalog.Reset()
+	t.Cleanup(catalog.Reset)
+	write := func(name string, v any) {
+		t.Helper()
+		b, _ := json.Marshal(v)
+		os.MkdirAll(settings.Dir(), 0o700)
+		if err := os.WriteFile(filepath.Join(settings.Dir(), name), b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// what a plugin lists, not a fetched list
+	var specs, plugins = []map[string]any{}, []plugin.Provider{}
+	auth := map[string]any{}
+	for id, list := range map[string]string{
+		"acme":   `[{"id": "m-a", "cost": {"input": 1, "output": 2}}, {"id": "m-b", "cost": {"input": 3, "output": 4}}]`,
+		"half":   `[{"id": "m-a", "cost": {"input": 1, "output": 2}}, {"id": "m-b"}]`,
+		"gratis": `[{"id": "m-a", "free": true}, {"id": "m-b"}]`,
+		// m-a is gone from the list since the user listed it as opus
+		"gone":     `[{"id": "m-b", "cost": {"input": 3, "output": 4}}]`,
+		"gonefree": `[{"id": "m-b", "free": true}]`,
+	} {
+		spec := "opencode-" + id + "-auth"
+		specs = append(specs, map[string]any{"spec": spec})
+		auth[id] = map[string]any{"type": "api", "key": id + "-key-1234"}
+		plugins = append(plugins, plugin.Provider{ID: id, Spec: spec, Name: id,
+			Methods:  []plugin.Method{{Type: "api", Label: "API key"}},
+			Accounts: []plugin.Account{{Key: id, Type: "api"}},
+			Models:   listedModels(t, list)})
+	}
+	write("plugins.json", map[string]any{"plugins": specs})
+	write("plugin-auth.json", auth)
+	plugin.UseCached(plugins)
+	t.Cleanup(func() { plugin.UseCached(nil) })
+
+	type want struct {
+		in, out float64
+		ok      bool
+	}
+	a, b, none, free := want{1, 2, true}, want{3, 4, true}, want{}, want{0, 0, true}
+	priced := []catalog.Model{{ID: "m-a", Price: &catalog.Price{Input: 1, Output: 2}}, {ID: "m-b", Price: &catalog.Price{Input: 3, Output: 4}}}
+	halfPriced := []catalog.Model{priced[0], {ID: "m-b"}}
+	freeA, freeB := []catalog.Model{{ID: "m-a", Free: true}, {ID: "m-b"}}, []catalog.Model{{ID: "m-a"}, {ID: "m-b", Free: true}}
+	cases := []struct {
+		p        Provider
+		list     []catalog.Model
+		opus, ma want
+	}{
+		{Provider{ID: "office", Preset: RemoteMagpiePreset, Chat: "http://127.0.0.1:1/v1"}, priced, a, b},
+		{Provider{ID: "lab", Preset: RemoteMagpiePreset, Chat: "http://127.0.0.1:2/v1"}, halfPriced, a, none},
+		{Provider{ID: "copilot", Account: &Account{Agent: "copilot"}}, priced, a, b},
+		{Provider{ID: "kilo", Preset: "kilo", Chat: "https://api.kilo.ai/api/gateway"}, freeA, free, none},
+		{Provider{ID: "kilo-b", Preset: "kilo", Chat: "https://api.kilo.ai/api/gateway"}, freeB, none, free},
+		{Provider{ID: "cline", Preset: "clinepass", Chat: "https://api.cline.bot/api/v1"}, freeA, free, none},
+		{Provider{ID: "cline-b", Preset: "clinepass", Chat: "https://api.cline.bot/api/v1"}, freeB, none, free},
+		{findProvider(t, "acme"), nil, a, b},
+		{findProvider(t, "half"), nil, a, none},
+		{findProvider(t, "gratis"), nil, free, none},
+		{findProvider(t, "gone"), nil, none, b},
+		{findProvider(t, "gonefree"), nil, none, free},
+	}
+	s := settings.Load()
+	s.ModelIDs = map[string]string{}
+	for _, c := range cases {
+		s.ModelIDs[c.p.ID+"/opus"], s.ModelIDs[c.p.ID+"/m-a"] = "m-a", "m-b"
+		if c.list == nil {
+			continue
+		}
+		if err := catalog.SaveLive(c.p.ID, c.p.Chat, c.list); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := settings.Save(s); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range cases {
+		for model, w := range map[string]want{"opus": c.opus, "m-a": c.ma} {
+			if pr, ok := c.p.ListPrice(model); ok != w.ok || pr.Input != w.in || pr.Output != w.out {
+				t.Errorf("%s: %s, listed for %s: $%v/$%v, %v; want %+v", c.p.ID, model, c.p.OwnModelID(model), pr.Input, pr.Output, ok, w)
+			}
+		}
+		if got := c.p.RemotePriced("opus"); got != c.p.IsRemoteMagpie() {
+			t.Errorf("%s: opus priced by a remote magpie: %v", c.p.ID, got)
+		}
+	}
+
+	// the user's own price for the id they list a model by, before what the
+	// list says of its own id; one for m-a is m-b's, listed so, not opus's
+	s = settings.Load()
+	s.ModelPrices = map[string]settings.ModelPrice{}
+	for _, c := range cases {
+		s.ModelPrices[c.p.ID+"/m-a"] = settings.StatedPrice(catalog.Price{Input: 7, Output: 9})
+	}
+	if err := settings.Save(s); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range cases {
+		if pr, ok := priceOf(s, c.p, true, "m-a", time.Time{}); !ok || pr.Input != 7 || pr.Output != 9 {
+			t.Errorf("%s: m-a, the user's $7/$9: %+v, %v", c.p.ID, pr, ok)
+		}
+		if pr, ok := priceOf(s, c.p, true, "opus", time.Time{}); ok != c.opus.ok || pr.Input != c.opus.in || pr.Output != c.opus.out {
+			t.Errorf("%s: opus, with a price set for m-a: %+v, %v; want %+v", c.p.ID, pr, ok, c.opus)
+		}
+	}
+
+	// a new-api relay's own price page, times what the key is billed at
+	relay := Provider{ID: "relay", Chat: "https://relay.example.invalid/v1", relayPriced: true, relayRate: 0.5}
+	relayPrices.Lock()
+	relayPricesLocked()["relay"] = relayPriceRead{Models: map[string]relayModelPrice{"m-a": {In: 1, Out: 2}, "m-b": {In: 3, Out: 4}}}
+	relayPrices.Unlock()
+	t.Cleanup(func() { relayPrices.Lock(); delete(relayPrices.m, "relay"); relayPrices.Unlock() })
+	s.ModelIDs["relay/opus"], s.ModelIDs["relay/m-a"] = "m-a", "m-b"
+	if err := settings.Save(s); err != nil {
+		t.Fatal(err)
+	}
+	for model, in := range map[string]float64{"opus": 0.5, "m-a": 1.5} {
+		if pr, ok := priceOf(s, relay, true, model, time.Time{}); !ok || pr.Input != in {
+			t.Errorf("relay: %s: $%v in, %v; want $%v", model, pr.Input, ok, in)
+		}
+	}
+
+	// the hours a model is billed double in: Command Code's V4.1 Flash has
+	// them, its -fast none; WorkBuddy's plan has them for its V4 Pro
+	cc := Provider{ID: "cc", Chat: "https://api.commandcode.ai/provider/v1"}
+	wb := Provider{ID: "workbuddy", Preset: "workbuddy"}
+	s.ModelIDs["cc/flash"], s.ModelIDs["cc/deepseek-v4.1-flash"] = "deepseek-v4.1-flash", "deepseek-v4.1-flash-turbo"
+	s.ModelIDs["workbuddy/pro"], s.ModelIDs["workbuddy/deepseek-v4-pro"] = "deepseek-v4-pro", "glm-5.3"
+	if err := settings.Save(s); err != nil {
+		t.Fatal(err)
+	}
+	if k := cc.PeakOf("flash"); k != catalog.PeakWeekdays {
+		t.Errorf("deepseek-v4.1-flash listed as flash is billed by the hours %q", k)
+	}
+	if k := cc.PeakOf("deepseek-v4.1-flash"); k != "" {
+		t.Errorf("a model of one price listed as deepseek-v4.1-flash is billed by the hours %q", k)
+	}
+	if k := wb.CreditPeakOf("pro"); k != catalog.PeakWeekdays {
+		t.Errorf("deepseek-v4-pro listed as pro is counted by the hours %q", k)
+	}
+	if k := wb.CreditPeakOf("deepseek-v4-pro"); k != "" {
+		t.Errorf("glm-5.3 listed as deepseek-v4-pro is counted by the hours %q", k)
 	}
 }

@@ -41,6 +41,7 @@ type lastWindow struct {
 	// pools ("Claude & GPT"), so one is kept and read back as it was told
 	Models    []string `json:"models,omitempty"`
 	NotModels []string `json:"notModels,omitempty"`
+	Part      float64  `json:"part,omitempty"` // QuotaWindow.part
 }
 
 func lastQuotasPath() string { return filepath.Join(filepath.Dir(Path()), "quotas.json") }
@@ -95,7 +96,7 @@ func keepLast(q SubscriptionQuota, user string) SubscriptionQuota {
 			if w.matches != nil && w.models == nil && w.notModels == nil {
 				return q // a pool that can't be written down isn't kept
 			}
-			e.Spans = append(e.Spans, lastWindow{w.Span, w.Model, w.Aside, w.models, w.notModels})
+			e.Spans = append(e.Spans, lastWindow{w.Span, w.Model, w.Aside, w.models, w.notModels, w.part})
 		}
 		e.Q.Error = ""
 		e.Q.AsOf = nil
@@ -161,7 +162,7 @@ func hadReading(provider, user string) bool {
 // holdUnasked fails inside the vendor's HTTP call, so its error carries
 // errNotAsked wrapped: "Get \"https://…\": not read yet: …".
 func readDeferred(err string) bool {
-	for _, e := range []error{errNotAsked, errClaudeNotAsked, errClaudeSaved, errLeftAlone, errAgyNotAsked, errAgyTUINotAsked} {
+	for _, e := range []error{errNotAsked, errClaudeNotAsked, errClaudeSaved, errLeftAlone, errAgyNotAsked, errAgyTUINotAsked, errBalanceNotDue} {
 		if strings.Contains(err, e.Error()) {
 			return true
 		}
@@ -217,7 +218,7 @@ func (c *lastQuotasT) reported(key string) (SubscriptionQuota, bool) {
 	for i := range out.Windows {
 		if i < len(e.Spans) {
 			sp := e.Spans[i]
-			out.Windows[i].Span, out.Windows[i].Model, out.Windows[i].Aside = sp.Span, sp.Model, sp.Aside
+			out.Windows[i].Span, out.Windows[i].Model, out.Windows[i].Aside, out.Windows[i].part = sp.Span, sp.Model, sp.Aside, sp.Part
 			out.Windows[i].matches, out.Windows[i].models, out.Windows[i].notModels = windowMatches(sp.Models, sp.NotModels)
 		}
 	}
@@ -233,12 +234,20 @@ func (c *lastQuotasT) reported(key string) (SubscriptionQuota, bool) {
 // reading came back and put another first, taking conversations off the
 // account that had them cached (vincentzhang on Discord).
 func lastAllowances(agent string) map[string]Allowance {
+	now := time.Now()
+	out := map[string]Allowance{}
+	if kept := keptForRouting(agent); kept != nil {
+		for user, q := range kept {
+			if a, ok := routedAllowance(agent, user, q, now); ok {
+				out[user] = a
+			}
+		}
+		return out
+	}
 	logins, ok := usageLogins(agent)
 	if !ok {
 		return nil
 	}
-	now := time.Now()
-	out := map[string]Allowance{}
 	c := &lastQuotas
 	c.Lock()
 	defer c.Unlock()

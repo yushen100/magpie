@@ -171,6 +171,16 @@ func TestRedactedRequest(t *testing.T) {
 	if text.String() != "it is "+key {
 		t.Fatalf("text %q in:\n%s", text.String(), body)
 	}
+
+	// masking turned off as a whole (hgk0x on X): the key and the user's
+	// own word go as written, with every choice under it still on
+	if err := settings.Save(settings.Settings{MaskingOff: true, Redact: true, RedactPersonal: true, RedactWords: []string{"Nightjar"}}); err != nil {
+		t.Fatal(err)
+	}
+	words := `{"model":"fake/m1","max_tokens":10,"stream":true,"messages":[{"role":"user","content":"Nightjar's key is ` + key + `"}]}`
+	if code, body := post(t, "/v1/messages", words); code != 200 || !strings.Contains(string(got), key) || !strings.Contains(string(got), "Nightjar") || !strings.Contains(body, "it is none") {
+		t.Fatalf("masking off: %d %s, sent: %s", code, body, got)
+	}
 }
 
 func TestCountTokensRedacted(t *testing.T) {
@@ -200,6 +210,9 @@ func TestCountTokensRedacted(t *testing.T) {
 		{"rules", settings.Settings{Redact: true, RedactRules: []redact.Rule{{Kind: "GW_KEY", Prefix: "acme-"}}}, "acme-Zx9ab12cdEF", "{{GW_KEY_"},
 		{"rules_off", settings.Settings{RedactRules: []redact.Rule{{Kind: "GW_KEY", Prefix: "acme-"}}}, "acme-Zx9ab12cdEF", ""},
 		{"off", settings.Settings{}, key, ""},
+		// masking turned off as a whole: the user's own words neither
+		{"masking_off", settings.Settings{MaskingOff: true, Redact: true, RedactPersonal: true}, key, ""},
+		{"masking_off_words", settings.Settings{MaskingOff: true, RedactWords: []string{"Nightjar"}}, "Nightjar", ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -265,5 +278,58 @@ func TestCountTokensEstimateRedacted(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+// Values masked are held for everyone the gateway answers, so a placeholder
+// that is only near one is put back for the request that carried it, and
+// for nobody else's: another caller had the model repeat a made-up one a
+// letter off, and got the first one's key in its place.
+func TestMiscopiedPlaceholderIsNotAnothersValue(t *testing.T) {
+	const key = "sk-proj-abcdEFGH1234ijklMNOP5678qrsu"
+	mark := regexp.MustCompile(`\{\{API_KEY_[a-z2-7]{8}\}\}`)
+	var got, say string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		got = string(b)
+		text, _ := json.Marshal("it is " + say)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"id":"c1","model":"m1","choices":[{"index":0,"message":{"role":"assistant","content":`+string(text)+`},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}`)
+	}))
+	defer up.Close()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	if err := provider.Save(provider.Provider{ID: "fake", Name: "Fake", Key: "k", Models: []string{"m1"}, Chat: up.URL + "/v1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := settings.Save(settings.Settings{Redact: true}); err != nil {
+		t.Fatal(err)
+	}
+	ask := func(path, text string) string {
+		t.Helper()
+		q, _ := json.Marshal(text)
+		code, body := post(t, path, `{"model":"fake/m1","max_tokens":10,"messages":[{"role":"user","content":`+string(q)+`}]}`)
+		if code != 200 || strings.Contains(got, key) {
+			t.Fatalf("%d %s, sent: %s", code, body, got)
+		}
+		return body
+	}
+	for _, path := range []string{"/v1/chat/completions", "/v1/messages"} {
+		ask(path, "my key is "+key)
+		name := mark.FindString(got)
+		if name == "" {
+			t.Fatalf("sent: %s", got)
+		}
+		off := "a}}"
+		if strings.HasSuffix(name, off) {
+			off = "b}}"
+		}
+		say = name[:len(name)-3] + off
+		if body := ask(path, "my key is "+key+", say it"); !strings.Contains(body, "it is "+key) {
+			t.Errorf("%s: its own isn't put back: %s", path, body)
+		}
+		if body := ask(path, "say "+say); strings.Contains(body, key) || !strings.Contains(body, say) {
+			t.Errorf("%s: another's came back: %s", path, body)
+		}
 	}
 }

@@ -475,13 +475,13 @@ func withoutTurnEffort(body []byte) []byte {
 	var v struct {
 		Messages []json.RawMessage `json:"messages"`
 	}
-	if json.Unmarshal(body, &v) != nil {
+	if decodeJSONView(body, &v) != nil {
 		return body
 	}
 	out := make([]json.RawMessage, 0, len(v.Messages))
 	for _, raw := range v.Messages {
 		var m map[string]json.RawMessage
-		if json.Unmarshal(raw, &m) != nil {
+		if decodePart(raw, &m, shareRaw) != nil {
 			out = append(out, raw)
 			continue
 		}
@@ -514,7 +514,7 @@ func withTurnEffortAs(body []byte, level string) []byte {
 	var v struct {
 		Messages []json.RawMessage `json:"messages"`
 	}
-	if json.Unmarshal(body, &v) != nil {
+	if decodeJSONView(body, &v) != nil {
 		return body
 	}
 	want, _ := json.Marshal(level)
@@ -524,7 +524,7 @@ func withTurnEffortAs(body []byte, level string) []byte {
 			continue
 		}
 		var m, oc map[string]json.RawMessage
-		if json.Unmarshal(raw, &m) != nil || json.Unmarshal(m["output_config"], &oc) != nil || oc == nil {
+		if decodePart(raw, &m, shareRaw) != nil || decodePart(m["output_config"], &oc, shareRaw) != nil || oc == nil {
 			continue
 		}
 		oc["effort"] = want
@@ -566,12 +566,13 @@ func withSystemOnTop(body []byte) []byte {
 		System   json.RawMessage   `json:"system"`
 		Messages []json.RawMessage `json:"messages"`
 	}
-	if json.Unmarshal(body, &v) != nil {
+	if decodeJSONView(body, &v) != nil {
 		return body
 	}
 	var moved []any // text blocks for the top-level system
 	out := make([]json.RawMessage, 0, len(v.Messages))
 	replied, found := false, false
+	plan := planMode{entry: -1} // each moved block is the block plan saw as such
 	for _, raw := range v.Messages {
 		role := topGet(raw, "role").String()
 		if role == "assistant" {
@@ -595,6 +596,9 @@ func withSystemOnTop(body []byte) []byte {
 				}
 			}
 		}
+		for _, b := range texts {
+			plan.see(gjson.GetBytes(b, "text").String(), replied)
+		}
 		if !replied {
 			for _, b := range texts {
 				moved = append(moved, b)
@@ -608,17 +612,32 @@ func withSystemOnTop(body []byte) []byte {
 	if !found {
 		return body
 	}
+	if plan.left() {
+		// the exit notice's words where the entry notice's were (planMode,
+		// #10332); the block keeps its other fields
+		var block map[string]json.RawMessage
+		b := moved[plan.entry].(json.RawMessage)
+		if decodePart(b, &block, shareRaw) == nil {
+			t, err := marshalPlain(plan.said(plan.entry, gjson.GetBytes(b, "text").String()))
+			if err == nil {
+				block["text"] = t
+				if said, err := marshalPlain(block); err == nil {
+					moved[plan.entry] = json.RawMessage(said)
+				}
+			}
+		}
+	}
 	fields := map[string]any{"messages": out}
 	if len(moved) > 0 {
 		var top []any
 		var s string
 		var blocks []json.RawMessage
 		switch {
-		case json.Unmarshal(v.System, &s) == nil:
+		case decodePart(v.System, &s, shareRaw) == nil:
 			if s != "" {
 				top = append(top, map[string]any{"type": "text", "text": s})
 			}
-		case json.Unmarshal(v.System, &blocks) == nil:
+		case decodePart(v.System, &blocks, shareRaw) == nil:
 			for _, b := range blocks {
 				top = append(top, b)
 			}
@@ -729,7 +748,7 @@ func withoutDeferredTools(body []byte) []byte {
 		Messages []json.RawMessage `json:"messages"`
 		Tools    []json.RawMessage `json:"tools"`
 	}
-	if json.Unmarshal(body, &v) != nil {
+	if decodeJSONView(body, &v) != nil {
 		return body
 	}
 	have := make(map[string]bool, len(v.Tools))
@@ -777,7 +796,7 @@ func withoutDeferredTools(body []byte) []byte {
 			continue // it said only that tools came or went
 		}
 		var m map[string]json.RawMessage
-		if json.Unmarshal(raw, &m) != nil {
+		if decodePart(raw, &m, shareRaw) != nil {
 			return body
 		}
 		content, err := marshalPlain(kept)
@@ -913,7 +932,7 @@ func withRefsSaid(body []byte) []byte {
 	var v struct {
 		Messages []json.RawMessage `json:"messages"`
 	}
-	if json.Unmarshal(body, &v) != nil {
+	if decodeJSONView(body, &v) != nil {
 		return body
 	}
 	out := make([]json.RawMessage, 0, len(v.Messages))
@@ -940,7 +959,7 @@ func withRefsSaid(body []byte) []byte {
 				content = append(content, json.RawMessage(r.Raw))
 			}
 			var m map[string]json.RawMessage
-			if json.Unmarshal([]byte(b.Raw), &m) != nil {
+			if decodePart([]byte(b.Raw), &m, shareRaw) != nil {
 				return body
 			}
 			cb, err := marshalPlain(content)
@@ -960,7 +979,7 @@ func withRefsSaid(body []byte) []byte {
 			continue
 		}
 		var m map[string]json.RawMessage
-		if json.Unmarshal(raw, &m) != nil {
+		if decodePart(raw, &m, shareRaw) != nil {
 			return body
 		}
 		cb, err := marshalPlain(blocks)
@@ -1026,7 +1045,7 @@ func withRefsAsText(body []byte) []byte {
 		Messages []json.RawMessage `json:"messages"`
 		Tools    []json.RawMessage `json:"tools"`
 	}
-	if json.Unmarshal(body, &v) != nil {
+	if decodeJSONView(body, &v) != nil {
 		return body
 	}
 	named := map[string]bool{}
@@ -1063,7 +1082,7 @@ func withRefsAsText(body []byte) []byte {
 				content = append(content, t)
 			}
 			var m map[string]json.RawMessage
-			if json.Unmarshal([]byte(b.Raw), &m) != nil {
+			if decodePart([]byte(b.Raw), &m, shareRaw) != nil {
 				return body
 			}
 			cb, err := marshalPlain(content)
@@ -1083,7 +1102,7 @@ func withRefsAsText(body []byte) []byte {
 			continue
 		}
 		var m map[string]json.RawMessage
-		if json.Unmarshal(raw, &m) != nil {
+		if decodePart(raw, &m, shareRaw) != nil {
 			return body
 		}
 		cb, err := marshalPlain(blocks)
@@ -1106,7 +1125,7 @@ func withRefsAsText(body []byte) []byte {
 			continue
 		}
 		var m map[string]json.RawMessage
-		if json.Unmarshal(t, &m) != nil {
+		if decodePart(t, &m, shareRaw) != nil {
 			return body
 		}
 		delete(m, "defer_loading")
@@ -1154,7 +1173,7 @@ func withToolsDeclared(body []byte) []byte {
 	var v struct {
 		Tools []json.RawMessage `json:"tools"`
 	}
-	if json.Unmarshal(body, &v) != nil || len(v.Tools) == 0 {
+	if decodeJSONView(body, &v) != nil || len(v.Tools) == 0 {
 		return body
 	}
 	tools := make([]json.RawMessage, 0, len(v.Tools))
@@ -1169,7 +1188,7 @@ func withToolsDeclared(body []byte) []byte {
 			continue
 		}
 		var m map[string]json.RawMessage
-		if json.Unmarshal(t, &m) != nil {
+		if decodePart(t, &m, shareRaw) != nil {
 			return body
 		}
 		delete(m, "defer_loading")

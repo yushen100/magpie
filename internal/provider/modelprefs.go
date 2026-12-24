@@ -658,6 +658,9 @@ type ModelPref struct {
 	// Tier is the model's own speed, as SetModelTier: "" usual, "priority"
 	// or "ultrafast".
 	Tier *string `json:"tier,omitempty"`
+	// Note is the model's own one-line note, as SetModelNote: shown in
+	// Claude Desktop's model menu only.
+	Note *string `json:"note,omitempty"`
 	// Override is the reasoning levels the model takes, in place of its
 	// vendor's list's (#8107), as `magpie model spec --reasoning-override`
 	// takes them: none gives the vendor's back
@@ -745,6 +748,12 @@ func SetModelPrefs(pid string, prefs map[string]ModelPref) error {
 			// its requests
 			if m.System != nil {
 				if _, err := setModelSystemPrompt(ref, *m.System); err != nil {
+					return err
+				}
+			}
+			// nor is its note, which only the gateway's model list reads
+			if m.Note != nil {
+				if _, err := setModelNote(ref, *m.Note); err != nil {
 					return err
 				}
 			}
@@ -1063,6 +1072,17 @@ func (e Entry) labelParts() (name, by string, said bool) {
 		}
 	}
 	return name, by, e.Default != "" && strings.Contains(strings.ToLower(name), strings.ToLower(by))
+}
+
+// ProviderLabel is the provider's name as Label writes it after the
+// model's, for a list that shows the two apart (the chat page's picker):
+// "" for a routing group, and for a name of the user's own that carries it
+// already.
+func (e Entry) ProviderLabel() string {
+	if _, by, said := e.labelParts(); !said && e.Group == "" {
+		return by
+	}
+	return ""
 }
 
 // upstream is the provider a Remote magpie's model is served by there,

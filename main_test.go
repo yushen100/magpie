@@ -4,7 +4,16 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/yetone/magpie/internal/testenv"
 )
+
+// The tests run the go command, whose module and build caches are in the
+// user's home, so the home stays and only the network is held.
+func TestMain(m *testing.M) {
+	testenv.Offline()
+	os.Exit(m.Run())
+}
 
 // moejs compiles Intl's CLDR, Unicode, ICU and V8 material into every build
 // and asks a program that includes it to carry sections 1 to 4 of its
@@ -31,5 +40,29 @@ func TestNoticesFollowMoejs(t *testing.T) {
 		if !strings.Contains(thirdParty, "\n"+s) {
 			t.Errorf("THIRD_PARTY_NOTICES has no section %q", s)
 		}
+	}
+}
+
+// The Mac app's Skydive engine is built with Pion, whose licence goes with
+// it: each module go.mod has is named in the notices at its version, so an
+// upgrade reads its LICENSE again.
+func TestNoticesFollowPion(t *testing.T) {
+	b, err := os.ReadFile("go.mod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for _, l := range strings.Split(string(b), "\n") {
+		f := strings.Fields(strings.TrimPrefix(strings.TrimSpace(l), "require "))
+		if len(f) < 2 || !strings.HasPrefix(f[0], "github.com/pion/") && f[0] != "github.com/wlynxg/anet" {
+			continue
+		}
+		n++
+		if !strings.Contains(thirdParty, f[0]+" "+f[1]+"\n") {
+			t.Errorf("THIRD_PARTY_NOTICES has no %s %s", f[0], f[1])
+		}
+	}
+	if n < 10 {
+		t.Fatalf("found %d of Pion's modules in go.mod", n)
 	}
 }

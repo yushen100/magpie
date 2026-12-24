@@ -70,7 +70,7 @@ func setUp(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, p := range []provider.Provider{
-		{ID: "acme", Name: "Acme", Chat: "https://acme.example.com/v1", Key: "sk-acme", Icon: icon,
+		{ID: "acme", Name: "Acme", Chat: "https://acme.example.com/v1", Key: "sk-acme", KeyWeightTenths: 5, Icon: icon,
 			BalanceToken: "balance-acme", AccessKeyID: "AK-acme", SecretAccessKey: "SK-acme", SessionToken: "ST-acme",
 			Keys: []provider.KeyAccount{{Name: "second", Key: "sk-acme-2"}},
 			// the second key's own account's access key (KeyAccessKeys)
@@ -144,6 +144,43 @@ func TestRoundTrip(t *testing.T) {
 	}
 }
 
+// What a provider's keys rest for goes out and comes back as it was set,
+// all three of the choices (provider.LimitRests).
+func TestLimitRestsBackup(t *testing.T) {
+	home(t)
+	rests := []string{provider.LimitRestBoth, provider.LimitRestQuota, provider.LimitRestNever}
+	for _, v := range rests {
+		p, err := provider.Provider{ID: v + "-relay", Name: v, Chat: "https://" + v + ".example.com/v1", Key: "sk-" + v}.WithLimitRests(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := provider.Save(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, err := Collect(true, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := Seal(b, "correct horse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	home(t) // another machine
+	got, err := Open(data, "correct horse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Restore(got, All); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range rests {
+		if p, err := provider.Find(v + "-relay"); err != nil || p.LimitRests() != v {
+			t.Errorf("set to %s, restored %+v %v", v, p, err)
+		}
+	}
+}
+
 // Without keys, nothing secret leaves; restored over a machine that has the
 // provider, its keys there stay, and one new there is named as needing a key.
 func TestNoKeys(t *testing.T) {
@@ -154,7 +191,7 @@ func TestNoKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, p := range b.Providers {
-		if p.Key != "" || len(p.Keys) != 0 || p.BalanceToken != "" || p.AccessKeyID != "" || p.SecretAccessKey != "" || p.SessionToken != "" || p.KeyAccessKeys != nil {
+		if p.Key != "" || len(p.Keys) != 0 || p.BalanceToken != "" || p.AccessKeyID != "" || p.SecretAccessKey != "" || p.SessionToken != "" || p.KeyAccessKeys != nil || p.FirstKeyWeight() != 1 {
 			t.Fatalf("key in a keyless backup: %+v", p)
 		}
 		if _, ok := p.Headers["X-Api-Key"]; ok {

@@ -33,6 +33,15 @@
 .pm-rectitle span { font-size: 11.5px; color: var(--muted); }
 .pm-rec { display: grid; grid-template-columns: 1.3fr 1fr 1fr; gap: 10px; align-items: stretch; }
 .pm-rec.two { grid-template-columns: 1.3fr 1fr; }
+/* with Trending, three ranks: the page is too narrow for four cards in a
+   row, so the day's pick is a band over them, its facts and buttons on the
+   right; it stacks again where the cards are one under another */
+.pm-rec.four { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.pm-rec.four .pm-hero { grid-column: 1 / -1; display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 24px; row-gap: 8px; }
+.pm-rec.four .pm-hero > .pm-eyebrow { grid-column: 1 / -1; }
+.pm-rec.four .pm-hero > .pm-stats { grid-column: 2; grid-row: 2; align-self: center; margin-top: 0; }
+.pm-rec.four .pm-hero > .pm-hact { grid-column: 2; grid-row: 3 / span 2; align-self: end; justify-self: end; }
+.pm-rec.four .pm-hero > .pm-hsum { -webkit-line-clamp: 2; }
 .pm-hero, .pm-rank { min-width: 0; border-radius: 14px; border: 1px solid var(--line); background: var(--card); }
 .pm-hero { display: flex; flex-direction: column; gap: 10px; padding: 16px 18px; cursor: pointer; transition: border-color .14s ease, box-shadow .14s ease; }
 .pm-hero:hover { border-color: color-mix(in srgb, var(--fg) 16%, var(--line)); box-shadow: 0 4px 14px rgba(20, 22, 30, .07); }
@@ -130,11 +139,13 @@ body #view-plugins.pm-hold { scroll-padding-top: calc(var(--pm-pt, 0px) + var(--
 .pm-foot .pm-trust svg { flex: none; margin-top: 2px; color: var(--green); }
 .pm-foot .pm-write { font-size: 12px; }
 @media (max-width: 1180px) {
-  .pm-rec, .pm-rec.two { grid-template-columns: 1fr 1fr; }
+  .pm-rec, .pm-rec.two, .pm-rec.four { grid-template-columns: 1fr 1fr; }
   .pm-rec .pm-hero { grid-column: 1 / -1; }
+  .pm-rec.four > .pm-rank:last-child { grid-column: 1 / -1; }
 }
 @media (max-width: 760px) {
-  .pm-rec, .pm-rec.two { grid-template-columns: 1fr; }
+  .pm-rec, .pm-rec.two, .pm-rec.four { grid-template-columns: 1fr; }
+  .pm-rec.four .pm-hero { display: flex; }
 }
 
 /* sections of cards */
@@ -173,6 +184,10 @@ body #view-plugins.pm-hold { scroll-padding-top: calc(var(--pm-pt, 0px) + var(--
 .pm-by { display: flex; align-items: center; gap: 4px; min-width: 0; font-size: 11px; color: var(--muted); white-space: nowrap; overflow: var(--line-clip, hidden); text-overflow: ellipsis; }
 .pm-by > span { overflow: var(--line-clip, hidden); min-width: 0; text-overflow: ellipsis; }
 .pm-source { font-size: 11.5px; line-height: 1.4; color: var(--fg-2); overflow-wrap: anywhere; }
+/* on a card it takes the first of the summary's two lines, so a card with
+   one is as tall as those beside it (chen on Discord) */
+.pm-card > .pm-source { height: 17.4px; line-height: 17.4px; margin-bottom: -8px; flex: none; overflow: var(--line-clip, hidden); text-overflow: ellipsis; white-space: nowrap; }
+.pm-card > .pm-source + .pm-sum { -webkit-line-clamp: 1; min-height: 1.45em; }
 .pm-verified { display: inline-flex; align-items: center; gap: 3px; color: var(--green); font-weight: calc(500 + var(--ui-shift, 0)); }
 .pm-verified svg, .pm-dl svg { flex: none; }
 .pm-sum {
@@ -345,6 +360,7 @@ body.window .pm-manual { --bleed-l: 16px; }
 .pm-idle .pm-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
 .pm-idle-acts { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-left: auto; }
 .pm-idle .pm-act.danger { color: var(--red); }
+.pm-idle .pm-idle-keep { margin-inline-end: 10px; }
 .pm-idle-ask { display: flex; flex-direction: column; gap: 8px; padding-top: 8px; border-top: 1px solid var(--line-2); }
 .pm-idle-list { display: flex; flex-direction: column; gap: 4px; max-height: 220px; overflow-y: auto; }
 .pm-idle-item { display: flex; align-items: center; gap: 8px; padding: 4px 6px; border-radius: 7px; cursor: pointer; }
@@ -443,6 +459,10 @@ body.window .pm-manual { --bleed-l: 16px; }
 .pm-md .pm-math { overflow-wrap: normal; }
 .pm-md .pm-math.display { display: block; overflow-x: auto; overflow-y: hidden; margin: 0 0 9px; padding: 2px 0; }
 .pm-md .pm-math math { font-size: 1.1em; }
+/* a diagram (mdmermaid.js): a picture of its own size, down to the
+   README's width, and scrolled when that would make it too small to read */
+.pm-md .pm-diagram { margin: 0 0 10px; overflow-x: auto; overflow-y: hidden; }
+.pm-md .pm-diagram img { display: block; max-width: 100%; height: auto; }
 .pm-table { overflow-x: auto; margin: 0 0 10px; }
 .pm-md table { border-collapse: collapse; font-size: 12px; }
 .pm-md th, .pm-md td { padding: 5px 9px; border: 1px solid var(--line-2); text-align: left; vertical-align: top; }
@@ -522,3 +542,9 @@ body.window .pm-manual { --bleed-l: 16px; }
 .pm-chg .pm-md { font-size: 12px; line-height: 1.5; margin-top: 2px; }
 .pm-chg .pm-md :is(h3, h4, h5, h6) { font-size: 12px; font-weight: calc(600 + var(--ui-shift, 0)); margin: 6px 0 2px; }
 .pm-chg .pm-md > :last-child { margin-bottom: 0; }
+/* an installed plugin an advisory calls malware: over every tab of the page */
+.pm-mal { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px 10px; margin: 0 0 12px; padding: 9px 10px 9px 12px; border-radius: 10px; background: var(--red-soft); color: var(--red); font-size: 12px; line-height: 1.35; }
+.pm-mal b { font-weight: calc(600 + var(--ui-shift, 0)); overflow-wrap: anywhere; }
+.pm-mal p { grid-column: 1 / -1; margin: 0; color: var(--fg-2); overflow-wrap: anywhere; }
+.pm-mal .text { color: var(--red); }
+.pm-act.bad { color: var(--red); }

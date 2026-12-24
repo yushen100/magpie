@@ -37,7 +37,7 @@ func guiSettingsKeys(t *testing.T) []string {
 		}
 	}
 	err := filepath.WalkDir(assets, func(p string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasSuffix(p, ".js") || strings.Contains(p, "vendor") {
+		if skip, err := notPageScript(p, d, err); skip {
 			return err
 		}
 		b, err := os.ReadFile(p)
@@ -153,13 +153,41 @@ var ownRoute = map[string]struct{ call, field string }{
 	"groupPatience":   {`api("groups/defaults"`, "patience"},
 }
 
+// notPageScript is whether p, met in a walk of the window's assets, isn't
+// one of the pages' own scripts, and the walk's answer when it isn't: a
+// library shipped as published (assets/vendor/, Mermaid and Temml) is a
+// folder left out whole. It is matched by the folder's name, not a
+// substring of the path, so a script of magpie's own named like one
+// (vendorrows.js) is still read.
+func notPageScript(p string, d os.DirEntry, err error) (bool, error) {
+	if err != nil {
+		return true, err
+	}
+	if d.IsDir() && d.Name() == "vendor" {
+		return true, filepath.SkipDir
+	}
+	return d.IsDir() || !strings.HasSuffix(p, ".js"), nil
+}
+
+// The walks read magpie's own scripts, vendorrows.js among them, and no
+// vendored library.
+func TestPagesSourceIsMagpiesOwn(t *testing.T) {
+	pages := pagesSource(t)
+	if !strings.Contains(pages, "window.vendorRows = function rows(") {
+		t.Error("vendorrows.js, a page script of magpie's own, isn't read")
+	}
+	if strings.Contains(pages, "__esbuild_esm_mermaid_nm") {
+		t.Error("vendor/mermaid/mermaid.min.js, a library shipped as published, is read as a page")
+	}
+}
+
 // pagesSource is every page script the window serves, the built-in
 // plugins' among them, as one text.
 func pagesSource(t *testing.T) string {
 	t.Helper()
 	var all strings.Builder
 	err := filepath.WalkDir(filepath.Join("..", "gui", "assets"), func(p string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasSuffix(p, ".js") || strings.Contains(p, "vendor") {
+		if skip, err := notPageScript(p, d, err); skip {
 			return err
 		}
 		b, err := os.ReadFile(p)
@@ -209,10 +237,17 @@ var cliForRoute = map[string]string{
 	"POST /api/settings/update-mirror":     "magpie update mirror",
 	"POST /api/sync":                       "magpie sync",
 	"GET /api/artifacts":                   "magpie artifacts",
+	"POST /api/artifacts/meta":             "magpie artifacts rename",
+	"POST /api/artifacts/duplicate":        "magpie artifacts duplicate",
+	"POST /api/artifacts/clear":            "magpie artifacts clear",
 	"POST /api/artifacts/delete":           "magpie artifacts delete",
 	"POST /api/artifacts/share":            "magpie artifacts share",
 	"POST /api/artifacts/unshare":          "magpie artifacts unshare",
 	"POST /api/artifacts/owner-link":       "magpie artifacts open-shared",
+	"POST /api/artifacts/new":              "magpie artifacts new",
+	"POST /api/artifacts/import":           "magpie artifacts import",
+	"POST /api/artifacts/share-site":       "magpie artifacts share-site",
+	"POST /api/artifacts/share-access":     "magpie artifacts share-access",
 	"GET /api/davsync":                     "magpie webdav",
 	"POST /api/backup/export":              "magpie backup",
 	"POST /api/backup/import":              "magpie restore",
@@ -352,6 +387,7 @@ var notYet = map[string]string{
 	"POST /api/settings/codex-client":            S2, // api.go
 	"POST /api/settings/codex-compact-held/drop": S2, // api.go
 	"POST /api/settings/codex-credits":           S2, // api.go
+	"POST /api/settings/plugin-wallet":           S2, // api.go
 	"POST /api/settings/codex-daybreak":          S2, // api.go
 	"POST /api/settings/codex-descriptions":      S2, // api.go
 	"POST /api/settings/codex-images":            S2, // api.go
@@ -412,7 +448,7 @@ var notYet = map[string]string{
 	"POST /api/settings/update-skip":             S2, // api.go
 	"POST /api/settings/workbuddy-checkin":       S2, // api.go
 	"POST /api/served/stats":                     P,  // servedcheck.go: which model answered each account, the marks on its row
-	"POST /api/served/check":                     P,  // servedcheck.go: a small count check on every account that is on, from a model's menu
+	"POST /api/served/check":                     P,  // servedcheck.go: a small count check on the accounts picked of those that are on, at a level picked, from a model's menu
 	"POST /api/usage/arrange":                    W,  // api.go
 	"POST /api/warm-all":                         A,  // api.go: All accounts warms every account in use (5bd41301b)
 	"POST /api/warm-now":                         A,  // api.go
@@ -511,6 +547,8 @@ var notYet = map[string]string{
 	"GET /api/library/check/plugins":             L,  // library.go: the plugin check's findings (gandli on X); no command yet
 	"GET /api/library/check/subagents":           L,  // library.go: the prompt check's findings (gandli on X); no command yet
 	"GET /api/library/check/commands":            L,  // library.go: the prompt check's findings (gandli on X); no command yet
+	"GET /api/library/check/found-skills":        L,  // library.go: the skill check of the skills outside the library (Hexguu on X); `skill take-over` says its warnings
+	"GET /api/library/check/found-servers":       L,  // library.go: the MCP server check of the ones only an agent has; no command yet
 	"POST /api/library/check/market-server":      L,  // library.go: a market MCP server's check before it is added
 	"POST /api/library/market/translate":         L,  // library.go: Discover's descriptions in the GUI's language
 	"POST /api/library/mcp-account":              L,  // library.go
@@ -568,6 +606,14 @@ var notYet = map[string]string{
 	"GET /api/omarchy/widget":                    W,  // omarchy.go
 	"POST /api/omarchy/widget":                   W,  // omarchy.go
 	"GET /api/plugin-pages":                      W,  // pluginpage.go
+	"GET /api/skydive":                           W,  // skydive.go: the use of this Mac's screen, answered to the app's own windows alone
+	"GET /api/skydive/models":                    W,  // skydive.go: what the window's model menu lists
+	"GET /api/skydive/typed":                     W,  // skydive.go: what was typed before, which ↑ in its window brings back
+	"POST /api/skydive/on":                       W,  // skydive.go
+	"POST /api/skydive/prefs":                    W,  // skydive.go
+	"POST /api/skydive/do":                       W,  // skydive.go
+	"POST /api/skydive/forget":                   W,  // skydive.go: all that is remembered of earlier sessions
+	"POST /api/skydive/diagnostics":              W,  // skydive_report.go: the app's own record of its sessions, which no other process has
 	"GET /api/plugin-panels":                     W,  // pluginpage.go
 	"POST /api/plugin-pages/image":               W,  // pageimage.go
 	"POST /api/image":                            W,  // pageimage.go: the window's own pictures (Routing's savings card)
@@ -663,6 +709,7 @@ var notYet = map[string]string{
 	"GET /api/model-speeds":                      U,  // speeds.go
 	"GET /api/gateway/held/{name}":               U,  // trace.go
 	"GET /api/gateway/history":                   U,  // trace.go
+	"GET /api/gateway/remote-plan":               U,  // trace.go: a Remote magpie's routing group, hung under its leaf on Routing's stage
 	"GET /api/gateway/remote-route":              U,  // trace.go: a Remote magpie's routing behind one step, read when Routing's fold opens
 	"GET /api/gateway/route":                     U,  // trace.go
 	"GET /api/gateway/trace":                     U,  // trace.go

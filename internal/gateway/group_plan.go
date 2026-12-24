@@ -41,6 +41,9 @@ type PlanRow struct {
 	Share float64 `json:"share,omitempty"`
 	// Paused: a pause rule holds the member now.
 	Paused bool `json:"paused,omitempty"`
+	// After: how much of that rule's amount is gone and when the member
+	// is back, when it has one (provider.PauseAfter).
+	After *provider.PausedAfter `json:"after,omitempty"`
 }
 
 // planFrom is the API a preview plans a request for: keys made for one
@@ -63,7 +66,12 @@ func PlanGroup(g provider.Group) GroupPlan {
 		out.Depends = "plugin"
 	}
 	ms := provider.MembersOf(g)
-	live, _ := provider.PausedOut(g, ms, "", "", time.Now())
+	if len(ms) == 0 {
+		// no chat goes to it: where its embedding, speech, transcription
+		// or rerank requests would go
+		ms = provider.ServingMembersOf(g)
+	}
+	live, paused := provider.PausedOut(g, ms, "", "", time.Now(), amountUsed)
 	// the member a row is of: the one reached through the row's own
 	// groups first, as two groups in the group may each have the model
 	// on accounts of their own (abcd___1 on Discord), else the first
@@ -102,7 +110,11 @@ func PlanGroup(g provider.Group) GroupPlan {
 		}) {
 			continue
 		}
-		out.Out = append(out.Out, PlanRow{Weighed: Weighed{Provider: m.Provider.ID, Name: m.Provider.Name, Icon: m.Provider.Icon, Model: m.Model, Kind: "provider"}, Member: m.Path[0], Paused: true})
+		row := PlanRow{Weighed: Weighed{Provider: m.Provider.ID, Name: m.Provider.Name, Icon: m.Provider.Icon, Model: m.Model, Kind: "provider"}, Member: m.Path[0], Paused: true}
+		if i := slices.IndexFunc(paused, func(p provider.Paused) bool { return p.Member == m.Spelled() }); i >= 0 {
+			row.After = paused[i].After
+		}
+		out.Out = append(out.Out, row)
 	}
 	if routingOf(g.Routing) == provider.Weighted {
 		shareOut(g, out.Rows)
@@ -114,7 +126,7 @@ func PlanGroup(g provider.Group) GroupPlan {
 // members with a row awake, as the group's round shares requests among
 // those not resting.
 func shareOut(g provider.Group, rows []PlanRow) {
-	seen, total := map[string]bool{}, 0
+	seen, total := map[string]bool{}, 0.0
 	for _, r := range rows {
 		if r.Rest == nil && !seen[r.Member] {
 			seen[r.Member] = true
@@ -126,7 +138,7 @@ func shareOut(g provider.Group, rows []PlanRow) {
 	}
 	for i := range rows {
 		if seen[rows[i].Member] {
-			rows[i].Share = float64(g.MemberWeight(rows[i].Member)) / float64(total)
+			rows[i].Share = g.MemberWeight(rows[i].Member) / total
 		}
 	}
 }

@@ -74,6 +74,7 @@ async function loadGatewayKeys() {
     gatewayAccountNames = out.accountNames || gatewayAccountNames;
     gatewayAccountGroups = out.accountGroups || gatewayAccountGroups;
     gatewayUsageHidden = !!out.usageHidden;
+    gatewaySkydiveOn = !!out.skydive;
     gatewayKeysErr = "";
     renderGatewayKeys();
     if (view === "gateway" && providers) selectConnectKey(connectKeyID);
@@ -130,7 +131,9 @@ function gatewayKeysTicks() {
   }, 15e3);
 }
 
-async function gatewayKeyAction(action, body) {
+// gatewayKeyAction's quiet(e) says the caller handles e itself, which is
+// then not said in the status line.
+async function gatewayKeyAction(action, body, quiet) {
   if (gatewayKeysBusy) return null;
   gatewayKeysBusy = true;
   gatewayKeysRead++;
@@ -141,17 +144,32 @@ async function gatewayKeyAction(action, body) {
     gatewayKeys = out.keys || [];
     gatewayAccountNames = out.accountNames || gatewayAccountNames;
     gatewayAccountGroups = out.accountGroups || gatewayAccountGroups;
-    gatewayKeyDraft = null;
+    // a key being named stays through what is done to another
+    if (action === "add-key") gatewayKeyDraft = null;
     if (action === "limit-key" || !gatewayKeys.some((k) => k.id === gatewayLimit?.id)) gatewayLimit = null;
     renderGatewayKeys();
     if (view === "gateway" && providers) selectConnectKey(connectKeyID);
     return out;
   } catch (e) {
-    status(t(e.message), "err");
+    if (!quiet?.(e)) status(t(e.message), "err");
     return null;
   } finally {
     gatewayKeysBusy = false;
   }
+}
+
+// gatewayOwnKeyAction is gatewayKeyAction for a value of the user's own,
+// which the gateway refuses when it is one of their providers' API keys
+// (access.ErrUpstreamKey) until they say it is meant (cxzlw on Discord:
+// dsh sends one key both to magpie and to DeepSeek, whose web search,
+// fetch and voice it reaches straight).
+const UPSTREAM_KEY_REFUSAL = "This is one of your providers' API keys: give the gateway key a value of its own";
+async function gatewayOwnKeyAction(action, body) {
+  let upstream = false;
+  const out = await gatewayKeyAction(action, body, (e) => (upstream = e.message === UPSTREAM_KEY_REFUSAL));
+  if (out || !upstream) return out;
+  if (!(await confirmAction(t("Use a provider's API key?"), t("This is one of your providers' API keys. Anyone you give this gateway key to can also use that provider's account directly, without magpie."), t("Use it")))) return null;
+  return gatewayKeyAction(action, { ...body, upstream: true });
 }
 
 function gatewayRename(k) {
@@ -172,13 +190,19 @@ function gatewayRename(k) {
       i.replaceWith(b);
       if (save && i.value.trim() !== k.name) await gatewayKeyAction("rename-key", { key: k.id, name: i.value });
     };
-    i.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter") done(true); else if (e.key === "Escape") done(false); };
+    i.onkeydown = boxKeys(done);
     i.onblur = () => done(true);
     b.replaceWith(i);
     i.focus({ preventScroll: true });
   };
   return b;
 }
+
+// gatewaySeen: all of x is in sight on the Gateway page
+const gatewaySeen = (x) => {
+  const r = x.getBoundingClientRect(), v = $("#view-gateway").getBoundingClientRect();
+  return r.top >= v.top && r.bottom <= v.bottom;
+};
 
 function gatewayKeyForm() {
   const box = el("div", "acc adding");
@@ -191,19 +215,36 @@ function gatewayKeyForm() {
   own.autocomplete = "off";
   own.oninput = () => { gatewayOwnDraft = own.value; };
   const add = el("button", "text primary", t("Create"));
-  const go = async () => {
+  const go = async (e) => {
     add.disabled = true;
+    // the key made goes after the last: from a list ending out of sight,
+    // the press that made it takes the reader to its row, for the Copy the
+    // toast tells of
+    const until = !gatewaySeen(box.parentElement.lastElementChild) && scrollOnPurpose(e, 3000) ? performance.now() + 3000 : 0;
+    const had = new Set(gatewayKeys.map((k) => k.id));
     const mine = own.value.trim() !== "";
-    const out = await gatewayKeyAction("add-key", mine ? { name: name.value, secret: own.value } : { name: name.value });
-    if (!out) { add.disabled = false; return; }
+    const body = mine ? { name: name.value, secret: own.value } : { name: name.value };
+    if (gatewayGroupDraft) body.group = gatewayGroupDraft;
+    const out = await (mine ? gatewayOwnKeyAction : gatewayKeyAction)("add-key", body);
+    if (!out) {
+      add.disabled = false;
+      if (until) arrived($("#view-gateway"));
+      return;
+    }
     gatewayOwnDraft = "";
+    gatewayGroupDraft = "";
     status(t(mine ? "Gateway key created. Clients that send this key reach magpie now." : "Gateway key created. Use Copy on its row to connect a client."), "ok");
+    // asked first whether a provider's key is meant, the press is long past
+    if (performance.now() >= until) return;
+    const made = [...$("#gatewayKeys").querySelectorAll(".acc[data-key]")].find((r) => !had.has(r.dataset.key));
+    if (made && !gatewaySeen(made)) made.scrollIntoView({ block: "center" });
+    arrived($("#view-gateway"));
   };
   add.onclick = go;
-  const cancelled = () => { gatewayKeyDraft = null; gatewayOwnDraft = ""; renderGatewayKeys(); };
+  const cancelled = () => { gatewayKeyDraft = null; gatewayOwnDraft = ""; gatewayGroupDraft = ""; renderGatewayKeys(); };
   for (const i of [name, own]) i.onkeydown = (e) => {
     e.stopPropagation();
-    if (e.key === "Enter" && !add.disabled) go();
+    if (e.key === "Enter" && !add.disabled) go(e);
     else if (e.key === "Escape") cancelled();
   };
   const cancel = el("button", "text", t("Cancel"));
@@ -211,10 +252,24 @@ function gatewayKeyForm() {
   const fields = el("div", "kf");
   fields.append(name, own);
   const bar = el("div", "kb");
-  bar.append(el("span", "grow"), cancel, add);
+  bar.append(...gatewayGroupDraftPick(), el("span", "grow"), cancel, add);
   box.append(fields, bar);
-  queueMicrotask(() => name.focus({ preventScroll: true }));
   return box;
+}
+
+// addGatewayKey opens the form at the top of the list, right under the
+// button: after the keys, it opened out of sight below a long list, and the
+// button seemed to do nothing (Yi_timeL on X). The page stays where it is,
+// but for a button at the window's foot, whose form is brought up whole.
+function addGatewayKey(e) {
+  gatewayKeyDraft ??= "";
+  renderGatewayKeys();
+  const form = $("#gatewayKeys .adding");
+  if (!form) return;
+  form.querySelector("input").focus({ preventScroll: true });
+  if (gatewaySeen(form) || !scrollOnPurpose(e, 400)) return;
+  form.scrollIntoView({ block: "nearest" });
+  arrived($("#view-gateway"));
 }
 
 function copyCallerKeyBtn(k) {
@@ -235,8 +290,14 @@ function renderGatewayKeys() {
   const box = $("#gatewayKeys");
   $("#gatewayKeysBlock").hidden = !gwKeysShown();
   $("#gatewayKeysOff").hidden = gwKeysShown();
+  // where the reader is on the page and in the form of a key being added,
+  // kept as the list is drawn again: WebKit lays the page out as the box
+  // with the focus goes, the list empty, and is at the top
+  const v = $("#view-gateway"), at = v.scrollTop;
+  const f = document.activeElement, field = [...box.querySelectorAll(".adding input")].indexOf(f);
+  const caret = field < 0 ? [] : [f.selectionStart, f.selectionEnd];
   box.replaceChildren();
-  $("#addGatewayKey").onclick = () => { gatewayKeyDraft = ""; renderGatewayKeys(); };
+  $("#addGatewayKey").onclick = addGatewayKey;
   $("#accountGroups").onclick = () => gatewayAccountGroupsEditor();
   gatewayUsageButton();
   // keys: a badge left unset folds away until the row is pointed at, as
@@ -246,6 +307,8 @@ function renderGatewayKeys() {
     if (gatewayKeysErr) list.append(el("div", "none", t(gatewayKeysErr))), box.append(list);
     return;
   }
+  if (gatewayKeyDraft !== null) list.append(gatewayKeyForm());
+  else if (!gatewayKeys.length) list.append(el("div", "none", t("No gateway keys yet")));
   const rows = [];
   for (const k of gatewayKeys) {
     const row = el("div", "acc" + (k.off ? " off" : " in-use"));
@@ -258,17 +321,19 @@ function renderGatewayKeys() {
     tick.onclick = () => gatewayKeyAction(k.off ? "on-key" : "off-key", { key: k.id });
     // the copy sits by the key it copies (the owner: stranded among the
     // badges it read as nobody's); Rotate and Remove wait in the row's menu
-    row.append(tick, gatewayRename(k), el("span", "plan mono", k.masked), copyCallerKeyBtn(k), el("span", "grow"), ...(k.browser ? [gatewayBrowserTag()] : k.readOnly ? [gatewayReadOnlyTag()] : k.admin && gatewayKeyCanAdmin(k) ? [gatewayAdminTag(k)] : []), ...(k.memory && gatewayKeyCanAdmin(k) ? [gatewayMemoryTag()] : []), ...(k.library && gatewayKeyCanAdmin(k) ? [gatewayLibraryTag(k)] : []), gatewayModelsBadge(k), ...gatewayKeptOutBadge(k), ...gatewayMCPBadge(k), gatewayQuotasBadge(k), ...(k.browser || k.readOnly ? [] : [gatewayConcurrencyBadge(k), ...gatewaySessionsBadge(k), gatewayTierBadge(k), gatewayRoutingBadge(k), gatewayRedactBadge(k)]), gatewayLimitBadge(k), gatewayKeyMore(k));
+    row.append(tick, gatewayRename(k), el("span", "plan mono", k.masked), copyCallerKeyBtn(k), el("span", "grow"), ...gatewayGroupBadge(k), ...(k.browser ? [gatewayBrowserTag()] : k.readOnly ? [gatewayReadOnlyTag()] : k.admin && gatewayKeyCanAdmin(k) ? [gatewayAdminTag(k)] : []), ...(k.memory && gatewayKeyCanAdmin(k) ? [gatewayMemoryTag()] : []), ...(k.library && gatewayKeyCanAdmin(k) ? [gatewayLibraryTag(k)] : []), gatewayModelsBadge(k), ...gatewayKeptOutBadge(k), ...gatewayMCPBadge(k), gatewayQuotasBadge(k), ...(k.browser || k.readOnly ? [] : [gatewayConcurrencyBadge(k), ...gatewaySessionsBadge(k), ...gatewaySkydiveBadge(k), gatewayTierBadge(k), gatewayRoutingBadge(k), gatewayRedactBadge(k)]), gatewayLimitBadge(k), gatewayKeyMore(k));
     const under = gatewayLimit?.id === k.id ? [gatewayLimitEditor(k)] : [...keyUsed(k).map((u) => gatewayLimitLine(k, u)), ...(gatewayUsageHidden ? [] : gatewaySpendLine(k))];
     if (under.length) row.classList.add("with-limit"), row.append(...under);
     list.append(row);
   }
-  if (gatewayKeyDraft !== null) list.append(gatewayKeyForm());
-  else if (!gatewayKeys.length) list.append(el("div", "none", t("No gateway keys yet")));
   box.append(list);
   gatewayKeysArrange(list, rows);
   const page = gatewayKeyPage();
   if (page) box.append(page);
+  if (v.scrollTop !== at) v.scrollTop = at;
+  const back = field < 0 ? null : list.querySelectorAll(".adding input")[field];
+  back?.focus({ preventScroll: true });
+  back?.setSelectionRange(...caret);
 }
 
 // gatewayUsageButton: Hide usage, or Show usage while hidden, beside
@@ -394,6 +459,8 @@ function gatewayKeyMore(k) {
       // conversations at once (gakiclin1 on X): seldom set, so its badge
       // shows only once it is
       ...(k.browser || k.readOnly ? [] : [{ name: "Sessions at once", icon: SESSIONS_GLYPH, run: () => gatewaySessionsPick(k, more) }]),
+      // one setting for a key per person (Firefox on Discord)
+      ...(gatewayKeyCanGroup(k) ? [{ name: "Key group", icon: GROUP_GLYPH, run: () => gatewayGroupPick(k, more) }] : []),
       { name: "Rotate key", icon: ROTATE_GLYPH, run: () => askGatewayKey(k, true) },
       // the management API (#6307, ljayic on X), Magpie Memory from
       // other computers (Niapyaya on X) and the kinds of model the key's
@@ -424,6 +491,7 @@ function gatewayKeyCanAdmin(k) {
 function gatewayAdvanced(k, anchor) {
   openRowMenu(anchor, [
     ...(!gatewayKeyCanList(k) ? [] : [{ name: "Models listed", icon: LIST_GLYPH, run: () => gatewayKindsPick(k, anchor) }]),
+    ...(k.browser || k.readOnly || !(gatewaySkydiveOn || k.skydiveMinutes) ? [] : [{ name: "Skydive", icon: SKYDIVE_GLYPH, run: () => gatewaySkydivePick(k, anchor) }]),
     ...(gatewayKeyCanAdmin(k) ? [{ name: "Management API", icon: ADVANCED_GLYPH, run: () => gatewayAdminPick(k, anchor) }] : []),
     ...(gatewayKeyCanAdmin(k) ? [{ name: "Library API", icon: LIBRARY_GLYPH, run: () => gatewayLibraryPick(k, anchor) }] : []),
     { name: "Magpie Memory", icon: MEMORY_GLYPH, run: () => gatewayMemoryPick(k, anchor), off: !gatewayKeyCanAdmin(k), why: gatewayMemoryWhyNot(k) },
@@ -666,7 +734,7 @@ function askGatewayKey(k, rotate) {
     if (go.disabled) return;
     go.disabled = true;
     const mine = !!own?.value.trim();
-    const out = await gatewayKeyAction(rotate ? "rotate-key" : "remove-key", mine ? { key: k.id, secret: own.value } : { key: k.id });
+    const out = await (mine ? gatewayOwnKeyAction("rotate-key", { key: k.id, secret: own.value }) : gatewayKeyAction(rotate ? "rotate-key" : "remove-key", { key: k.id }));
     if (!out) { go.disabled = false; return; }
     closeConfirmAsk();
     if (rotate) status(t(mine ? "Gateway key changed. Clients that send this key reach magpie now." : "Gateway key rotated. Update clients on other computers."), "ok");
@@ -1185,7 +1253,7 @@ function gatewayConcurrencyBadge(k) {
       if (save && s && v !== own) set(v);
       else renderGatewayKeys();
     };
-    i.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter") finish(true); else if (e.key === "Escape") finish(false); };
+    i.onkeydown = boxKeys(finish);
     i.onblur = () => finish(true);
     b.replaceWith(i);
     i.focus({ preventScroll: true });
@@ -1233,7 +1301,7 @@ function gatewaySessionsBadge(k) {
       if (save && s && v !== own) gatewaySessionsSet(k, v);
       else renderGatewayKeys();
     };
-    i.onkeydown = (e) => { e.stopPropagation(); if (e.key === "Enter") finish(true); else if (e.key === "Escape") finish(false); };
+    i.onkeydown = boxKeys(finish);
     i.onblur = () => finish(true);
     requestAnimationFrame(() => i.isConnected && i.focus({ preventScroll: true }));
     return [i];
@@ -1269,6 +1337,167 @@ function gatewaySessionsPick(k, anchor) {
     }
     if (v !== own) gatewaySessionsSet(k, v);
   }, "Sessions at once", "sess-menu");
+}
+
+// a key's minutes of Skydive a day, which its sessions share and are ended
+// by: ChatGPT doesn't say what one spends, so a key with a limit of tokens
+// or cost has no Skydive until it is given some. Seldom set, so under
+// Advanced, and its badge shows once it is
+const SKYDIVE_GLYPH = "M8 13.5V9M2.5 7.5a5.5 5.5 0 0 1 11 0zM2.5 7.5 8 13.5l5.5-6";
+const SKYDIVE_MINUTES = [15, 30, 60, 120, 240];
+let gatewaySkydiveOn = false, gatewaySkydiveTyping = null;
+function gatewaySkydiveBadge(k) {
+  const own = k.skydiveMinutes || 0;
+  if (gatewaySkydiveTyping === k.id) {
+    // Other…: a number of the user's own, where the badge goes
+    const i = input(own ? String(own) : "", "1–1440", "text");
+    i.className = "rename-in alane-in key-sessions-in";
+    i.inputMode = "numeric";
+    i.setAttribute("aria-label", t("Skydive minutes a day"));
+    let done = false;
+    const finish = (save) => {
+      if (done) return;
+      done = true;
+      gatewaySkydiveTyping = null;
+      const s = i.value.trim();
+      const v = /^\d+$/.test(s) && +s <= 1440 ? +s : null;
+      if (save && s && v == null) { status(t("Skydive a day: a whole number of minutes from 0 to 1440"), "err"); return renderGatewayKeys(); }
+      if (save && s && v !== own) gatewaySkydiveSet(k, v);
+      else renderGatewayKeys();
+    };
+    i.onkeydown = boxKeys(finish);
+    i.onblur = () => finish(true);
+    requestAnimationFrame(() => i.isConnected && i.focus({ preventScroll: true }));
+    return [i];
+  }
+  if (!own) return [];
+  const b = el("button", "amodels key-sessions key-skydive set");
+  b.type = "button";
+  b.textContent = t("Skydive {n} min a day", { n: own });
+  b.title = k.skydiveUsed == null ? "" : t("{n} min used today", { n: Math.floor(k.skydiveUsed / 60) });
+  b.setAttribute("aria-label", t("Skydive minutes a day"));
+  b.setAttribute("aria-haspopup", "menu");
+  b.setAttribute("aria-expanded", "false");
+  b.onclick = (e) => {
+    e.stopPropagation();
+    if (b.classList.contains("open")) return closeProtoMenu();
+    gatewaySkydivePick(k, b);
+  };
+  return [b];
+}
+async function gatewaySkydiveSet(k, v) {
+  const out = await gatewayKeyAction("skydive-key", { key: k.id, skydiveMinutes: v });
+  if (out) status(v ? t("{who}: {n} min of Skydive a day", { who: k.name, n: v }) : gatewaySkydiveNone(k) ? t("{who}: no Skydive", { who: k.name }) : t("{who}: no limit on Skydive", { who: k.name }), "ok");
+}
+// gatewaySkydiveNone: no minutes is no Skydive at all, not no limit
+function gatewaySkydiveNone(k) {
+  return !!(k.limit || k.moreLimits?.length);
+}
+function gatewaySkydivePick(k, anchor) {
+  const own = k.skydiveMinutes || 0;
+  const nums = !own || SKYDIVE_MINUTES.includes(own) ? SKYDIVE_MINUTES : [...SKYDIVE_MINUTES, own].sort((x, y) => x - y);
+  const opts = [gatewaySkydiveNone(k) ? { v: 0, name: "No Skydive", note: "This key's limit can't count what Skydive uses" } : { v: 0, name: "No limit", note: "" },
+    ...nums.map((n) => ({ v: n, name: t("{n} min", { n }), note: "", literalName: true })),
+    { v: -1, name: "Other…", note: "Up to 1440 minutes" }];
+  openProtoMenu(anchor, opts, own, (v) => {
+    if (v === -1) {
+      gatewaySkydiveTyping = k.id;
+      return renderGatewayKeys();
+    }
+    if (v !== own) gatewaySkydiveSet(k, v);
+  }, "Skydive minutes a day", "sess-menu");
+}
+
+// A key's group (Firefox on Discord: a key for each person, set up once):
+// the keys of a group share what they may use and how, and each counts
+// its own usage, as access.shareGroup keeps them. Seldom set, so the
+// row's menu sets it and its badge, the group's name, shows once it is.
+// A new group's name is typed in place of the badge. The sharing key, a
+// read-only or Browser key and an issued one can't be in a group
+// (access's groupRefusal).
+const GROUP_GLYPH = "M2 4.5a1 1 0 0 1 1-1h3l1.5 1.5H13a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z";
+let gatewayGroupTyping = null, gatewayGroupDraft = "";
+function gatewayKeyCanGroup(k) {
+  return !k.lan && !k.browser && !k.readOnly && !k.issuer && !k.expires;
+}
+function gatewayKeyGroups() {
+  return [...new Set((gatewayKeys || []).map((k) => k.group).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+}
+function gatewayGroupBadge(k) {
+  if (gatewayGroupTyping === k.id) {
+    const i = input("", t("Group name"), "text");
+    i.className = "rename-in alane-in key-group-in";
+    i.maxLength = 60;
+    i.setAttribute("aria-label", t("Group name"));
+    let done = false;
+    const finish = (save) => {
+      if (done) return;
+      done = true;
+      gatewayGroupTyping = null;
+      const g = i.value.trim();
+      if (save && g && g !== (k.group || "")) gatewayGroupSet(k, g);
+      else renderGatewayKeys();
+    };
+    i.onkeydown = boxKeys(finish);
+    i.onblur = () => finish(true);
+    requestAnimationFrame(() => i.isConnected && i.focus({ preventScroll: true }));
+    return [i];
+  }
+  if (!k.group) return [];
+  const b = el("button", "amodels key-group set own-name");
+  b.type = "button";
+  b.textContent = k.group;
+  b.title = t("Shares its models, accounts, MCP servers, limits and request settings with the other keys of this group; each key counts its own usage");
+  b.setAttribute("aria-label", t("Key group"));
+  b.setAttribute("aria-haspopup", "menu");
+  b.setAttribute("aria-expanded", "false");
+  b.onclick = (e) => {
+    e.stopPropagation();
+    if (b.classList.contains("open")) return closeProtoMenu();
+    gatewayGroupPick(k, b);
+  };
+  return [b];
+}
+async function gatewayGroupSet(k, g) {
+  const out = await gatewayKeyAction("group-key", { key: k.id, group: g });
+  if (out) status(g ? t("{who}: in group {group}", { who: k.name, group: g }) : t("{who}: in no group", { who: k.name }), "ok");
+}
+function gatewayGroupPick(k, anchor) {
+  const own = k.group || "";
+  const opts = [{ v: "", name: "No group", note: "" },
+    ...gatewayKeyGroups().map((g) => ({ v: g, name: g, note: "", literalName: true })),
+    { v: -1, name: "New group…", note: "" }];
+  openProtoMenu(anchor, opts, own, (v) => {
+    if (v === -1) {
+      gatewayGroupTyping = k.id;
+      return renderGatewayKeys();
+    }
+    if (v !== own) gatewayGroupSet(k, v);
+  }, "Key group", "sess-menu");
+}
+// gatewayGroupDraftPick: the group a new key is made in, offered once
+// there is a group; the key takes the group's settings
+function gatewayGroupDraftPick() {
+  const groups = gatewayKeyGroups();
+  if (!groups.length) return [];
+  if (!groups.includes(gatewayGroupDraft)) gatewayGroupDraft = "";
+  const b = el("button", "amodels key-group-draft" + (gatewayGroupDraft ? " set own-name" : ""));
+  b.type = "button";
+  b.textContent = gatewayGroupDraft || t("No group");
+  b.setAttribute("aria-label", t("Key group"));
+  b.setAttribute("aria-haspopup", "menu");
+  b.setAttribute("aria-expanded", "false");
+  b.onclick = (e) => {
+    e.stopPropagation();
+    if (b.classList.contains("open")) return closeProtoMenu();
+    openProtoMenu(b, [{ v: "", name: "No group", note: "" }, ...groups.map((g) => ({ v: g, name: g, note: "", literalName: true }))], gatewayGroupDraft, (v) => {
+      gatewayGroupDraft = v;
+      b.textContent = v || t("No group");
+      b.classList.toggle("set", !!v);
+      b.classList.toggle("own-name", !!v);
+    }, "Key group", "sess-menu");
+  };
+  return [b];
 }
 
 // the service tier a key's requests go at (JackyFill on X): as they ask, or
@@ -1355,7 +1584,7 @@ function gatewayRedactBadge(k) {
   const b = el("button", "amodels key-redact" + (own ? " set" : ""));
   b.type = "button";
   const s = prefs || state?.settings;
-  const now = own || (s ? (s.redact || s.redactPersonal || s.redactWords?.length ? "on" : "off") : "");
+  const now = own || (s ? (!s.maskingOff && (s.redact || s.redactPersonal || s.redactWords?.length) ? "on" : "off") : "");
   b.textContent = t(now === "on" ? "Masking on" : now === "off" ? "Masking off" : "Masking");
   b.title = t(own === "on" ? "This key's requests are always masked" : own === "off" ? "This key's requests are never masked" : "This key's requests are masked as Settings › Privacy & Security says");
   b.setAttribute("aria-label", t("Masking"));
@@ -1468,11 +1697,12 @@ function limitDraft(k, n) {
 }
 // bindingUsed is the limit holding a key most: of those spent, the one
 // that resets last, as it is refused until then (one whose reset isn't
-// known now after every other); else the first
+// known now after every other); else one that can't be checked, which
+// refuses it too; else the first
 function bindingUsed(k) {
   const all = keyUsed(k), spent = all.filter((u) => u.spent);
   const later = (a, b) => a.resetUnknown || b.resetUnknown ? !!b.resetUnknown && !a.resetUnknown : new Date(b.reset) > new Date(a.reset);
-  return spent.length ? spent.reduce((a, b) => (later(a, b) ? b : a)) : all[0];
+  return spent.length ? spent.reduce((a, b) => (later(a, b) ? b : a)) : all.find((u) => u.unread) || all[0];
 }
 
 // gatewayLimitBadge opens a key's limit editor: "Limit" on hover when it
@@ -1480,13 +1710,13 @@ function bindingUsed(k) {
 // several limits, the one holding it most and how many more there are.
 function gatewayLimitBadge(k) {
   const u = bindingUsed(k), more = keyUsed(k).length - 1;
-  const b = el("button", "amodels limit" + (u ? " set" : "") + (u?.spent ? " spent" : "") + (gatewayLimit?.id === k.id ? " open" : ""));
+  const b = el("button", "amodels limit" + (u ? " set" : "") + (u?.spent || u?.unread ? " spent" : "") + (gatewayLimit?.id === k.id ? " open" : ""));
   b.type = "button";
   if (!u) b.textContent = t("Limit");
   else {
     const parts = [];
-    if (u.tokenLimit) parts.push(fmtN(u.tokens) + " / " + fmtN(u.tokenLimit));
-    if (u.costLimit) parts.push(usd(u.cost) + " / " + usd(u.costLimit));
+    if (u.tokenLimit) parts.push((u.unread ? "?" : fmtN(u.tokens)) + " / " + fmtN(u.tokenLimit));
+    if (u.costLimit) parts.push((u.unread ? "?" : usd(u.cost)) + " / " + usd(u.costLimit));
     if (u.usedPct) parts.push((u.accountUsedUnknown ? "?" : Math.round(u.accountUsed || 0) + "%") + " / " + u.usedPct + "%");
     b.textContent = (u.spent ? t("Spent") + " · " : "") + parts.join(" · ") + " · " + perWords(u.period, u.days, u.hours, u)
       + (u.models?.length ? " · " + limitModels(u.models) : "")
@@ -1508,12 +1738,16 @@ function gatewayLimitBadge(k) {
 // left and when it resets, under its row; with several, each says its
 // window first.
 function gatewayLimitLine(k, u) {
-  const line = el("div", "key-limit" + (u.spent ? " spent" : ""));
+  const line = el("div", "key-limit" + (u.spent || u.unread ? " spent" : ""));
   const parts = [];
   if (keyUsed(k).length > 1) parts.push(perWords(u.period, u.days, u.hours, u));
   if (u.models?.length) parts.push(limitModels(u.models));
-  if (u.tokenLimit) parts.push(t("{used} of {limit} tokens · {left} left", { used: fmtN(u.tokens), limit: fmtN(u.tokenLimit), left: fmtN(u.tokensLeft) }));
-  if (u.costLimit) parts.push(t("{used} of {limit} estimated · {left} left", { used: usd(u.cost), limit: usd(u.costLimit), left: usd(u.costLeft) }));
+  // the usage log is there and can't be read: what it has used isn't
+  // known, and the key is refused until it is (#11204)
+  if (u.unread && u.tokenLimit) parts.push(t("{limit} tokens · use unknown", { limit: fmtN(u.tokenLimit) }));
+  else if (u.tokenLimit) parts.push(t("{used} of {limit} tokens · {left} left", { used: fmtN(u.tokens), limit: fmtN(u.tokenLimit), left: fmtN(u.tokensLeft) }));
+  if (u.unread && u.costLimit) parts.push(t("{limit} estimated · use unknown", { limit: usd(u.costLimit) }));
+  else if (u.costLimit) parts.push(t("{used} of {limit} estimated · {left} left", { used: usd(u.cost), limit: usd(u.costLimit), left: usd(u.costLeft) }));
   // an account limit's stop (pppuuu on Discord): the account's window's
   // share as last read; one that can't be read holds the key
   if (u.usedPct) parts.push(u.accountUsedUnknown ? t("stops at {pct}% of the account · its use can't be read now", { pct: u.usedPct })
@@ -1521,7 +1755,8 @@ function gatewayLimitLine(k, u) {
   const at = new Date(u.reset);
   // an account's window whose reset can't be read now: the key is held
   // to what it spent since the earliest the window can have begun
-  if (u.stopped && u.accountUsedUnknown) parts.push(t("refused until the account's use can be read"));
+  if (u.unread && !u.spent) parts.push(t("refused until magpie's usage can be read"));
+  else if (u.stopped && u.accountUsedUnknown) parts.push(t("refused until the account's use can be read"));
   else if (u.resetUnknown) parts.push(t(u.spent ? "refused until the account's window resets" : "resets with the account's window"));
   else if (u.period !== "total") parts.push(t(u.spent ? "refused until {when}" : "resets {when}", { when: resetClock(at) }));
   else if (u.spent) parts.push(t("refused until reset"));
@@ -1535,6 +1770,7 @@ function gatewayLimitLine(k, u) {
       : t("Counted from {start}; resets {when}", { start: new Date(u.start).toLocaleString(intlLang()), when: at.toLocaleString(intlLang()) }))
     + (u.monthly ? "\n" + t("Renews on day {day} at {time} ({zone}). Next reset: {next}", { day: u.monthly.day, time: limitClock(u.monthly), zone: u.monthly.zone || t("the magpie time zone"), next: limitZoned(at, u.monthly.zone) }) : "")
     + (u.unpriced ? "\n" + t("{n} calls without a known price aren't in the cost", { n: u.unpriced }) : "");
+  if (u.unreadFile) import(new URL("logunread.js", document.baseURI).href).then(() => { line.title += "\n" + logUnreadTip(u.unreadFile); }, () => {});
   return line;
 }
 
@@ -1934,11 +2170,14 @@ const restShown = (r) => !!r && (r.notice && !(Date.parse(r.until) > 0) || new D
 // its card (.hint-row); a touch screen keeps the vendor's words in place.
 // An account its vendor disabled for its terms (by "disabled", Rest.Vendor)
 // says so, with no time: it is out until Check again or Remove (canlee886
-// on X: one of two agy accounts banned, and no row said which).
+// on X: one of two agy accounts banned, and no row said which). A ChatGPT
+// API account OpenAI won't let share its plan (by "ineligible") says that
+// the same way, with Add as ChatGPT: the way that account works (zyh6036
+// on X).
 function restLineOf(r, model, title, name, lifted) {
-  const e = Date.parse(r.until) > 0, why = (r.status ? r.status + " " : "") + t(keyFail(r)), time = restBack(r.notice && !e ? r.at : r.until), off = r.by === "disabled" && !r.notice;
-  const s = el("span", "key-rest" + (off ? " off" : ""), off ? t("Disabled by {vendor}", { vendor: r.vendor || t("the vendor") }) : r.notice ? (model ? model + " " : "") + t(e ? "{why} · resets at {time}" : "{why} since {time}", { why, time }) : (model ? t("{model} resting · {why} · back at {time}", { model, why, time }) : t("Resting · {why} · back at {time}", { why, time })) + (r.probed ? " · " + t("checked in the background, back as soon as it answers") : ""));
-  if (off) title = t("The gateway leaves this account out until you check it again or remove it. Appeal with {vendor} first.", { vendor: r.vendor || t("the vendor") });
+  const e = Date.parse(r.until) > 0, why = (r.status ? r.status + " " : "") + t(keyFail(r)), time = restBack(r.notice && !e ? r.at : r.until), nope = r.by === "ineligible" && !r.notice, off = r.by === "disabled" && !r.notice || nope;
+  const s = el("span", "key-rest" + (off ? " off" : ""), nope ? t("Not eligible for subscription sharing") : off ? t("Disabled by {vendor}", { vendor: r.vendor || t("the vendor") }) : r.notice ? (model ? model + " " : "") + t(e ? "{why} · resets at {time}" : "{why} since {time}", { why, time }) : (model ? t("{model} resting · {why} · back at {time}", { model, why, time }) : t("Resting · {why} · back at {time}", { why, time })) + (r.probed ? " · " + t("checked in the background, back as soon as it answers") : ""));
+  if (off) title = nope ? t("The gateway leaves this account out until you check it again or remove it.") : t("The gateway leaves this account out until you check it again or remove it. Appeal with {vendor} first.", { vendor: r.vendor || t("the vendor") });
   const go = el("button", "text key-unrest", t(off ? "Check again" : "Try now"));
   go.onclick = async (e) => {
     e.stopPropagation();
@@ -1953,11 +2192,17 @@ function restLineOf(r, model, title, name, lifted) {
   // its .hint lines: .key-rest-said, then .key-rest-why (what the rest
   // means, and what Try now does)
   const line = el("div", "key-rest-line hint-row", s), add = (c, x) => line.append(el("span", "hint key-rest-" + c, x));
-  if (r.error) add("said", r.error);
+  // the vendor's words, magpie's hint after them in the reader's language
+  if (r.error) add("said", tHint(r.error));
   add("why", r.notice ? t(e ? "The gateway asks it again; this shows until the limit resets" : "The gateway asks it again; this shows until a request on it is answered") : title);
   // a key reaches the card: a notice has no Try now to stop on
   if (r.notice) s.tabIndex = 0;
   else line.append(go), add("why", t(off ? "The next request asks it again. Refused again, it stays out." : "Ends the rest: the next request asks it again. Refused again, it rests again."));
+  if (nope) {
+    const as = el("button", "text key-as-chatgpt", t("Add as ChatGPT"));
+    as.onclick = (e) => { e.stopPropagation(); pluginSignIn("codex", e); };
+    line.append(as);
+  }
   return line;
 }
 

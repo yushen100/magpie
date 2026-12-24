@@ -307,6 +307,22 @@ func TestRuleUnreadyMember(t *testing.T) {
 	if b.n() != 1 || a.n() != 2 {
 		t.Fatalf("a %d b %d", a.n(), b.n())
 	}
+	// and so do the turn's tool rounds, which stay where they are: the
+	// turn whose first request b failed too
+	for _, session := range []string{"two", "one"} {
+		code, out = postAs(t, s, session, chat(long(25000), nil, 1, ""))
+		r = lastRoute(s)
+		if code != 200 || !strings.Contains(out, "from ka") || !r.Rule.Held || r.Rule.Use != "b/big" || !r.Rule.Unready || r.Rule.Instead != "" {
+			t.Fatalf("%s, tool round: %d %s %+v", session, code, out, r.Rule)
+		}
+	}
+	// b's rest over, the turn goes back to it, and the rule is as it was
+	s.UnrestAll("b")
+	code, out = postAs(t, s, "two", chat(long(25000), nil, 2, ""))
+	r = lastRoute(s)
+	if code != 200 || !strings.Contains(out, "from kb") || !r.Rule.Held || r.Rule.Unready {
+		t.Fatalf("tool round after the rest: %d %s %+v", code, out, r.Rule)
+	}
 }
 
 // A rule for images sends them where they are seen; without one, they go
@@ -333,6 +349,56 @@ func TestRuleImages(t *testing.T) {
 		if e.ID == "group/r" && (!e.Images || e.Context != 1000000) {
 			t.Fatalf("catalog: %+v", e)
 		}
+	}
+}
+
+// An image is one however it came: attached as a file, or given back by a
+// tool, in the turn or before it. A file that is no image, and a tool's
+// words, are none (#10133: a conversation of screenshots an agent read never
+// matched the rule).
+func TestRuleImagesAttachedAndToolRead(t *testing.T) {
+	const png = "data:image/png;base64,aGVsbG8="
+	user := func(parts string) string {
+		return `{"model":"group/r","messages":[{"role":"user","content":[{"type":"text","text":"look"},` + parts + `]}]}`
+	}
+	for _, tc := range []struct {
+		name, path, body string
+		n                int
+	}{
+		{"chat file", "/v1/chat/completions", user(`{"type":"file","file":{"filename":"shot.png","file_data":"` + png + `"}}`), 1},
+		{"chat file, bare base64", "/v1/chat/completions", user(`{"type":"file","file":{"filename":"shot.PNG","file_data":"aGVsbG8="}}`), 1},
+		{"chat pdf", "/v1/chat/completions", user(`{"type":"file","file":{"filename":"a.pdf","file_data":"data:application/pdf;base64,aGVsbG8="}}`), 0},
+		{"responses file", "/v1/responses", `{"model":"group/r","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"look"},{"type":"input_file","filename":"shot.png","file_data":"` + png + `"}]}]}`, 1},
+		{"chat tool", "/v1/chat/completions", `{"model":"group/r","messages":[{"role":"user","content":"look"},` +
+			`{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"Read","arguments":"{}"}}]},` +
+			`{"role":"tool","tool_call_id":"c1","content":[{"type":"text","text":"shot.png"},{"type":"image_url","image_url":{"url":"` + png + `"}}]},` +
+			`{"role":"assistant","content":"a cat"},{"role":"user","content":"go on"}]}`, 1},
+		{"chat tool, words", "/v1/chat/completions", `{"model":"group/r","messages":[{"role":"user","content":"look"},` +
+			`{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"Read","arguments":"{}"}}]},` +
+			`{"role":"tool","tool_call_id":"c1","content":[{"type":"text","text":"shot.png"}]},` +
+			`{"role":"assistant","content":"a cat"},{"role":"user","content":"go on"}]}`, 0},
+		{"messages tool", "/v1/messages", `{"model":"group/r","max_tokens":64,"messages":[{"role":"user","content":"look"},` +
+			`{"role":"assistant","content":[{"type":"tool_use","id":"c1","name":"Read","input":{}}]},` +
+			`{"role":"user","content":[{"type":"tool_result","tool_use_id":"c1","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"aGVsbG8="}}]}]},` +
+			`{"role":"assistant","content":"a cat"},{"role":"user","content":"go on"}]}`, 1},
+		{"responses tool", "/v1/responses", `{"model":"group/r","input":[{"type":"message","role":"user","content":"look"},` +
+			`{"type":"function_call","call_id":"c1","name":"view","arguments":"{}"},` +
+			`{"type":"function_call_output","call_id":"c1","output":[{"type":"input_image","image_url":"` + png + `"}]},` +
+			`{"type":"message","role":"assistant","content":[{"type":"output_text","text":"a cat"}]},{"type":"message","role":"user","content":"go on"}]}`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _ := ruled(t, provider.Rule{Use: "b/big", Images: true})
+			noVision(t)
+			w := httptest.NewRecorder()
+			s.Handler().ServeHTTP(w, httptest.NewRequest("POST", tc.path, strings.NewReader(tc.body)))
+			want := "from ka"
+			if tc.n == 1 {
+				want = "from kb"
+			}
+			if r := lastRoute(s); w.Code != 200 || !strings.Contains(w.Body.String(), want) || r.Rule == nil || r.Rule.N != tc.n || r.Rule.Images != (tc.n == 1) {
+				t.Fatalf("%d %s %+v", w.Code, w.Body.String(), r.Rule)
+			}
+		})
 	}
 }
 

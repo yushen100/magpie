@@ -28,6 +28,9 @@ type keyRow struct {
 	Used    *budget.Status   `json:"used,omitempty"`
 	UsedAll []budget.Status  `json:"usedAll,omitempty"`
 	Spend   *budget.Spending `json:"spend,omitempty"`
+	// SkydiveUsed is the seconds of its SkydiveMinutes used today, nil
+	// for a key without them and when it can't be read
+	SkydiveUsed *int `json:"skydiveUsed,omitempty"`
 }
 
 // keyModelJSON is a model a gateway key may be held to, as its picker
@@ -85,6 +88,12 @@ func withLimits(keys []access.Key) []keyRow {
 		if len(row.UsedAll) > 0 {
 			row.Used = &row.UsedAll[0]
 		}
+		if k.SkydiveMinutes > 0 {
+			if used, err := access.SkydiveUsed(k.ID); err == nil {
+				s := int(used.Seconds())
+				row.SkydiveUsed = &s
+			}
+		}
 		out = append(out, row)
 	}
 	return out
@@ -104,7 +113,8 @@ func callerKeyRoutes(mux *http.ServeMux) {
 			// is waited for here
 			go remoteAccountsJSON(context.Background())
 		}
-		writeJSON(w, map[string]any{"keys": withLimits(keys), "accountNames": provider.AccountNames(), "accountGroups": accountGroupsJSON(), "usageHidden": settings.Load().GatewayKeysUsageHidden})
+		set := settings.Load()
+		writeJSON(w, map[string]any{"keys": withLimits(keys), "accountNames": provider.AccountNames(), "accountGroups": accountGroupsJSON(), "usageHidden": set.GatewayKeysUsageHidden, "skydive": set.Skydive})
 	})
 	// the keys' usage lines hidden on the Gateway page, or shown again
 	// (GatewayKeysUsageHidden, chen on Discord): kept in settings.json, so
@@ -252,6 +262,9 @@ func callerKeyRoutes(mux *http.ServeMux) {
 		// don't chat with them: /v1/images and /v1/videos hold a key to its
 		// models as chat does (keyHolds), so a key held to some models had
 		// no way to be let draw but All models (aipha2025 on X)
+		// One disabled in Settings › Models is left out, as a chat model is:
+		// every route refuses it.
+		disabled := provider.DisabledPattern()
 		for _, p := range provider.All() {
 			if !p.On() {
 				continue
@@ -266,18 +279,20 @@ func callerKeyRoutes(mux *http.ServeMux) {
 				unticked[id] = hidden && (!seen || was)
 			}
 			for _, m := range gateway.Drawers(p) {
-				media = append(media, m)
-				untick(m.ID, p.DrawerHidden(m.ID))
+				if disabled(p.ID, m.ID) == "" {
+					media = append(media, m)
+					untick(m.ID, p.DrawerHidden(m.ID))
+				}
 			}
 			for _, m := range gateway.Videomakers(p) {
-				media = append(media, m)
-				untick(m.ID, p.VideomakerHidden(m.ID))
+				if disabled(p.ID, m.ID) == "" {
+					media = append(media, m)
+					untick(m.ID, p.VideomakerHidden(m.ID))
+				}
 			}
 			// and the audio, embedding and rerank models, which a held key
-			// is held to as well (#8073; modelAllowed): a model that is off
-			// is left out
+			// is held to as well (#8073; modelAllowed)
 			if !p.DecideOnly() && !p.ServesNone() {
-				disabled := provider.DisabledPattern()
 				ms := p.AudioModels()
 				ms = append(ms, gateway.RetrievalModels(p, catalog.ServesEmbedding)...)
 				ms = append(ms, gateway.RetrievalModels(p, catalog.ServesRerank)...)
@@ -285,6 +300,19 @@ func callerKeyRoutes(mux *http.ServeMux) {
 					if disabled(p.ID, m.ID) == "" {
 						media = append(media, m)
 						untick(m.ID, p.APIModelHidden(m.ID))
+					}
+				}
+			}
+			// and an OpenAI key's Decisions models, held to at
+			// /v1/decisions and System One: one not ticked to chat with
+			// too (gpt-6-luna on a key kept for Decisions, new_niu_ma on
+			// X) was in no list to pick from. One unticked in the editor's
+			// Decisions row is left out, not folded: unlike the kinds
+			// above, no route serves it (provider.OpenAIDecides).
+			if !p.DecideOnly() {
+				for _, id := range p.OpenAIDecisionModels() {
+					if !p.APIModelHidden(id) && disabled(p.ID, id) == "" {
+						media = append(media, catalog.Model{ID: id})
 					}
 				}
 			}

@@ -2,9 +2,116 @@
 // Never mask as lists, Masked words as dots until Show (the redact
 // plugin's part of Settings). Run after app.js, whose helpers it shares
 // (el, icon, openPicker, modelOpt, prefWrite, api), and before start.js
-// draws Settings. It wraps renderRedact, so app.js carries none of it: the row
-// shows while anything is masked, after the masked-words rows, and then
-// the providers sent unmasked (unmaskedRow).
+// draws Settings. renderRedact, the tab's rows, is here too, and what follows
+// it adds to them, so app.js carries none of it: Instead of masking shows
+// while anything is masked, after the masked-words rows, and then the
+// providers sent unmasked (unmaskedRow).
+
+// REDACT_KINDS are redact.Categories as Settings lists them: id, name,
+// what it finds, and whether it is masked until the user chooses (a Go test
+// holds the ids and the defaults to redact's). The ones in nearly every
+// coding request (the agent's folder, logs, configs) are off.
+const REDACT_KINDS = [
+  ["ssn", "Social Security numbers", "US SSNs, in the ranges that are given out", true],
+  ["passport", "Passport numbers", "After the word passport, 护照 or パスポート", true],
+  ["iban", "IBANs", "Bank account numbers whose checksum adds up", true],
+  ["birthday", "Birthdays", "A date after birthday, DOB, born or 生日; a date alone stays", true],
+  ["mac", "MAC addresses", "A network card's hardware address", true],
+  ["serial", "Serial numbers", "After S/N, Serial or 序列号", true],
+  ["uscc", "China's Unified Social Credit Codes", "Labeled 18-character business codes with a valid checksum", false],
+  ["home", "User name in home folders", "The name in /Users/name, /home/name and C:\\Users\\name. Off by default: agents send their folder with every request", false],
+  ["userhost", "User and computer names", "user@host in a shell prompt or an ssh command, and hostname or user lines", false],
+  ["ip", "Public IP addresses", "Private, local and documentation addresses stay. Off by default: logs and configs are full of them", false],
+  ["bucket", "Cloud storage buckets", "The bucket in s3://, gs://, oss://, cos:// and storage URLs; the path in it stays", false],
+];
+
+// renderRedact: what the gateway masks before a request goes to a vendor —
+// secrets, personal data, the user's own words — and puts back in what the
+// vendor answers. The page says it in three parts under what masking did
+// (Insights › Masking): how it is found (the local model first, then the
+// rules), what to mask, what is shared.
+function renderRedact(s, keep) {
+  const box = $("#redactList"), find = $("#findList"), share = $("#shareList");
+  box.replaceChildren();
+  find.replaceChildren();
+  share.replaceChildren();
+  // masking's one switch (plugins/redact/settings.js) and what it did
+  $("#maskMasterList")?.replaceChildren();
+  featOff(box, s, "redact", t("Nothing is masked until it is on. Choosing anything to mask below turns it on"));
+  const rowIn = (into, name, sub, ...tools) => {
+    const r = el("div", "row pref");
+    const who = el("div", "who");
+    who.append(el("div", "name", name), el("div", "sub", sub));
+    const val = el("div", "val");
+    val.append(...tools);
+    r.append(who, val);
+    into.append(r);
+    return r;
+  };
+  const row = (...a) => rowIn(box, ...a);
+  const onOff = (on, fn) => segs([["off", t("Off")], ["on", t("On")]], on ? "on" : "off", (v) => fn(v === "on"));
+  row(t("Mask secrets"), t("API keys, private keys, tokens and passwords go to vendors as placeholders, and come back as they were"),
+    onOff(s.redact, (redact) => savePrefs({ ...keep, redact })));
+  if (s.redact) row(t("Keep a key's form"), t("A key goes as a made-up one of the same form (sk_… stays sk_…), not a placeholder, and comes back as it was"),
+    onOff(s.redactShape, (redactShape) => savePrefs({ ...keep, redactShape }))).id = "redactShapeRow";
+  row(t("Mask personal data"), t("Emails, phone numbers, ID and bank card numbers too. Turning it on turns on Hide accounts as well"),
+    onOff(s.redactPersonal, (redactPersonal) => {
+      if (redactPersonal) window.hideAccounts?.set(true, true);
+      savePrefs({ ...keep, redactPersonal });
+    }));
+  if (s.redactPersonal) for (const [id, name, sub, on] of REDACT_KINDS) {
+    const kinds = s.redactKinds || {};
+    const r = el("div", "row pref redact-kind");
+    r.dataset.redact = id;
+    const who = el("div", "who");
+    who.append(el("div", "name", t(name)), el("div", "sub", t(sub)));
+    const val = el("div", "val");
+    val.append(onOff(kinds[id] ?? on, (v) => savePrefs({ ...keep, redactKinds: { ...kinds, [id]: v } })));
+    r.append(who, val);
+    box.append(r);
+  }
+  row(t("Masked words in any case"), t("A word also matches in other capitals: Nightjar masks NIGHTJAR and nightjar too"),
+    onOff(s.redactWordsAnyCase, (redactWordsAnyCase) => savePrefs({ ...keep, redactWordsAnyCase }))).id = "redactWordsAnyCaseRow";
+  row(t("Whole words only"), t("A word is not masked inside a longer one: ABC masks ABC and 'ABC' but not XABCD, and 123456 not 0.123456"),
+    onOff(s.redactWordsWhole, (redactWordsWhole) => savePrefs({ ...keep, redactWordsWhole }))).id = "redactWordsWholeRow";
+  renderRedactRules(s, row);
+  renderMaskActions(s);
+  modDraw("renderMaskTry", () => import("../../masktry.js"), () => renderMaskTry(s));
+  // masking turned off as a whole (maskingOff) masks nothing, as masking.Live
+  const masking = !s.maskingOff && (s.redact || s.redactPersonal);
+  const why = t("Turn on Mask secrets or Mask personal data first");
+  privacyModelRow(find, masking ? "" : why);
+  const always = el("span", "static-pill" + (masking ? " on" : ""), masking ? t("Always on") : t("Off"));
+  rowIn(find, t("Rules"), masking ? t("Keys, tokens, emails and numbers whose checksum adds up: patterns that are certain, checked on every request") : why, always).id = "maskRulesRow";
+  if (window.hideAccounts) rowIn(share, t("Hide accounts"), t("Email addresses, account names, and the names and addresses you gave providers are blurred on every page, for a screenshot to share"),
+    onOff(window.hideAccounts.on(), (on) => { window.hideAccounts.set(on); renderSettings(); }));
+  // shown only while accounts are hidden, like Keep a key's form
+  if (window.hideAccounts?.on()) rowIn(share, t("Hide provider names too"), t("Off, the names you gave providers stay in sight, and only their addresses and accounts are blurred"),
+    onOff(window.hideAccounts.names(), (on) => { window.hideAccounts.names(on); renderSettings(); })).id = "hideProviderNamesRow";
+  // what the last requests said, on Routing and Gateway (llxth1 on X);
+  // off, the gateway keeps none of it (gateway/request_text.go). In
+  // gateway mode off unless turned on here (TuChuan9527 on X)
+  rowIn(share, t("Show request content"), t("What the last requests said, on the Routing and Gateway pages, kept in memory only. Off, magpie keeps none of it"),
+    onOff(!s.requestTextHidden, (on) => savePrefs({ ...keep, hideRequestText: !on, showRequestText: on }))).id = "hideRequestTextRow";
+  rowIn(share, t("Turn off telemetry for all agents"), t("Over each agent's own Telemetry switch, an agent found later too"),
+    onOff(s.agentTelemetryOff, (off) => writingPrefs(api("settings/agent-telemetry", { off })).then((ns) => {
+      prefs = state.settings = ns;
+      // as an agent's own switch says (telemetryRow): read when it starts
+      status(ns.refused || t("Takes effect when each agent next starts"), ns.refused ? "err" : "ok");
+      renderSettings();
+      refreshAfterSync();
+    }, settingsErr))).id = "agentTelemetryAllRow";
+  rowIn(share, t("Count me as a user"), t("Once a day, a random id for this computer with magpie's version and system"),
+    onOff(!s.noStats, (on) => savePrefs({ ...keep, noStats: !on })));
+  if (!s.noStats) rowIn(share, t("Share the agents, providers, models and plugins I use"), t("With it, by magpie's own ids: which and how many (your own provider is “custom”), and Plugins page and partner counts. To usemagpie.ai: which of Discover's plugins and market MCP servers are here, and shared groups, rules and instructions you imported. No names, addresses, accounts, keys or usage"),
+    onOff(!s.noUsageStats, (on) => savePrefs({ ...keep, noUsageStats: !on })));
+  if (!featureHides($('#nav button[data-view="masking"]'))) {
+    const open = el("button", "", t("Open"));
+    open.type = "button";
+    open.onclick = () => openMaskRecord(0);
+    rowIn($("#maskMasterList") || box, t("What was masked"), t("Each request masking changed, what the vendor saw, and how, on Insights › Masking"), open).id = "maskWhatRow";
+  }
+}
 
 // a rule's kind as its placeholders have it (redact.RuleKind)
 function maskRuleKind(k) {
@@ -688,7 +795,8 @@ function privacyModelRow(box, why) {
 // foot, and PP-OCR with Hold back another under it; devjia on Discord:
 // How it's found's Advanced and the page's own were two on one page).
 // It holds each part's rows in the page's order (moreRows): the local
-// model's (pmfolder.js), PP-OCR's (ocrRow), the images' own, then how
+// model's (pmfolder.js), PP-OCR's (ocrRow), the images' own, how a new
+// routing group is masked (newGroupsRow), then how
 // long recorded gateway conversations are kept (sessions' settings.js),
 // then the skill check's switch (skillcheckpref.js, gandli on X).
 // It goes when no part has a row. A part says whether a value of its
@@ -845,25 +953,83 @@ function ocrRow(s) {
     }
     wordFocusBack(f);
     ruleBulk(s, rsel);
-    if (s.redact || s.redactPersonal || (s.redactWords || []).length) redactRouteRow(s);
+    const live = maskMasterRow(s, keep);
+    if (live) redactRouteRow(s);
     unmaskedRow(s);
     maskSetRow(s, ssel);
     // after the rules in how a value is found, waiting with them while
     // nothing is masked
     const find = $("#findList");
+    const finds = live && (s.redact || s.redactPersonal);
     // the local model's rows go with it (privacyModelRow draws none then)
-    if (!(s.redact || s.redactPersonal)) privacyFold("pm", []);
-    if (find) imageRows(find, s, keep, s.redact || s.redactPersonal ? "" : t("Turn on Mask secrets or Mask personal data first"));
+    if (!finds) privacyFold("pm", []);
+    newGroupsRow(s, keep, live);
+    if (find) imageRows(find, s, keep, finds ? "" : t("Turn on Mask secrets or Mask personal data first"));
   };
 }
 
+// newGroupsRow: how a routing group starts masked as it is made (bxgz233
+// on X, whose groups change often), in the group editor's own words. It
+// changes no group there is, so few set it: under Advanced. Out of sight
+// while nothing is masked or routing groups are off in Plugins › Built-in.
+function newGroupsRow(s, keep, live) {
+  if (!live || featuresOff.has("groups")) return void privacyFold("groups", []);
+  const r = el("div", "row pref new-groups-row");
+  r.id = "redactNewGroupsRow";
+  const who = el("div", "who"), val = el("div", "val");
+  who.append(el("div", "name", t("New routing groups")));
+  val.append(segs([["", t("Follow providers")], ["on", t("Always masked")]], s.redactNewGroups ? "on" : "", (v) => savePrefs({ ...keep, redactNewGroups: v === "on" })));
+  r.append(who, val);
+  privacyFold("groups", [r], !!s.redactNewGroups);
+}
+
+// maskMasterRow: masking's one switch, first on the page (hgk0x on X: the
+// masking page's Turn off sent them here, and nothing here said whether
+// masking as a whole was off). Off (maskingOff) masks nothing, the user's
+// own words neither, and keeps every choice under it, which applies again
+// once it is on (masking.Live); on with nothing chosen, it masks secrets.
+// It reads on as the masker is: a choice made, masking not turned off.
+// Turned off, the choices under it wait out of sight; with nothing chosen
+// they stay, to choose from. It returns whether masking is on.
+function maskMasterRow(s, keep) {
+  const list = $("#maskMasterList");
+  const chosen = !!(s.redact || s.redactPersonal || s.redactWords?.length);
+  const live = !s.maskingOff && chosen;
+  // off in Plugins › Built-in, its own row (featOff) says so in its place
+  const drawn = !!list && s.builtins?.find((f) => f.id === "redact")?.on !== false;
+  for (const id of ["findList", "redactList", "maskActList", "maskTryList"]) {
+    const l = $("#" + id), h = l?.previousElementSibling;
+    if (!l) continue;
+    l.hidden = drawn && !!s.maskingOff;
+    if (h?.classList.contains("row-head")) h.hidden = l.hidden;
+  }
+  if (!drawn) return live;
+  const r = el("div", "row pref");
+  r.id = "maskMasterRow";
+  const who = el("div", "who");
+  who.append(el("div", "name", t("Masking")));
+  if (!live) who.append(el("div", "sub", t(s.redactWords?.length ? "Requests go to vendors as they are, your masked words too" : "Requests go to vendors as they are")));
+  const val = el("div", "val");
+  val.append(segs([["off", t("Off")], ["on", t("On")]], live ? "on" : "off", (v) => {
+    if (v === "off") return savePrefs({ ...keep, maskingOff: true });
+    if (s.redactPersonal) window.hideAccounts?.set(true, true);
+    savePrefs({ ...keep, maskingOff: false, ...(chosen ? {} : { redact: true }) });
+  }));
+  r.append(who, val);
+  list.prepend(r);
+  return live;
+}
+
 // Plugins › Built-in › Masking's own line (featGo): on, with nothing
-// chosen to mask, it says so beside the way to Settings › Privacy & Security, where
+// chosen to mask or masking turned off in Settings, it says so beside the way to Settings › Privacy & Security, where
 // what to mask is chosen (the scattered settings audit after netube99 on X)
 featWho.redact = (line, f) => {
   if (!f.on) return;
   // Settings' own read: /api/state's has no masking fields
-  const say = () => { const s = prefs; if (s && !(s.redact || s.redactPersonal || s.redactWords?.length)) line.prepend(el("span", "warn", t("Nothing is masked yet")), line.childNodes.length ? " · " : ""); };
+  const say = () => {
+    const s = prefs;
+    if (s && (s.maskingOff || !(s.redact || s.redactPersonal || s.redactWords?.length))) line.prepend(el("span", "warn", t(s.maskingOff ? "Masking is off: requests go to vendors as they are" : "Nothing is masked yet")), line.childNodes.length ? " · " : "");
+  };
   if (prefs) say(); else loadSettings().then(say, () => {});
 };
 

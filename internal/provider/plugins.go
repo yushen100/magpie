@@ -233,6 +233,13 @@ func (p Provider) PluginProvider() string {
 	return p.Account.plugin.ID
 }
 
+// OfficialPlugin is whether p is served by one of the community's plugins,
+// magpie's own (plugin.Official), whose code is read here, rather than
+// somebody else's.
+func (p Provider) OfficialPlugin() bool {
+	return p.IsPlugin() && plugin.Official(p.Account.plugin.Spec)
+}
+
 // DropsOutputCap says whether p's requests go without the reply limit
 // the client named: a ChatGPT sign-in's backend refuses max_output_tokens
 // (codexBody, siwcBody), so a reply asked for one token runs whole.
@@ -378,6 +385,26 @@ var npmBase = map[string]string{
 // (SetModelID): what the plugin says of its model (its API, tiers, price)
 // holds under either.
 func pluginModel(pp plugin.Provider, id string) (plugin.Model, bool) {
+	if m, ok := pluginOwnModel(pp, id); ok {
+		return m, true
+	}
+	if len(sharedModelIDs()) == 0 {
+		return plugin.Model{}, false
+	}
+	if own := modelIDsOf(PluginID(pp.ID)).ownOf(id); own != id {
+		for _, m := range pp.Models {
+			if m.ID == own {
+				return m, true
+			}
+		}
+	}
+	return plugin.Model{}, false
+}
+
+// pluginOwnModel is pluginModel by the plugin's own id alone, not one the
+// user lists another of its models by: what a price is read by
+// (listPriceAs).
+func pluginOwnModel(pp plugin.Provider, id string) (plugin.Model, bool) {
 	for _, m := range pp.Models {
 		if m.ID == id {
 			return m, true
@@ -389,16 +416,6 @@ func pluginModel(pp plugin.Provider, id string) (plugin.Model, bool) {
 		for _, m := range pp.Models {
 			if m.ID == now {
 				m.ID, m.APIID = id, id
-				return m, true
-			}
-		}
-	}
-	if len(sharedModelIDs()) == 0 {
-		return plugin.Model{}, false
-	}
-	if own := modelIDsOf(PluginID(pp.ID)).ownOf(id); own != id {
-		for _, m := range pp.Models {
-			if m.ID == own {
 				return m, true
 			}
 		}

@@ -34,7 +34,7 @@ const (
 )
 
 // artifactAPICalls are the page runtime's POSTs, under <page>/_api/.
-var artifactAPICalls = []string{"db", "publish", "meta", "upload", "assets", "sample", "comments"}
+var artifactAPICalls = []string{"db", "publish", "meta", "search", "upload", "assets", "sample", "comments", "reads", "session", "endpoints", "server"}
 
 // artifactAPICall: r is a page's call into its runtime's API, which
 // corsGuard lets through from Origin: null, as artifactPageRead lets its
@@ -106,17 +106,20 @@ func artifactAPIOpen(w http.ResponseWriter, r *http.Request, token string, caps 
 
 // artifactCall is one store call, as runtime.js sends it.
 type artifactCall struct {
-	Token      string            `json:"t"`
-	Op         string            `json:"op"`
-	Path       string            `json:"path"`
-	Data       map[string]any    `json:"data"`
-	Collection string            `json:"collection"`
-	Where      []artifact.Filter `json:"where"`
-	OrderBy    string            `json:"orderBy"`
-	Desc       bool              `json:"desc"`
-	Limit      int               `json:"limit"`
-	Holder     string            `json:"holder"`
-	TTLMs      int64             `json:"ttlMs"`
+	Token      string               `json:"t"`
+	Op         string               `json:"op"`
+	Path       string               `json:"path"`
+	Data       map[string]any       `json:"data"`
+	Collection string               `json:"collection"`
+	Where      []artifact.Filter    `json:"where"`
+	OrderBy    string               `json:"orderBy"`
+	Desc       bool                 `json:"desc"`
+	Limit      int                  `json:"limit"`
+	StartAfter string               `json:"startAfter"`
+	Ops        []artifact.Op        `json:"ops"`
+	Reads      []artifact.ReadCheck `json:"reads"`
+	Holder     string               `json:"holder"`
+	TTLMs      int64                `json:"ttlMs"`
 }
 
 func (s *Server) artifactDB(w http.ResponseWriter, r *http.Request) {
@@ -160,8 +163,13 @@ func (s *Server) artifactDB(w http.ResponseWriter, r *http.Request) {
 		}
 	case "query":
 		var docs []*artifact.Doc
-		if docs, err = db.Run(artifact.Query{Collection: c.Collection, Where: c.Where, OrderBy: c.OrderBy, Desc: c.Desc, Limit: c.Limit}); err == nil {
+		if docs, err = db.Run(artifact.Query{Collection: c.Collection, Where: c.Where, OrderBy: c.OrderBy, Desc: c.Desc, Limit: c.Limit, StartAfter: c.StartAfter}); err == nil {
 			out = map[string]any{"docs": docs}
+		}
+	case "count":
+		var count int
+		if count, err = db.Count(artifact.Query{Collection: c.Collection, Where: c.Where}); err == nil {
+			out = map[string]any{"count": count}
 		}
 	case "set":
 		err = db.Set(c.Path, c.Data)
@@ -169,6 +177,10 @@ func (s *Server) artifactDB(w http.ResponseWriter, r *http.Request) {
 		err = db.Update(c.Path, c.Data)
 	case "delete":
 		err = db.Delete(c.Path)
+	case "batch":
+		err = db.Batch(c.Ops)
+	case "commit_tx":
+		err = db.CommitTx(c.Reads, c.Ops)
 	case "acquire":
 		var l *artifact.Lease
 		// in milliseconds, held under an hour first so a huge one can't
@@ -182,7 +194,11 @@ func (s *Server) artifactDB(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var de *artifact.DBError
 		if errors.As(err, &de) {
-			artifactAPIError(w, http.StatusBadRequest, de.Code, de.Message)
+			status := http.StatusBadRequest
+			if de.Code == "conflict" || de.Code == "aborted" {
+				status = http.StatusConflict
+			}
+			artifactAPIError(w, status, de.Code, de.Message)
 			return
 		}
 		if errors.Is(err, artifact.ErrNotFound) {
@@ -256,7 +272,7 @@ func (s *Server) artifactEvents(w http.ResponseWriter, r *http.Request) {
 				}
 				newest = c.Version
 				line = fmt.Sprintf("data: {\"version\":%d}\n\n", c.Version)
-			case c.Comments:
+			case c.Comments, c.Link:
 				// the shell's (artifactShellEvents), not the page's
 				continue
 			case c.Paths == nil:

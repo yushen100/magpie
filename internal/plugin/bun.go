@@ -28,28 +28,29 @@ import (
 	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/source"
 	"github.com/yetone/magpie/internal/stall"
+	"github.com/yetone/magpie/internal/update"
 )
 
 // BunVersion is the Bun magpie downloads to run plugins with the first
 // time one is needed, and the oldest it runs them on: newer releases are
 // taken as they come (see CheckBun). Update bunSums below, testenv.MinBun
 // and test.yml's bun-version when it changes.
-const BunVersion = "1.4.2"
+const BunVersion = "1.5.0"
 
 // bunSums are the SHA-256s of BunVersion's builds, from Bun's own
 // SHASUMS256.txt. They let the default Bun be downloaded through a mirror
 // when Bun's GitHub release page can't be reached.
 var bunSums = map[string]string{
-	"bun-darwin-aarch64.zip":             "90987a3a16d7db556d886ac3d551e7b6d3edf0a1cf43acaed622e8676be1d12f",
-	"bun-darwin-x64.zip":                 "80520d7e17526308c9185d261679ac6d27798d3803a0e9f7ff9121ab8affb012",
-	"bun-linux-aarch64.zip":              "54328bbc2d9c8e0c9f892c544d66c57a83b84139e34909e5ee81758f1ac8fda7",
-	"bun-linux-x64-baseline.zip":         "c678040f14fe0440eb839d37cbd0ce4c051a32da72806ac97de6a6aab6bf728f",
-	"bun-linux-aarch64-musl.zip":         "71760b6c8ea30623b81a4907cb815d48e2ea266f2e73e751534a44a0607950df",
-	"bun-linux-x64-musl-baseline.zip":    "76e1db84e98f22f78de0a87e309bfbbf297732847f9720db36750646c85c8c18",
-	"bun-windows-x64-baseline.zip":       "78c221c2376f79731ccf4e4af0b3bb46d81fefa3296c5abee09ad8a1b21e68c6",
-	"bun-windows-aarch64.zip":            "a7a16b876a305fd1029c66dbd27007b4f6112ae896532f675878731a21e50cfd",
-	"bun-linux-aarch64-android.zip":      "a1c7e2983f1bb65146beb256a4d72449f23042412bc2cf278aa6397ba27e0274",
-	"bun-linux-x64-android-baseline.zip": "fe36d8d4795e0eadc22fb6696d44d168491c2e5b9b7cbb12b8c96b0c0c40a4f9",
+	"bun-darwin-aarch64.zip":             "f194c2c97c18cf3b1e55b5be86bcc6f31d8fb614e196da266986df44027e6e67",
+	"bun-darwin-x64.zip":                 "02fc11bf84ae4fc0ff8b63e744f4e25599a277109e144f65b0e2f491bc9e29d5",
+	"bun-linux-aarch64.zip":              "24f0230bcb70747cf48920197a22ba4e057d67636381a3a764b6a77f7062f159",
+	"bun-linux-x64-baseline.zip":         "95e57eecbe15d4570b0353bad0e9eee33656c8a4e533aee867781adbe2da701d",
+	"bun-linux-aarch64-musl.zip":         "b5f0ded586b0df8b01e6ed6747c7e34fe3deed2f3e2a5600c5c43172b2af2d43",
+	"bun-linux-x64-musl-baseline.zip":    "a68553da0160d45be95d8eca6d4a34320877edf6e5b81286d69080cd956bfa74",
+	"bun-windows-x64-baseline.zip":       "b6f2774ac46a886adfc51882b1246fb2bc7ea54eda23de045877c09c65990238",
+	"bun-windows-aarch64.zip":            "57487677cf4310a3770b6eab8758611cb267a40b50df5f13eefd0bcdff2e42c5",
+	"bun-linux-aarch64-android.zip":      "9610f78e357d65578f6ce79f0737c8b7ac9e4f0388df43f9986da330b58552df",
+	"bun-linux-x64-android-baseline.zip": "3f2dd66e873a68f19608068669e6c40d8da73d66e3b84e63bf7353d1151bce41",
 }
 
 func bunChecksum(version, target string) string {
@@ -275,6 +276,29 @@ func HasBun() bool {
 	return haveBun(inUseLocked())
 }
 
+// bunOutgrown is whether the Buns magpie downloaded here are all older
+// than it runs now: a magpie update raised BunVersion past them, and
+// nothing has downloaded the new one yet. HasBun is false then too, but
+// unlike on a machine that never had a Bun, plugins ran here before the
+// update, so the one that replaces theirs is downloaded without asking.
+func bunOutgrown() bool {
+	if os.Getenv("MAGPIE_BUN") != "" {
+		return false
+	}
+	bunMu.Lock()
+	defer bunMu.Unlock()
+	if haveBun(inUseLocked()) {
+		return false
+	}
+	es, _ := os.ReadDir(bunRoot())
+	for _, e := range es {
+		if v := e.Name(); e.IsDir() && bunVersionRe.MatchString(v) && update.Newer(BunVersion, v) && haveBun(v) {
+			return true
+		}
+	}
+	return false
+}
+
 func downloadBun(ctx context.Context, version, exe string) error {
 	target, err := bunTarget()
 	if err != nil {
@@ -445,6 +469,7 @@ func getURLOnce(ctx context.Context, url string, limit int64, mirror bool, to io
 // where bun wouldn't find it itself (registryEnv): one set in magpie, the
 // login shell's, or npm's registry in China with the 「国内镜像」 switch on
 // (its packages are npm's own, checked against the integrity npm gave).
+// One that downloads gives up on a server that says nothing (silenceEnv).
 var bunCommand = func(ctx context.Context, bun, dir string, args ...string) *exec.Cmd {
 	cmd := command(ctx, bun, args...)
 	cmd.Dir = dir
@@ -454,6 +479,8 @@ var bunCommand = func(ctx context.Context, bun, dir string, args ...string) *exe
 	e := dlEnv()
 	if len(args) > 0 && args[0] == "run" {
 		e = env()
+	} else {
+		e = append(e, silenceEnv(e)...)
 	}
 	cmd.Env = append(netproxy.EnvForBun(e), "BUN_INSTALL_CACHE_DIR="+installCacheDir())
 	cmd.Env = append(cmd.Env, caEnv(cmd.Env, dir)...)

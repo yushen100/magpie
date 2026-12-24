@@ -7,6 +7,7 @@ import (
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
+	"strings"
 
 	"github.com/yetone/magpie/internal/lazyre"
 )
@@ -19,6 +20,8 @@ var runtimeJS []byte
 
 // RuntimeConfig is what the page runtime is given about its page.
 type RuntimeConfig struct {
+	// ID is the artifact's own id, used for embed self-recursion guards.
+	ID string `json:"id,omitempty"`
 	// API is where the page's store calls go: <page's folder>_api
 	API   string `json:"api"`
 	Token string `json:"token"`
@@ -37,6 +40,11 @@ type RuntimeConfig struct {
 	// Origin is magpie's origin, as the browser names it: the viewer
 	// shell's, which the page's runtime speaks to (shell.js)
 	Origin string `json:"origin,omitempty"`
+	// Theme is magpie's theme setting ("light", "dark", or "system"),
+	// mirrored onto <html data-theme> and synced when changed
+	Theme string `json:"theme,omitempty"`
+	// Contract is the runtime contract version (e.g. "0.2.110")
+	Contract string `json:"contract,omitempty"`
 	// Blobs is where the page's assets are served, for a browser signed
 	// in to magpie web from another computer: an element or a fetch at
 	// /_blob/<id> is sent to <Blobs><id> (runtime.js)
@@ -48,14 +56,15 @@ type RuntimeConfig struct {
 }
 
 // SharedCaps are the capabilities a shared copy is served on
-// usemagpie.ai: its data, its room, and who is viewing.
-var SharedCaps = []string{"db", "room", "user"}
+// usemagpie.ai: its data, its room, who is viewing, its endpoints, and its
+// sync server.
+var SharedCaps = []string{"db", "room", "user", "endpoints", "server"}
 
 // SharedRuntime is the runtime a shared copy of version v runs (v nil: a
 // page that declares nothing): window.claude is there, so a page written
-// for it runs; what it declares of SharedCaps waits for the link's
-// session, and every other capability is null, so the page shows what it
-// shows without them.
+// for it runs; what it declares of SharedCaps (plus opt-in shared sample and
+// reads targeting public 16-char share IDs) waits for the link's session, and
+// every other capability is null, so the page shows what it shows without them.
 func SharedRuntime(v *Version) *RuntimeConfig {
 	c := &RuntimeConfig{Caps: map[string]any{}, Shared: true}
 	if v != nil {
@@ -66,8 +75,45 @@ func SharedRuntime(v *Version) *RuntimeConfig {
 				c.Caps[name] = decl
 			}
 		}
+		// Opt-in shared AI sampling: default {"sample": {}} stays local-only
+		// so sharing a page never unexpectedly spends cloud AI quota.
+		if raw, ok := v.Capabilities["sample"]; ok {
+			if sc, err := ParseSampleConfig(raw); err == nil && sc.Shared {
+				var decl any = map[string]any{}
+				json.Unmarshal(raw, &decl)
+				c.Caps["sample"] = decl
+			}
+		}
+		// Shared cross-artifact reads: carry ONLY aliases pointing to public
+		// 16-char share IDs/URLs — never leak local 26-char artifact IDs.
+		if raw, ok := v.Capabilities["reads"]; ok {
+			if rc, err := ParseReadsConfig(raw); err == nil && len(rc.Sources) > 0 {
+				cleanSources := map[string]string{}
+				for alias, target := range rc.Sources {
+					if sid := extractPublicShareID(target); sid != "" {
+						cleanSources[alias] = sid
+					}
+				}
+				if len(cleanSources) > 0 {
+					c.Caps["reads"] = map[string]any{"sources": cleanSources}
+				}
+			}
+		}
 	}
 	return c
+}
+
+var publicShareIDRe = lazyre.New(`(?:^|/a/)([a-z2-7]{16})(?:$|[/?#])`)
+
+func extractPublicShareID(s string) string {
+	s = strings.TrimSpace(s)
+	if validShareID(s) {
+		return s
+	}
+	if m := publicShareIDRe.FindStringSubmatch(s); len(m) == 2 && validShareID(m[1]) {
+		return m[1]
+	}
+	return ""
 }
 
 // PageRuntime is the runtime config for artifact a's version n (0: the
@@ -77,10 +123,13 @@ func PageRuntime(a *Artifact, n int, api string) (*RuntimeConfig, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &RuntimeConfig{API: api, Token: tok, Caps: map[string]any{}}
+	c := &RuntimeConfig{ID: a.ID, API: api, Token: tok, Caps: map[string]any{}, Contract: RuntimeContract}
 	v := a.Version(n)
 	if v != nil {
 		c.Version, c.Pinned = v.N, n > 0
+		if v.Contract != "" {
+			c.Contract = v.Contract
+		}
 		for _, name := range ServedCaps {
 			raw, ok := v.Capabilities[name]
 			if !ok {

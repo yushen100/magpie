@@ -199,7 +199,10 @@ func drawsModel(p provider.Provider, model string) bool {
 	return slices.ContainsFunc(Drawers(p), func(m catalog.Model) bool { return m.ID == id })
 }
 
-func resolveDrawing(id string) (provider.Provider, string, bool) {
+// resolveDrawing is the provider that draws with id, an image model or a
+// routing group with one, and its own name of it. barred are the providers
+// the agent asking may not use (barredFor).
+func resolveDrawing(id string, barred ...string) (provider.Provider, string, bool) {
 	if provider.IsGroupRef(id) {
 		// its first member that draws: a group of image models only
 		// isn't among the models agents are offered, which Resolve reads
@@ -224,7 +227,13 @@ func resolveDrawing(id string) (provider.Provider, string, bool) {
 		}
 		return provider.Resolve(id)
 	}
-	for _, p := range provider.All() {
+	// those kept from the agent asking come last: another with the same
+	// model draws it for them, and with none the refusal says why
+	all := provider.All()
+	slices.SortStableFunc(all, func(a, b provider.Provider) int {
+		return boolInt(slices.Contains(barred, a.ID)) - boolInt(slices.Contains(barred, b.ID))
+	})
+	for _, p := range all {
 		if !p.On() || p.DecideOnly() {
 			continue
 		}
@@ -236,7 +245,7 @@ func resolveDrawing(id string) (provider.Provider, string, bool) {
 	}
 	// a subscription's newer image model, named before magpie lists it
 	// (grok-imagine-image-2.0, #1857): its vendor draws it, or says why not
-	for _, p := range provider.All() {
+	for _, p := range all {
 		if p.On() && !p.DecideOnly() && drawsFamily(p, id) {
 			return p, drawnAs(p, id), true
 		}
@@ -571,8 +580,30 @@ func kindModel(p provider.Provider, id string) catalog.Model {
 // choice (StarBits on X): an OpenAI key lists gpt-image-2.6-sunburst with no
 // price, so cost alone left Automatic on the priced gpt-image-2. A GPT Image
 // with no price is costed as the newest priced one, as OpenAI has priced each
-// alike (gpt-image-2 to 2.6: $5 in, $30 out). "" when none can.
+// alike (gpt-image-2 to 2.6: $5 in, $30 out). One whose last day has come
+// (provider.ModelEnded) is passed over, and one kept to some agents
+// (provider.KeptToSome) is taken only when no other can: not every agent
+// may draw with it. "" when none can.
 func AutoDrawer() string {
+	// the provider the pick is held to draws while it can (heldPick,
+	// auto_picks.go): a ChatGPT account added later doesn't take it over
+	held := heldPick(slotDrawer)
+	best, heldDraws := autoDrawer(held, false)
+	if best == "" || held != "" && !heldDraws {
+		// the held one is kept to some agents: its hold stays for when it
+		// is every agent's again
+		var k string
+		if k, heldDraws = autoDrawer(held, true); best == "" {
+			best = k
+		}
+	}
+	settlePick(slotDrawer, held, heldDraws, providerOfRef(best))
+	return best
+}
+
+// autoDrawer is AutoDrawer's pick of the providers that are kept to some
+// agents, or of those that are not, and whether held's is among them.
+func autoDrawer(held string, kept bool) (string, bool) {
 	type cand struct {
 		ref, released string
 		cost          float64
@@ -583,7 +614,7 @@ func AutoDrawer() string {
 	newest, newestPriced := gptImageGen{}, gptImageGen{}
 	familyCost, haveFamilyCost := 0.0, false
 	for _, p := range provider.All() {
-		if !p.On() || p.DecideOnly() || drawsWorkBuddy(p) {
+		if !p.On() || p.DecideOnly() || p.KeptToSome() != kept || drawsWorkBuddy(p) {
 			// WorkBuddy's images cost the plan's credits: it draws only
 			// with its model picked or named
 			continue
@@ -599,6 +630,9 @@ func AutoDrawer() string {
 				// Codex CLI draws with gpt-image-2 only; a plan may be
 				// refused the others (chatgpt.com: 403, #545)
 				continue
+			}
+			if p.ModelEnded(m.ID) {
+				continue // its vendor no longer serves it (#11242)
 			}
 			c := cand{ref: p.ID + "/" + m.ID, released: m.Released, cost: 1e9}
 			switch {
@@ -621,9 +655,6 @@ func AutoDrawer() string {
 			cands = append(cands, c)
 		}
 	}
-	// the provider the pick is held to draws while it can (heldPick,
-	// auto_picks.go): a ChatGPT account added later doesn't take it over
-	held := heldPick(slotDrawer)
 	heldDraws := held != "" && slices.ContainsFunc(cands, func(c cand) bool {
 		return providerOfRef(c.ref) == held && !(c.gen && c.key.less(newest))
 	})
@@ -639,8 +670,7 @@ func AutoDrawer() string {
 			best, bestCost, bestDate = c.ref, c.cost, c.released
 		}
 	}
-	settlePick(slotDrawer, held, heldDraws, providerOfRef(best))
-	return best
+	return best, heldDraws
 }
 
 // gptImageGen orders OpenAI's image models: by version (gpt-image-2.6 over
@@ -881,8 +911,10 @@ func (s *Server) imagesWithDefaultFormat(edit bool, format string) http.HandlerF
 		tries := []provider.Member{{Provider: p, Model: model}}
 		if isGroup {
 			var paused []provider.Paused
-			if ms, paused = provider.PausedOut(g.Live(), ms, ruleAgentOf(r), "", ruleClock()); len(ms) == 0 && len(paused) > 0 {
-				fail(503, pausedError(d.Model, paused))
+			if ms, paused = provider.PausedOut(g.Live(), ms, ruleAgentOf(r), "", ruleClock(), amountUsed); len(ms) == 0 && len(paused) > 0 {
+				st, msg, back := pausedRefusal(d.Model, paused, withKey(r.Context()), ruleClock())
+				retryAfterOn(w, back)
+				fail(st, msg)
 				return
 			}
 			var keeps map[string]bool
@@ -898,6 +930,7 @@ func (s *Server) imagesWithDefaultFormat(edit bool, format string) http.HandlerF
 				tries = t
 			}
 		}
+		d.Extra = heldExtra(r, tries, d.Extra)
 		// masked unless every model it may be drawn on is a provider the
 		// user set to go unmasked (unmaskedMembers), as a chat's is
 		var hits maskHits
@@ -945,12 +978,15 @@ func (s *Server) imagesWithDefaultFormat(edit bool, format string) http.HandlerF
 			drew, out, code, capBack, err = s.drawOnAccounts(tryCtx, memberOn(r, g, m), m.Provider, m.Model, d)
 			// a group's next member is asked as a chat's would be: while
 			// this one's vendor fails, is out of quota or doesn't serve the
-			// model; a refusal of the request itself is the request's
-			if err == nil || ctx.Err() != nil || i+1 == len(tries) || !retryableOn(drew, code, []byte(err.Error())) {
+			// model, or its moderation turned the prompt or images away,
+			// which another vendor may take (mediaRefused, #11111); any
+			// other refusal of the request itself is the request's
+			if err == nil || ctx.Err() != nil || i+1 == len(tries) || !retryableOn(drew, code, []byte(err.Error())) && !mediaRefused(code, err) {
 				break
 			}
 			skipped = append(skipped, m.Provider.ID+"/"+m.Model+": "+err.Error())
 		}
+		code, err = agentLeft(r, code, err)
 		heard.into(w.Header())
 		p = drew
 		call.Fallback = strings.Join(skipped, "; ")
@@ -969,8 +1005,10 @@ func (s *Server) imagesWithDefaultFormat(edit bool, format string) http.HandlerF
 		if err == nil {
 			cost = mediaCost(p, model, start, drawnUse(d, out))
 		}
-		appendUsage(r, usage.Record{RouteID: side.id(), Operation: "generate_content", Time: start, Agent: call.Agent, Via: call.Via, Provider: p.ID, Host: p.Where(), Model: model, Requested: call.Model, ProviderKeyID: providerKeyID, ProviderKeyName: providerKeyName, ProviderAccount: accountOf(p),
-			Input: out.Input, Output: out.Output, Millis: call.Millis, Status: call.Status, Session: sessionOf(r.Header), OwnCost: cost})
+		rec := usage.Record{RouteID: side.id(), Operation: "generate_content", Time: start, Agent: call.Agent, Via: call.Via, Provider: p.ID, Host: p.Where(), Model: model, Requested: call.Model, ProviderKeyID: providerKeyID, ProviderKeyName: providerKeyName, ProviderAccount: accountOf(p),
+			Input: out.Input, Output: out.Output, Millis: call.Millis, Status: call.Status, Session: sessionOf(r.Header), OwnCost: cost}
+		canceledOn(&rec, call.Status, err)
+		appendUsage(r, rec)
 		if err != nil {
 			call.Error = err.Error()
 			s.record(call)
@@ -1157,6 +1195,7 @@ func readDrawing(r *http.Request) (drawing, error) {
 		if err != nil {
 			return d, err
 		}
+		body = onceNamed(body)
 		var in struct {
 			Model          string          `json:"model"`
 			Prompt         string          `json:"prompt"`
@@ -1419,7 +1458,11 @@ func answersInImages(p provider.Provider, model string) bool {
 // model, it is refused with why, as a chat is.
 func (s *Server) drawOnAccounts(ctx context.Context, r *http.Request, p provider.Provider, model string, d drawing) (provider.Provider, drawn, int, time.Time, error) {
 	if p.Account == nil && p.Key == "" {
-		// no key and no account (a local ollama): nothing to go over
+		// no key and no account (a local ollama): nothing to go over, and
+		// none for a hold to pass over
+		if who := access.Caller(r.Context()); who.Bars(p.ID) {
+			return p, drawn{}, http.StatusForbidden, time.Time{}, errors.New(keptError(who, p.ID+"/"+model))
+		}
 		tried := sideOf(ctx).try(candidateOf(p, model))
 		heardReply(ctx, p, nil)
 		out, code, err := s.draw(ctx, p, model, d)
@@ -1442,11 +1485,14 @@ func (s *Server) drawOnAccounts(ctx context.Context, r *http.Request, p provider
 		tried(code, err)
 		if err == nil {
 			servedSideKey(c)
-		} else if ctx.Err() == nil {
+		} else if ctx.Err() == nil && !mediaRefused(code, err) {
+			// a moderation refusal is the content's, not the account's:
+			// nothing rests for it, whatever its words read as
 			restDrawer(c, code, err.Error())
 			s.restSuspendedSide(c, code, err.Error())
 		}
-		if err == nil || ctx.Err() != nil || i+1 == len(cs) || !accountRefusedDrawing(code) && !keyLacksModel(code, err) && !arkAccountOut(c.p, code, []byte(err.Error())) {
+		// another account at the same vendor meets the same moderation
+		if err == nil || ctx.Err() != nil || i+1 == len(cs) || mediaRefused(code, err) || !accountRefusedDrawing(code) && !keyRefused(code, []byte(err.Error())) && !keyLacksModel(code, err) && !arkAccountOut(c.p, code, []byte(err.Error())) {
 			break
 		}
 	}
@@ -1495,7 +1541,7 @@ func (s *Server) drawingAccounts(r *http.Request, p provider.Provider, model, as
 	}
 	if len(cs) == 0 && slices.ContainsFunc(barred, func(c candidate) bool { return c.capped != nil }) {
 		// every account is held at its usage cap
-		msg, back := cappedError(model, barredOf(barred, q, false, provider.Chat, nil), time.Now())
+		msg, back := cappedError(model, toldTo(withKey(r.Context()), barredOf(barred, q, false, provider.Chat, nil)), time.Now())
 		return nil, http.StatusTooManyRequests, back, msg
 	}
 	if len(cs) == 0 && len(barred) > 0 {
@@ -1583,6 +1629,33 @@ func saidStatus(msg string) int {
 // asked; a bare 404, a wrong address, is the request's and asks none.
 func keyLacksModel(code int, err error) bool {
 	return code == http.StatusNotFound && err != nil && modelRefused(code, []byte(err.Error()))
+}
+
+// mediaRefusal is a drawing's or a video's HTTP error whose body is the
+// vendor's safety filter refusing the request (policyRefusal), kept for
+// mediaRefused: the error's text keeps the vendor's message alone, not
+// the code (moderation_blocked, content_policy_violation, Ark's
+// InputTextSensitiveContentDetected) that says it is one.
+type mediaRefusal struct{ error }
+
+func (e mediaRefusal) Unwrap() error { return e.error }
+
+// mediaRefused says a drawing or a video failed for the vendor's content
+// moderation turning the request's prompt or images away: its error
+// object's code or message as policyRefusal reads it (mediaRefusal), or
+// its message's moderation words (moderationSaid) where a path kept the
+// words alone. It is the content at that vendor, not the account: a
+// group's next member is asked, as a chat's refusal goes on (failRefused),
+// and nobody rests (#11111, tianxia3111: a relay's 400 "image content
+// moderation rejected (policy violation 1/15)" ended the group at its
+// first member). A 400 for a malformed request says neither, and still
+// ends it.
+func mediaRefused(code int, err error) bool {
+	if err == nil || code < 400 {
+		return false
+	}
+	var r mediaRefusal
+	return errors.As(err, &r) || moderationSaid(err.Error())
 }
 
 // accountRefusedDrawing says a failure to draw was the account's — its
@@ -1767,7 +1840,11 @@ func (s *Server) sendWith(ctx context.Context, p provider.Provider, method, url,
 		if drawsCodex(p) && res.StatusCode == http.StatusForbidden {
 			hint = fmt.Sprintf(" — ChatGPT turned %s's images away: its plan or workspace may not draw, or not with this model (Codex CLI draws with %s)", p.Name, codexDrawer)
 		}
-		return b, res.StatusCode, fmt.Errorf("%s: %d %s%s%s", provider.HostOf(url), res.StatusCode, http.StatusText(res.StatusCode), errorSaid(b), hint)
+		err := fmt.Errorf("%s: %d %s%s%s", provider.HostOf(url), res.StatusCode, http.StatusText(res.StatusCode), errorSaid(b), hint)
+		if _, refused := policyRefusal(b); refused {
+			err = mediaRefusal{err}
+		}
+		return b, res.StatusCode, err
 	}
 	return b, res.StatusCode, nil
 }

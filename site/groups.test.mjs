@@ -437,11 +437,13 @@ test("groups: a group's page shows its models, routing and rules, escaped, with 
 test("groups: a group without rules shows its routing at work on its first models; a long list folds", async () => {
   const s = setup();
   const members = Array.from({ length: 12 }, (_, i) => `openai/gpt-${i}`);
-  const got = await share(s, { group: { ...GROUP, group: { ...GROUP.group, members, rules: [], routing: "weight", weights: { "openai/gpt-0": 3 } } } });
+  const got = await share(s, { group: { ...GROUP, group: { ...GROUP.group, members, rules: [], routing: "weight", weights: { "openai/gpt-0": 3, "openai/gpt-1": 2, "openai/gpt-3": 4 }, weightTenths: { "openai/gpt-1": 25, "openai/gpt-2": 5, "openai/gpt-3": 15 } } } });
   const html = await (await page(req("GET", `/g/${got.id}`), s.env)).text();
   assert.match(html, /<section class="sec flow sim" id="demo" data-routing="weight" data-t="[^"]*Requests are spread by each model’s weight\.[^"]*">/);
   assert.equal([...html.matchAll(/<li[^>]* data-m="gpt-\d+">/g)].length, 5);
   assert.ok(html.includes('<li data-w="3" data-m="gpt-0"><i class="no">1</i><b><span class="mc" title="openai/gpt-0">'));
+  // a weight with a decimal has its tenths beside it; tenths an older magpie's edit left behind don't count
+  for (const [m, w] of [["gpt-1", ' data-w="2.5"'], ["gpt-2", ' data-w="0.5"'], ["gpt-3", ' data-w="4"'], ["gpt-4", ""]]) assert.ok(html.includes(`<li${w} data-m="${m}">`), m);
   assert.match(html, /<div class="models" id="models">/);
   assert.equal([...html.matchAll(/<span class="mc" title="openai\/gpt-\d+">/g)].length, 5 + 12);
   assert.ok(html.includes('<button class="more" id="more" type="button">Show all 12</button>'));
@@ -517,6 +519,21 @@ test("groups: the worker routes the pages and the API", async () => {
   // no database: sharing says so, and a group's page is gone
   assert.equal((await worker.fetch(req("GET", "/api/groups"), {}, s.ctx)).status, 503);
   assert.equal((await worker.fetch(req("GET", `/g/${got.id}`), {}, s.ctx)).status, 404);
+});
+
+test("groups: a rule that pauses a model isn't shown as one that sends turns to it", async () => {
+  const s = setup();
+  const hours = { from: "08:30", to: "17:30", zone: "Asia/Shanghai" };
+  const rules = [
+    { use: "anthropic/claude-opus-4-6", pause: true, time: hours },
+    { use: "deepseek/deepseek-v4", pause: true, after: { tokens: 1e8, time: hours } },
+    { use: "openai/gpt-5.5", images: true },
+  ];
+  const got = await share(s, { group: { ...GROUP, group: { ...GROUP.group, rules } } });
+  const en = await (await page(req("GET", `/g/${got.id}`, { lang: "en-US" }), s.env)).text();
+  const turns = [...en.matchAll(/<li data-k="([^"]*)" data-turn="[^"]*" data-m="([^"]*)"/g)].map((m) => m.slice(1));
+  assert.deepEqual(turns.map((x) => x[0]), ["when", "rest"]);
+  assert.equal(turns[0][1], "gpt-5.5");
 });
 
 test("groups: rules with where conditions are shown as conditions, never Always, and fold long patterns (#10283)", async () => {

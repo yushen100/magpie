@@ -71,6 +71,10 @@ func accessOnlyToken(user, lapsed string, a codexAuth, accountID string, force b
 	}
 	msg := accessOnlyLapse(user)
 	_ = editSideLogin("codex", user, func(ls []savedLogin, i int) ([]savedLogin, error) {
+		var now codexAuth
+		if json.Unmarshal(ls[i].Auth, &now) == nil && now.Tokens.AccessToken != tok {
+			return nil, errUnchanged // imported again meanwhile
+		}
 		ls[i].Lapsed = msg
 		return ls, nil
 	})
@@ -133,27 +137,38 @@ func SetLoginAccessOnly(agent, user string, on bool) error {
 var errAccessOnlyHeld = errors.New("Codex on this computer is signed in to this account and renews its sign-in itself; import it without \"access token only\", or sign Codex out of it first")
 
 // codexStandIn is the saved account the Codex provider is listed on while
-// Codex isn't signed in here (a gateway in Docker, hansnow in #6141): an
-// account kept access token only, which Codex is never signed in to, so
-// without it nothing would serve it. One on, the first with time left
-// before one run out or lapsed. An account Codex would renew itself is
-// never picked: with only those saved, the provider is still missing and
-// savedButSignedOut says why, as before.
+// Codex isn't signed in here (a gateway in Docker, hansnow in #6141; ErEbus
+// on Discord: the pool given to Pi and other agents with Codex never
+// signed in), the others on behind it. One on, the first
+// with time left before one run out or lapsed: an account kept access
+// token only, which Codex is never signed in to, or one with a refresh
+// token, which magpie renews itself as it does an account on beside
+// Codex's (renewSaved). One Pi's own login is on (savedLogin.Pi, renewed
+// in Pi's auth.json) after those, so an account Pi alone is signed in to
+// is offered with no Codex sign-in (addPiOwn). Never one Codex keeps in
+// another CODEX_HOME (codexHeldIn): it belongs to that Codex. With none,
+// the provider is missing and savedButSignedOut says why, as before.
 func codexStandIn(ls []savedLogin) (savedLogin, bool) {
 	now := time.Now()
 	var picked savedLogin
 	best := 0
 	for _, l := range ls {
-		if l.Agent != "codex" || !l.AccessOnly || !l.On {
+		if l.Agent != "codex" || !l.On {
 			continue
 		}
 		var a codexAuth
 		if json.Unmarshal(l.Auth, &a) != nil || a.Tokens.AccessToken == "" {
 			continue
 		}
+		if !l.AccessOnly && (a.Tokens.RefreshToken == "" || codexHeldIn(l) != "") {
+			continue
+		}
 		rank := 1
-		if l.Lapsed == "" && !accessTokenRunOut(a.Tokens.AccessToken, now) {
-			rank = 2
+		if l.Lapsed == "" && (!l.AccessOnly || !accessTokenRunOut(a.Tokens.AccessToken, now)) {
+			rank = 3
+			if l.Pi {
+				rank = 2
+			}
 		}
 		if rank > best {
 			picked, best = l, rank
@@ -164,8 +179,9 @@ func codexStandIn(ls []savedLogin) (savedLogin, bool) {
 
 // codexStandInAccount is the Codex provider on codexStandIn's account,
 // false with none. Its requests are signed and renewed as AlsoOn's saved
-// accounts are (renewSaved, accessOnlyToken): never refreshed, and nothing
-// is written where Codex keeps its sign-in.
+// accounts are (renewSaved): one kept access token only is never
+// refreshed (accessOnlyToken), and nothing is written where Codex keeps
+// its sign-in.
 func codexStandInAccount() (Provider, bool) {
 	l, ok := codexStandIn(sharedLogins())
 	if !ok {

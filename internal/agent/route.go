@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/yetone/magpie/internal/catalog"
+	"github.com/yetone/magpie/internal/edit"
 	"github.com/yetone/magpie/internal/gateway"
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
@@ -93,8 +94,8 @@ func sameOption(a, b Option) bool {
 		a.Ref == b.Ref && a.Free == b.Free && a.Zero == b.Zero && a.Rate == b.Rate && a.RateWas == b.RateWas && a.Tag == b.Tag &&
 		a.Context == b.Context && a.Whole == b.Whole && a.Takes == b.Takes && a.Direct == b.Direct && a.Via == b.Via &&
 		a.Same == b.Same && a.Served == b.Served && a.Alias == b.Alias && a.FastFor == b.FastFor &&
-		a.Fast == b.Fast && a.OwnFast == b.OwnFast && a.UltraOK == b.UltraOK && a.Ultra == b.Ultra && a.Opens == b.Opens &&
-		a.own == b.own && a.sub == b.sub
+		a.Fast == b.Fast && a.OwnFast == b.OwnFast && a.FastExtra == b.FastExtra && a.UltraOK == b.UltraOK && a.Ultra == b.Ultra && a.Opens == b.Opens &&
+		a.own == b.own && a.sub == b.sub && a.described == b.described
 }
 
 // builtOptions is what viaMagpie built last, per agent and prefix. Each
@@ -159,7 +160,7 @@ func buildVia(agent, prefix string) []Option {
 	for _, e := range shown {
 		if e.Group != "" {
 			groups = append(groups, Option{Value: prefix + e.ID, Label: e.Name, Note: "routing group · via magpie",
-				Icon: e.Provider.Icon, Icons: e.Icons, Group: RoutingGroups, Ref: e.ID})
+				Icon: e.Provider.Icon, Icons: e.Icons, Group: RoutingGroups, Ref: e.ID, described: e.Note})
 			continue
 		}
 		note := e.Provider.Name + " · via magpie"
@@ -180,6 +181,7 @@ func buildVia(agent, prefix string) []Option {
 		if provider.CanFast(*e.Provider, e.Model) {
 			o.FastFor, o.Fast = agent, slices.Contains(fast, e.ID)
 			o.OwnFast = provider.OwnFast(*e.Provider, e.Model)
+			o.FastExtra = provider.FastExtra(*e.Provider, e.Model)
 			if tiered == nil {
 				tiered = provider.UltraModels()
 			}
@@ -193,10 +195,10 @@ func buildVia(agent, prefix string) []Option {
 }
 
 // pickerNote is the description an agent's model list gives o, one of
-// magpie's, beside label (#8645, imty42): its provider (or "routing
-// group") unless the label says it, then "via magpie". A subscription's
-// account goes after the provider only when another row has the same
-// label: it tells two subscriptions of one vendor apart (#1136,
+// magpie's, beside label (#8645, imty42): its provider (or a routing
+// group's note on it, else "routing group") unless the label says it,
+// then "via magpie". A subscription's account goes after the provider
+// only when another row has the same label: it tells two subscriptions of one vendor apart (#1136,
 // cjyrainbow), and otherwise every row of the subscription said the
 // user's email again, in a file of the agent's, while what it says (the
 // account tried first) changes as magpie rotates. magpie's own picker
@@ -207,7 +209,8 @@ func pickerNote(o Option, label string, alike bool) string {
 		return o.Note
 	}
 	if o.Group == "" || o.Group == RoutingGroups {
-		return provider.ViaNoteOf(label, "", by)
+		// a routing group's note, where the user wrote one
+		return provider.ViaNoteOf(label, "", cmp.Or(o.described, by))
 	}
 	id, _, _ := strings.Cut(o.Ref, "/")
 	acct := ""
@@ -314,6 +317,120 @@ func sharedModels(agent string) []catalog.Model {
 	return builtModels.shared(agent, func() []catalog.Model { return buildModels(agent) })
 }
 
+// sharedModelsWith is sharedModels with the models the agent's config
+// names after it, where the list hasn't got them and the gateway still
+// answers the agent for them (provider.ServedFor): one unchecked for the
+// agent, or that no list of its provider's has. An agent whose own file
+// must have the model it starts on writes these. With the bare list a
+// round took that model's entry out and left the config naming it, and
+// connecting again put the same model back with none ("Droid's custom
+// model … is gone"). One magpie can't tell about now (unsure) comes with
+// nothing but its name, for a file that has no entry of it. A model the
+// gateway refuses is left out, and so is "". Each keeps the ID it is asked
+// by.
+func sharedModelsWith(agent string, refs ...string) []catalog.Model {
+	ms := sharedModels(agent)
+	if strings.Contains(agent, genListMark) {
+		// a generation's list holds its run's models only
+		return ms
+	}
+	for _, ref := range refs {
+		if ref == "" || slices.ContainsFunc(ms, func(m catalog.Model) bool { return m.ID == ref }) {
+			continue
+		}
+		if with := unlisted(agent, ref); len(with) > 0 {
+			ms = append(ms, with...)
+		} else if !refused(agent, ref) {
+			ms = append(ms, catalog.Model{ID: ref, Name: ref})
+		}
+	}
+	return ms
+}
+
+// unsure reports whether magpie can't tell now what agent's model ref is,
+// or whether it is still served: its plugin hasn't answered yet, its
+// account is signed out, or a file these are read from can't be read
+// (provider.Refuses). A writer then keeps the entry the agent's file has
+// for it as it is, the gateway's address and key aside: what
+// sharedModelsWith has of it is a name.
+func unsure(agent, ref string) bool {
+	return ref != "" && !strings.Contains(agent, genListMark) &&
+		!slices.ContainsFunc(sharedModels(agent), func(m catalog.Model) bool { return m.ID == ref }) &&
+		len(unlisted(agent, ref)) == 0 && !refused(agent, ref)
+}
+
+// keepUnsure puts agent's model ref back among tables as the config at path
+// has it, in its table name, when magpie can't tell about it now (unsure);
+// wiring are the keys it takes from the one in tables all the same. It
+// reports whether it did.
+func keepUnsure(agent, ref, path string, tables []edit.Table, name string, wiring ...string) (bool, error) {
+	i := slices.IndexFunc(tables, func(t edit.Table) bool { return t.Name == name })
+	if i < 0 || !unsure(agent, ref) {
+		return false, nil
+	}
+	kvs, err := edit.TOMLTableKeys(path, name)
+	if err != nil || len(kvs) == 0 {
+		return false, err
+	}
+	for _, kv := range tables[i].KVs {
+		if !slices.Contains(wiring, kv.Path) {
+			continue
+		}
+		if j := slices.IndexFunc(kvs, func(k edit.KV) bool { return k.Path == kv.Path }); j >= 0 {
+			kvs[j] = kv
+		} else {
+			kvs = append(kvs, kv)
+		}
+	}
+	tables[i].KVs = kvs
+	return true, nil
+}
+
+// unlistedMark is between an agent and a model its list hasn't got, in
+// builtModels' keys.
+const unlistedMark = "\x00with:"
+
+// unlisted is the one model of sharedModelsWith that agent's list hasn't
+// got, none when the gateway doesn't answer the agent for it now.
+func unlisted(agent, ref string) []catalog.Model {
+	return builtModels.shared(agent+unlistedMark+ref, func() []catalog.Model {
+		defer provider.Hold()()
+		e, ok := provider.ServedFor(agent, ref)
+		if !ok {
+			return nil
+		}
+		// named beside the rest of the list, as it was on it
+		_, shown := catalogShown(agent)
+		labels := provider.LabelsFor(agent, append(slices.Clip(shown), e))
+		ms := modelsOfEntries(agent, []provider.Entry{e}, labels[len(shown):])
+		for i := range ms {
+			ms[i].ID = ref
+		}
+		return ms
+	})
+}
+
+// refused reports whether the gateway is known to refuse agent the model
+// ref: never while magpie can't tell (provider.Refuses). isMagpie doesn't
+// say: it takes a model the user turned off or left unticked in its
+// provider's list, which the gateway refuses, and none of a provider that
+// isn't there right now.
+func refused(agent, ref string) bool {
+	if pid, _, ok := strings.Cut(ref, "/"); ok && dryProviders[pid] {
+		return false
+	}
+	if !strings.Contains(ref, "/") {
+		return true
+	}
+	agent = genBase(agent)
+	return refusedRefs.get(agent+"\x00"+ref, func() bool { return provider.Refuses(agent, ref) })
+}
+
+// refusedRefs keeps refused's answers as magpieRefs keeps isMagpie's: an
+// agent's Check asks it on each poll of the window while the model's entry
+// is gone.
+var refusedRefs stampedRefs
+
 // builtModels is what magpieModels built last, per agent. The window asks
 // /api/drift every 15s, and each agent's Drift asked for its list again
 // per field, each built whole with its prices and Vision's ranking of the
@@ -400,9 +517,14 @@ func buildModels(agent string) []catalog.Model {
 	// the providers built once for all the models' prices, not for each:
 	// dsh's round at every start built them for each of hundreds
 	defer provider.Hold()()
-	var out []catalog.Model
 	agent, shown := catalogShown(agent)
-	labels := provider.LabelsFor(agent, shown)
+	return modelsOfEntries(agent, shown, provider.LabelsFor(agent, shown))
+}
+
+// modelsOfEntries are the entries of agent's list, named by labels, as
+// catalog.Models.
+func modelsOfEntries(agent string, shown []provider.Entry, labels []string) []catalog.Model {
+	var out []catalog.Model
 	// a Codex here is handed its list from a file magpie writes
 	// (magpie-models.json, T3 Code's magpie-codex-models.json), not from
 	// the gateway's answer, and names two entries its picker would call
@@ -445,7 +567,7 @@ func buildModels(agent string) []catalog.Model {
 		// agent that can send them is told of (zcodeInputs, #5098)
 		inputs, outputs := e.Modalities()
 		m := catalog.Model{ID: e.ID, Name: labels[i], Provider: firstOf(e.Provider.Catalogs()), Efforts: efforts, Images: e.Images || seen, ImageInput: e.ImageInput, InputModalities: inputs, OutputModalities: outputs, Context: e.Context, Output: e.Output, OutputSet: e.OutputSet, AgentsV2: e.AgentsV2, Reasoning: e.Thinks(),
-			AlwaysThinks: e.AlwaysThinks, DynamicTools: e.DynamicTools, DefaultEffort: e.DefaultEffort}
+			AlwaysThinks: e.AlwaysThinks, DynamicTools: e.DynamicTools, DefaultEffort: e.DefaultEffort, LevelsNamed: e.LevelsNamed}
 		if codexCatalog {
 			m.Apart = apart[i]
 			m.AgentsV1 = e.AgentsV1

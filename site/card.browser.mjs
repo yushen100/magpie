@@ -7,18 +7,18 @@
 //   node site/card.browser.mjs [screenshot-dir]
 // CARD_FRAME_MS=60 gives the page a busy browser's frames, 60ms apart.
 // Pages come from cards.js page(), headers and all, so the card is drawn
-// under the CSP it ships with. Pictures come from a fake, never the
-// network: a red square for GitHub, nothing for X (the card falls back to
-// a letter).
+// under the CSP it ships with. Nothing is asked of the network.
 import { createServer } from "node:http";
 import { readFile, mkdir, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { deflateSync } from "node:zlib";
 import assert from "node:assert/strict";
 import { renderWall, cards } from "./credits.mjs";
 import { page as cardPage } from "./cards.js";
 
 const { chromium, webkit } = createRequire(import.meta.url)("playwright");
+// ENGINE=chromium or webkit runs that one alone, so the two can run side by side
+const engines = [["chromium", chromium], ["webkit", webkit]].filter(([n]) => !process.env.ENGINE || n === process.env.ENGINE);
+assert.ok(engines.length, "ENGINE is chromium or webkit");
 const pub = new URL("./public/", import.meta.url);
 const shots = process.argv[2];
 if (shots) await mkdir(shots, { recursive: true });
@@ -28,17 +28,7 @@ const times = Object.fromEntries(rp.v.map((v, i) => [v, rp.t0 + rp.t[i] * 60]));
 const all = new Map(cards(data.people, times, data.plugins).map((c) => [c.id, c]));
 const tables = Object.fromEntries(["en", "zh", "ja"].map((l) => [l, renderWall(data, l)]));
 
-// a 64px red PNG, made here
-function png(n, rgb) {
-  const crc = (b) => { let c = ~0; for (const x of b) { c ^= x; for (let k = 0; k < 8; k++) c = (c >>> 1) ^ (0xedb88320 & -(c & 1)); } return ~c >>> 0; };
-  const chunk = (t, d) => { const b = Buffer.alloc(12 + d.length); b.writeUInt32BE(d.length); b.write(t, 4); d.copy(b, 8); b.writeUInt32BE(crc(b.subarray(4, 8 + d.length)), 8 + d.length); return b; };
-  const ih = Buffer.alloc(13); ih.writeUInt32BE(n); ih.writeUInt32BE(n, 4); ih[8] = 8; ih[9] = 2;
-  const row = Buffer.concat([Buffer.from([0]), Buffer.concat(Array(n).fill(Buffer.from(rgb)))]);
-  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ih), chunk("IDAT", deflateSync(Buffer.concat(Array(n).fill(row)))), chunk("IEND", Buffer.alloc(0))]);
-}
-const RED = png(64, [200, 40, 40]);
-
-const types = { html: "text/html; charset=utf-8", js: "text/javascript", css: "text/css", json: "application/json", svg: "image/svg+xml", png: "image/png" };
+const types = { html: "text/html; charset=utf-8", js: "text/javascript", css: "text/css", json: "application/json", svg: "image/svg+xml", png: "image/png", woff2: "font/woff2" };
 const env = { ASSETS: { fetch: async (r) => {
   const m = new URL(r.url).pathname.match(/^\/contributors\/c\/(.+)\.json$/);
   const c = m && all.get(decodeURIComponent(m[1]));
@@ -68,16 +58,20 @@ const server = createServer(async (req, res) => {
 await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
 const base = `http://127.0.0.1:${server.address().port}`;
 
-async function fakePictures(ctx) {
-  // the last route added is asked first: the catch-all goes in first
-  await ctx.route(/^https?:\/\/(?!127\.0\.0\.1)/, (r) => r.abort());
-  await ctx.route(/^https:\/\/avatars\.githubusercontent\.com\//, (r) => r.fulfill({ status: 200, contentType: "image/png", headers: { "access-control-allow-origin": "*" }, body: RED }));
-  await ctx.route(/^https:\/\/pbs\.twimg\.com\//, (r) => r.fulfill({ status: 404, body: "" }));
+// a card asks for nothing but its own site's files: anything else is
+// stopped, and named at the end
+const outside = new Set();
+async function shut(ctx) {
+  await ctx.route(/^https?:\/\/(?!127\.0\.0\.1)/, (r) => {
+    // (the contributors page, where the links are tried, shows pictures)
+    if (new URL(r.request().frame().url()).pathname.startsWith("/c/")) outside.add(r.request().url());
+    return r.abort();
+  });
 }
 
-// one of each tier (card.js tierOf): night at ten lines or more, snow
-// at three, a season below. The CJK one is found by what it needs, a
-// Chinese name and id on a snow card, not by name: 小八 was it until
+// one of each tier (card.js tierOf): night at ten lines or more, moon
+// at three, snow below. The CJK one is found by what it needs, a
+// Chinese name and id on a moon card, not by name: 小八 was it until
 // b751729b6a joined them to isdoge
 const GH = all.get("xiaozhu1337"), XP = all.get("tmr11235"), CJK = [...all.values()].find((c) => /^[\u3400-\u9fff]+$/.test(c.id) && c.name === c.id && !c.count && c.lines.length >= 3 && c.lines.length < 10);
 const GOLD = [...all.values()].find((c) => c.github && c.lines.length === 1 && !c.count);
@@ -91,8 +85,22 @@ const pixel = (page, sel, x, y) => page.$eval(sel, (cv, [x, y]) => {
   const k = cv.width / 1000;
   return Array.from(cv.getContext("2d").getImageData(Math.round(x * k), Math.round(y * k), 1, 1).data);
 }, [x, y]);
+// the ground's colour there: the mean of a square, since its grain, random
+// on each page, takes any one pixel a few levels off
+const ground = (page, sel, x, y) => page.$eval(sel, (cv, [x, y]) => {
+  const k = cv.width / 1000, d = cv.getContext("2d").getImageData(Math.round(x * k) - 8, Math.round(y * k) - 8, 16, 16).data;
+  return [0, 1, 2, 3].map((c) => Math.round(d.reduce((a, v, i) => (i % 4 === c ? a + v : a), 0) / 256));
+}, [x, y]);
 
-for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
+// how far the brightness of the back spreads over a piece of it
+const spread = (page, x, y, w, h) => page.$eval(".cc-back canvas", (cv, [x, y, w, h]) => {
+  const k = cv.width / 1000, d = cv.getContext("2d").getImageData(Math.round(x * k), Math.round(y * k), Math.round(w * k), Math.round(h * k)).data;
+  let lo = 255, hi = 0;
+  for (let i = 0; i < d.length; i += 4) { lo = Math.min(lo, d[i]); hi = Math.max(hi, d[i]); }
+  return hi - lo;
+}, [x, y, w, h]);
+
+for (const [ename, engine] of engines) {
   const browser = await engine.launch();
   for (const width of [1280, 390]) {
     for (const [lang, [flip, copied, link]] of Object.entries(words)) {
@@ -102,7 +110,7 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
         const name = `${ename} ${width} ${lang} ${who.id}`;
         runs++;
         const ctx = await browser.newContext({ viewport: { width, height: 900 }, locale: lang, acceptDownloads: true, deviceScaleFactor: 2 });
-        await fakePictures(ctx);
+        await shut(ctx);
         if (ename === "chromium") await ctx.grantPermissions(["clipboard-read", "clipboard-write"], { origin: base });
         const page = await ctx.newPage();
         if (process.env.CARD_FRAME_MS) await page.addInitScript((ms) => {
@@ -118,6 +126,10 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
           await page.waitForSelector(".cc-card[data-ready]", { timeout: 5000 });
           await page.waitForFunction(() => !document.querySelector(".cc-stage").getAnimations().length);
           assert.equal(await page.getAttribute(".cc-card", "aria-label"), flip);
+          // the lettering is in the card's own serif, both its weights, let
+          // in by the page's CSP (font-src), not the system's
+          const faces = await page.evaluate(() => [...document.fonts].filter((f) => f.family.replace(/"/g, "") === "Newsreader" && f.status === "loaded").map((f) => f.weight).sort());
+          assert.deepEqual(faces, ["300", "400"], "the card's serif didn't load");
           // drawn at the screen's pixels, the card's ratio
           const dims = await page.$eval(".cc-front canvas", (cv) => ({ w: cv.width, h: cv.height, cw: cv.clientWidth, ch: cv.clientHeight }));
           assert.ok(Math.abs(dims.w - dims.cw * 2) <= 1, `canvas not at the screen's pixels: ${JSON.stringify(dims)}`);
@@ -140,22 +152,30 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
           // a black band across a light card mid-turn
           assert.ok(await page.evaluate(() => !document.querySelector(".cc-card .cc-ground") && !!document.querySelector(".cc-stage > .cc-ground")), "the card's shadow is inside its 3D");
           // its tier and edition: the card says which, and its front is
-          // that edition's sky above the moon and the lettering
+          // that edition's paper above the bird and the lettering
           assert.ok(await page.$eval(".cc-card", (el, t) => el.classList.contains("cc-" + t), tier), `not a ${tier} card`);
           const ed = await page.evaluate(() => [...document.querySelector(".cc-card").classList].map((c) => c.slice(3)).find((c) => c in window.magpieCard.EDITION));
           assert.ok(ed, "the card names no edition");
           if (tier === "black") assert.equal(ed, "night");
-          if (tier === "plat") assert.equal(ed, "snow");
+          if (tier === "plat") assert.equal(ed, "moon");
+          if (tier === "gold") assert.equal(ed, "snow");
           const K = await page.evaluate((e) => window.magpieCard.EDITION[e], ed);
           const rgb = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
           const near = (px, h, d) => rgb(h).every((v, i) => Math.abs(px[i] - v) <= d);
-          const skyPx = await pixel(page, ".cc-front canvas", 500, 20);
-          assert.ok(near(skyPx, K.sky, 6) && skyPx[3] === 255, `the front isn't ${ed}'s sky (${K.sky}): ${skyPx}`);
-          // the picture, on the back: GitHub's in its colours (the fake is
-          // red), X's a letter on the paper
-          const face = await pixel(page, ".cc-back canvas", 64 + 20, 148 + 20);
-          if (who.github) assert.ok(face[0] > 140 && face[0] > 2.5 * face[1] && face[0] > 2.5 * face[2], `the picture isn't drawn in its colours: ${face}`);
-          else assert.ok(near(face, K.paper, 40), `a missing picture isn't left as the paper (${K.paper}): ${face}`);
+          const skyPx = await ground(page, ".cc-front canvas", 500, 20);
+          assert.ok(near(skyPx, K.sky, 12) && skyPx[3] === 255, `the front isn't ${ed}'s paper (${K.sky}): ${skyPx}`);
+          // the bird stands free: nothing round it, only the paper to
+          // either side, over it and between it and the name; and nothing in
+          // its beak (it carried a ring there: the last three)
+          for (const [px, py] of [[250, 200], [750, 200], [330, 90], [670, 330], [500, 385], [638, 174], [662, 150], [655, 167]]) {
+            const free = await ground(page, ".cc-front canvas", px, py);
+            assert.ok(near(free, K.sky, 14), `something stands by the bird at ${px},${py}: ${free}`);
+          }
+          // the back: the wing's metal over its top right, and the paper
+          // left alone at its lower left
+          const wing = await spread(page, 820, 60, 120, 120), bare = await spread(page, 60, 470, 120, 100);
+          assert.ok(wing > (ed === "snow" ? 28 : 90), `no wing on the back: its brightness spreads over ${wing}`);
+          assert.ok(bare < 26, `the back's lower left isn't left alone: ${bare}`);
           // everything credited is listed as text
           assert.equal(await page.locator(".cc-list li").count(), who.lines.length);
           if (shots) await page.screenshot({ path: `${shots}/${ename}-${width}-${lang}-${who.id}-front.png` });
@@ -218,7 +238,6 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
                 m11: m.m11, lift: m.m43, sx: transform(q(".cc-ground")).m11,
                 past: card.classList.contains("cc-past"), turning: card.classList.contains("cc-turning"),
                 dimBack: +q(".cc-back").style.getPropertyValue("--dim"),
-                glareFront: +q(".cc-front").style.getPropertyValue("--glare"),
                 edge: flip.style.getPropertyValue("--edge"),
               };
             });
@@ -233,8 +252,7 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
           const last = fr.at(-1);
           assert.ok(!last.turning && last.m11 < -0.999, `not turned over: ${last.m11}`);
           // the light follows the turn: the card lifts and its shadow narrows,
-          // a glare crosses the front as it swings toward the light (above
-          // right), and the back comes round dark, turned from it, and lights
+          // and the back comes round dark, turned from the light, and lights
           // up as it faces the screen
           // (the turn is fastest edge-on, so a frame may never land within a few
           // degrees of it: look at the first part of the back's way round,
@@ -243,7 +261,12 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
           const edge = fr.filter((f) => f.past && f.m11 > -0.88);
           assert.ok(edge.length && Math.max(...edge.map((f) => f.dimBack)) > 0.2, `the back doesn't come round dark: ${edge.map((f) => f.dimBack)}`);
           assert.ok(last.dimBack < 0.1, `the back stays dark: ${last.dimBack}`);
-          assert.ok(Math.max(...fr.map((f) => f.glareFront)) > 0.15, "no glare crosses the front");
+          // and no more than that is laid over the drawing: a white glare
+          // or sheen on it makes the paper and its metal look like plastic
+          const over = await page.evaluate(() => [...document.querySelectorAll(".cc-card, .cc-card *")].flatMap((el) => ["", "::before", "::after"].map((p) => [el, p, getComputedStyle(el, p || null)]))
+            .filter(([, p, s]) => (!p || s.content !== "none") && s.display !== "none" && (s.backgroundImage !== "none" || s.mixBlendMode !== "normal" || s.backdropFilter && s.backdropFilter !== "none"))
+            .map(([el, p]) => el.className + p));
+          assert.deepEqual(over, [], "something shiny is laid over the card");
           assert.ok(Math.min(...fr.map((f) => f.sx)) < 0.5, "the shadow doesn't narrow");
           assert.ok(Math.max(...fr.map((f) => f.lift)) > 10, "the card doesn't lift to turn");
           // and its thickness, seen as it turns, is the night card's black
@@ -298,12 +321,25 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
           // tilts under a mouse (not on a phone's width, where none is)
           if (width === 1280) {
             const box = await page.locator(".cc-card").boundingBox();
+            // and the light runs over the bird as it does, and is back
+            // where it was once the mouse has left. off is how many pixels
+            // are more than most levels from the card at rest: WebKit rounds
+            // a few of the lettering's a level apart from one time to the
+            // next. Looked at now and then, since reading the whole canvas
+            // each frame holds the frames up
+            await page.evaluate(() => {
+              const cv = document.querySelector(".cc-front canvas"), look = () => cv.getContext("2d").getImageData(0, 0, cv.width, cv.height).data, flat = look();
+              window.__off = (most) => look().reduce((n, v, i) => n + (Math.abs(v - flat[i]) > most), 0);
+            });
             await page.mouse.move(box.x + box.width * 0.9, box.y + box.height * 0.2);
             await page.waitForTimeout(350);
             const ry = await page.$eval(".cc-card", (el) => el.style.getPropertyValue("--ry"));
             assert.ok(parseFloat(ry) > 5, `doesn't tilt: ${ry}`);
             if (shots) await page.screenshot({ path: `${shots}/${ename}-${lang}-${who.id}-tilt.png` });
+            const moved = await page.evaluate(() => window.__off(8));
+            assert.ok(moved > 5000, `the light on the bird doesn't move as the card tilts: ${moved}`);
             await page.mouse.move(2, 2);
+            await page.waitForFunction(() => window.__off(2) === 0, null, { timeout: 20000, polling: 250 });
           }
           assert.deepEqual(errors, []);
         } catch (e) {
@@ -323,7 +359,7 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
       const name = `${ename} ${width} ${lang} wall`;
       runs++;
       const ctx = await browser.newContext({ viewport: { width, height: 800 } });
-      await fakePictures(ctx);
+      await shut(ctx);
       const page = await ctx.newPage();
       try {
         const dir = lang === "en" ? "/docs/" : `/docs/${lang}/`;
@@ -368,7 +404,7 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
       const name = `${ename} ${width} ${theme} shadow`;
       runs++;
       const ctx = await browser.newContext({ viewport: { width, height: 900 }, deviceScaleFactor: 2 });
-      await fakePictures(ctx);
+      await shut(ctx);
       const page = await ctx.newPage();
       try {
         await page.goto(`${base}/c/${encodeURIComponent(GH.id)}`, { waitUntil: "load" });
@@ -413,7 +449,7 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
     try {
       // a link preview's reader asks for English, whatever the machine's language
       const ctx = await browser.newContext({ locale: "en-US" });
-      await fakePictures(ctx);
+      await shut(ctx);
       const page = await ctx.newPage();
       const errors = [];
       page.on("pageerror", (e) => errors.push(e.message));
@@ -433,9 +469,12 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
         x.drawImage(im, 0, 0);
         const at = (px, py) => Array.from(x.getImageData(px, py, 1, 1).data.slice(0, 3));
         // the card is 0.8 of the picture's height, in its middle: its sky
-        // at the card's (500, 20)
+        // at the card's (500, 20), over 16 pixels each way: the paper has a
+        // grain, which one pixel alone can show
         const s = 0.8 * im.height / 631, cx = (im.width - 1000 * s) / 2, cy = (im.height - 631 * s) / 2;
-        return { w: im.naturalWidth, h: im.naturalHeight, corner: at(20, 20), sky: at(Math.round(cx + 500 * s), Math.round(cy + 20 * s)),
+        const d = x.getImageData(Math.round(cx + 500 * s) - 8, Math.round(cy + 20 * s) - 8, 16, 16).data;
+        const sky = [0, 1, 2].map((c) => Math.round(d.reduce((a, v, i) => (i % 4 === c ? a + v : a), 0) / 256));
+        return { w: im.naturalWidth, h: im.naturalHeight, corner: at(20, 20), sky,
           left: Array.from({ length: 360 }, (_, i) => at(10 + i, im.height / 2)[1]), type: window.__og.slice(0, 23) };
       });
       assert.equal(got.type, "data:image/jpeg;base64,");
@@ -446,9 +485,117 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
       assert.ok(Math.max(...got.left) - Math.min(...got.left) <= 4, `the ground isn't plain: ${Math.min(...got.left)}..${Math.max(...got.left)}`);
       // the card in its own edition's sky
       const sky = await page.evaluate(() => { const M = window.magpieCard; return M.EDITION[M.editionOf(JSON.parse(document.getElementById("cc-data").textContent).card)].sky; });
-      assert.ok(near(got.sky, sky, 8), `the card isn't its edition's sky (${sky}): ${got.sky}`);
+      assert.ok(near(got.sky, sky, 14), `the card isn't its edition's sky (${sky}): ${got.sky}`);
       assert.deepEqual(errors, []);
       if (shots) await writeFile(`${shots}/${ename}-og-${who.id}.jpg`, Buffer.from((await page.evaluate(() => window.__og)).split(",")[1], "base64"));
+      await ctx.close();
+      console.log(`ok ${name}`);
+    } catch (e) {
+      fails++;
+      console.log(`FAIL ${name}: ${e.message.replace(/\s+/g, " ").slice(0, 400)}`);
+    }
+  }
+
+  // a black card's round corners end in the metal of its rim: with its
+  // ground under the drawing, a black line showed outside the gold, on both
+  // sides. Read along the corner's diagonal, from the page's ground in
+  {
+    const name = `${ename} corners`;
+    runs++;
+    try {
+      const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: 2 });
+      await shut(ctx);
+      const page = await ctx.newPage();
+      await page.goto(`${base}/c/${GH.id}`);
+      await page.waitForSelector('.cc-card[data-ready="1"]');
+      // drawn isn't on the screen yet: a busy machine shows it frames later
+      await page.waitForFunction(() => document.querySelector(".cc-stage").classList.contains("cc-rest"), null, { timeout: 15000 });
+      await page.evaluate(() => new Promise((ok) => requestAnimationFrame(() => requestAnimationFrame(ok))));
+      for (const face of ["front", "back"]) {
+        if (face === "back") {
+          await page.click(".cc-card");
+          await page.mouse.move(1, 1);
+          await page.waitForFunction(() => document.querySelector(".cc-card").classList.contains("cc-past") && document.querySelector(".cc-stage").classList.contains("cc-rest"), null, { timeout: 15000 });
+        }
+        const r = await page.evaluate(() => { const b = document.querySelector(".cc-card").getBoundingClientRect(); return { x: b.x, y: b.y, w: b.width }; });
+        const n = Math.ceil(r.w * 0.038) + 4;
+        const png = await page.screenshot({ clip: { x: Math.floor(r.x) - 3, y: Math.floor(r.y) - 3, width: n, height: n } });
+        const least = await page.evaluate(async (b64) => {
+          const im = new Image();
+          im.src = "data:image/png;base64," + b64;
+          await im.decode();
+          const cv = document.createElement("canvas"), x = cv.getContext("2d");
+          cv.width = im.naturalWidth;
+          cv.height = im.naturalHeight;
+          x.drawImage(im, 0, 0);
+          const d = x.getImageData(0, 0, cv.width, cv.height).data;
+          // in each row, what lies between the page's ground and the gold:
+          // the darkest of it
+          let least = 255;
+          for (let j = 0; j < cv.height; j++) {
+            let low = 255;
+            for (let i = 0; i < cv.width; i++) {
+              const k = (j * cv.width + i) * 4, [r, g, b] = [d[k], d[k + 1], d[k + 2]];
+              if (r > 170 && r - b > 50) { least = Math.min(least, low); break; }
+              low = Math.min(low, r);
+            }
+          }
+          return least;
+        }, png.toString("base64"));
+        assert.ok(least < 255, `${face}: no gold rim at the corner`);
+        assert.ok(least > 160, `${face}: a dark line outside the gold rim: ${least}`);
+        console.log(`  ${name}: ${face} darkest outside the gold ${least}`);
+      }
+      await ctx.close();
+      console.log(`ok ${name}`);
+    } catch (e) {
+      fails++;
+      console.log(`FAIL ${name}: ${e.message}`);
+    }
+  }
+
+  // the deck has a card's bird and wing made a little a frame (prepare), and
+  // then draws it: nothing of them may be left to make by then, or the frame
+  // it is drawn in stands still for up to half a second. Making the bird
+  // reads its outline back, and making the wing takes a picture of the
+  // card's own size
+  {
+    const name = `${ename} made ahead`;
+    runs++;
+    try {
+      const ctx = await browser.newContext();
+      await shut(ctx);
+      const page = await ctx.newPage();
+      await page.goto(`${base}/c/${GH.id}`);
+      await page.waitForSelector(".cc-card[data-ready]");
+      const got = await page.evaluate(() => {
+        const M = window.magpieCard, C = CanvasRenderingContext2D.prototype, read = C.getImageData, make = C.createImageData, c = JSON.parse(document.getElementById("cc-data").textContent).card;
+        const out = [];
+        let made = 0, wide = 0;
+        C.getImageData = function (...a) { made++; return read.apply(this, a); };
+        C.createImageData = function (...a) { if (a[0] === wide) made++; return make.apply(this, a); };
+        for (const n of [1, 4, 40]) for (const w of [512, 768, 1536]) {
+          const card = { ...c, count: n }, ed = M.editionOf(card), art = M.art(card, { role: "", since: "" });
+          wide = Math.ceil((1000 * w) / 1000);
+          made = 0;
+          let steps = 1;
+          while (!M.prepare(ed, w / 1000, 0)) steps++;
+          const ahead = made;
+          made = 0;
+          const cv = document.createElement("canvas");
+          cv.width = w; cv.height = Math.round(w * 0.631);
+          const x = cv.getContext("2d");
+          x.setTransform(w / 1000, 0, 0, w / 1000, 0, 0);
+          art.front(x); art.back(x);
+          out.push({ at: `${ed} ${w}`, steps, ahead, late: made });
+        }
+        return out;
+      });
+      for (const g of got) {
+        assert.equal(g.late, 0, `${g.at} was made again as it was drawn`);
+        // moon and night share a bird, never a wing
+        assert.ok(g.ahead >= 1 && g.steps > 200, `${g.at} wasn't made in steps: ${JSON.stringify(g)}`);
+      }
       await ctx.close();
       console.log(`ok ${name}`);
     } catch (e) {
@@ -476,7 +623,7 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
       assert.equal(await page.locator(".cc-list li").count(), XP.lines.length);
       await ctx.close();
       ctx = await browser.newContext({ reducedMotion: "reduce" });
-      await fakePictures(ctx);
+      await shut(ctx);
       page = await ctx.newPage();
       await page.goto(`${base}/c/${GH.id}`);
       await page.waitForSelector(".cc-card[data-ready]");
@@ -496,5 +643,6 @@ for (const [ename, engine] of [["chromium", chromium], ["webkit", webkit]]) {
   await browser.close();
 }
 server.close();
+if (outside.size) { fails++; runs++; console.log(`FAIL asked outside: ${[...outside].slice(0, 5).join(" ")}`); }
 console.log(`${runs - fails}/${runs} ok`);
 process.exit(fails ? 1 : 0);

@@ -56,7 +56,8 @@ func TestMain(m *testing.M) {
 		fx.SetRateURL("http://" + addr + "/")
 		os.Setenv("MAGPIE_NOTES_FEED", "http://"+addr+"/") // no test asks the site for notes
 	}
-	testenv.NoTestLog() // #8401
+	testenv.NoTestLog()           // #8401
+	testenv.ZoneQuiet = fx.Settle // a stale rate is asked for behind a read
 	// a run in a container (CI's Go in Docker) is not a magpie in one: the
 	// tests of gateway mode say when they are
 	containerKept = func() bool { return false }
@@ -65,7 +66,7 @@ func TestMain(m *testing.M) {
 	// a test's Codex effort is built from a few files: its first answer
 	// waits for it, never going without it on a loaded machine
 	effortFirstWait = time.Hour
-	os.Exit(testenv.RunIn(m, func(string) { testenv.Offline() }))
+	testenv.Main(m)
 }
 
 // A signed-in account's Codex models are refused at once, never asked of

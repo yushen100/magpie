@@ -28,6 +28,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -43,6 +44,7 @@ import (
 	"github.com/yetone/magpie/internal/lazyre"
 	"github.com/yetone/magpie/internal/tuidrive"
 	"github.com/yetone/magpie/internal/wslrun"
+	"golang.org/x/text/unicode/norm"
 )
 
 // ReadyWait is how long Claude Code may take to show its prompt before
@@ -100,6 +102,12 @@ type shim struct {
 	// be pasted, made with the first; images counts them
 	images  string
 	nimages int
+
+	// began is when Claude Code was started, and pastes the texts pasted
+	// into it as one paste (paste_cache.go)
+	began    time.Time
+	pastesMu sync.Mutex
+	pastes   []string
 
 	// wsl is a Claude Code in a WSL distro (WSLEnv); nil for this
 	// machine's. wslr reads its transcript inside the distro, when
@@ -213,19 +221,18 @@ func Run(args []string) error {
 		}
 	}
 	defer s.statusLine.drop()
+	s.began = time.Now()
 	if err := s.Start(path, append(slices.Clone(wslArgs(wsl)), args...), childEnv(s.env...)); err != nil {
 		s.tap.drop()
 		return fail(fmt.Sprintf("Claude Code's interactive mode could not start (%v)", err))
 	}
-	defer s.Stop()
-	defer s.dropImages()
+	defer s.end()
 	go dropLeft()
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, tuidrive.EndSignals...)
 	go func() {
 		<-sigs
-		s.Stop()
-		s.dropImages()
+		s.end()
 		s.tap.drop()
 		os.Exit(1)
 	}()
@@ -233,8 +240,7 @@ func Run(args []string) error {
 		started := time.Now()
 		t := time.AfterFunc(time.Until(by), func() {
 			s.say(os.Stderr, s.late(time.Since(started)))
-			s.Stop()
-			s.dropImages()
+			s.end()
 			s.tap.drop()
 			os.Exit(1)
 		})
@@ -259,6 +265,13 @@ func Run(args []string) error {
 		return err
 	}
 	return nil
+}
+
+// end ends Claude Code and removes the files its messages left.
+func (s *shim) end() {
+	s.Stop()
+	s.dropImages()
+	s.dropPastes()
 }
 
 // say writes, on w (the helper's stderr), why it ends, on the lines magpie
@@ -1253,12 +1266,44 @@ func pasteable(text string) string {
 	// even so (2.1.346: "\n/bug" opened its feedback dialog, and the run
 	// went to -p after 45s). So it is marked as the user's words, as the
 	// bridge marks them after a tool's result, whether or not a turn is
-	// going.
-	if t := strings.TrimLeft(text, " \t\n"); t != "" && strings.ContainsRune("/!#&", rune(t[0])) {
-		text = userMark + t
+	// going, and so is one of exitWords, which would end the session. What
+	// shows as nothing round it is no hold either: the message is read
+	// without it, and has it after the mark.
+	t := strings.TrimFunc(text, unread)
+	if t != "" && strings.ContainsRune("/!#&", rune(t[0])) || slices.Contains(exitWords, asRead(t)) {
+		text = userMark + strings.TrimLeft(text, " \t\n")
 	}
 	return text
 }
+
+// Blank reports whether Claude Code trims r from the ends of a message: what
+// JavaScript's trim does, so the byte order mark too, and not U+0085.
+func Blank(r rune) bool { return r == 0xfeff || r != 0x85 && unicode.IsSpace(r) }
+
+// Unshown is whether r may be taken out of a message before it is read, or
+// be left in, or part two words. That is every character but the ones seen
+// by themselves (letters, digits, punctuation and symbols), and those of
+// these that show as nothing or as a blank: which of them a Claude Code
+// takes out is its own to change.
+func Unshown(r rune) bool {
+	switch {
+	case r < 0x7f:
+		return r < ' ' && r != '\t' && r != '\n' && r != '\r'
+	case unicode.In(r, unicode.Z):
+		return false // a space, which Blank has
+	case !unicode.In(r, unicode.L, unicode.N, unicode.P, unicode.S):
+		return true
+	}
+	switch r {
+	case '\u2800', '\ufffc', '\ufffd', '\U00013441', '\U00013442', '\U0001d159':
+		return true // blanks, and what stands for something not there
+	}
+	return unicode.In(r, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector)
+}
+
+// unread is whether a message that begins or ends with r may be read as one
+// without it.
+func unread(r rune) bool { return Blank(r) || Unshown(r) }
 
 // pasteClean is text without an escape that would end a paste early, nor
 // other control characters (C0, DEL and C1) or bidi marks, its lines
@@ -1294,8 +1339,8 @@ var exitWords = []string{"exit", "quit", ":q", ":q!", ":wq", ":wq!"}
 // not: text that, trimmed, opens with / or ! or is one of exitWords.
 // Such a message is pasted without its format characters (noFormat).
 func heldBare(text string) bool {
-	t := strings.TrimSpace(strings.Map(noFormat, pasteClean(text)))
-	return t != "" && (t[0] == '/' || t[0] == '!') || slices.Contains(exitWords, t)
+	t := strings.TrimFunc(strings.Map(noFormat, pasteClean(text)), unread)
+	return t != "" && (t[0] == '/' || t[0] == '!') || slices.Contains(exitWords, asRead(t))
 }
 
 // noFormat drops a format character (Unicode Cf: zero-width ones, the
@@ -1476,6 +1521,7 @@ func (s *shim) typeText(text string, after int) (int, error) {
 		return s.shown(text, after, typedWait(len(text)))
 	}
 	s.ClearScreen()
+	s.keepPaste(middle)
 	if _, err := io.WriteString(s.Term, "\x1b[200~"+middle+"\x1b[201~"); err != nil {
 		return 0, err
 	}
@@ -1638,20 +1684,31 @@ func (s *shim) status() string {
 	return ""
 }
 
-var imageShown = lazyre.New(`\[Image #(\d+)\]`)
+// imageShown is Claude Code's mark of an image it took, as a screen may
+// show it wrapped (wrapped).
+var imageShown = lazyre.New(wrapped("[Image #") + markDigits + `\n?\]`)
+
+// markDigits is a mark's number (markNumber), a row's end anywhere in it.
+const markDigits = `\n?(\d(?:\n?\d)*)`
+
+// markNumber is the number markDigits matched.
+func markNumber(m string) int {
+	n, _ := strconv.Atoi(strings.ReplaceAll(m, "\n", ""))
+	return n
+}
 
 // promptRule is a row of the rules Claude Code draws over and under its
 // prompt.
 var promptRule = lazyre.New(`^\s*─{20,}\s*$`)
 
-// prompt is the prompt as the screen shows it, its words one space apart:
-// the rows between the screen's last two rules, "" with no such rows. A
-// prompt grown past a row is drawn again only where it changed, the cells
-// already right skipped by a move of the cursor: what was drawn since a
-// paste (plain) held "3" of the "[Image #33]" it took, and "[Pasted t xt
-// #16" of a paste taken before (#5654, Claude Code 2.1.319). Its words
-// wrap where the row ends, so a mark can start on one row and end on the
-// next.
+// prompt is the prompt as the screen shows it (screenText): the rows
+// between the screen's last two rules, a line break between two, "" with
+// no such rows. A prompt grown past a row is drawn again only where it
+// changed, the cells already right skipped by a move of the cursor: what
+// was drawn since a paste (plain) held "3" of the "[Image #33]" it took,
+// and "[Pasted t xt #16" of a paste taken before (#5654, Claude Code
+// 2.1.319). Its words wrap where the row ends, so words and a mark can
+// start on one row and end on the next (wrapped).
 func (s *shim) prompt() string {
 	rows := strings.Split(s.Now(), "\n")
 	end := -1
@@ -1663,9 +1720,111 @@ func (s *shim) prompt() string {
 			end = i
 			continue
 		}
-		return strings.Join(strings.Fields(strings.Join(rows[i+1:end], " ")), " ")
+		return screenText(strings.Join(rows[i+1:end], "\n"))
 	}
 	return ""
+}
+
+// screenText is text a screen shows with each run of white space made
+// one: a line break where the run holds one, a row's end ("\r" too: what
+// is drawn goes back to a row's start with it), and a space where it
+// doesn't. A row's end and a space are kept apart: words with no space
+// for a row's width wrap in the middle (Chinese, Japanese and Korean
+// written without spaces, a mark's "[Ima" and "ge #1]"), so a row's end
+// says nothing of a space there, while a space inside a row is one
+// (#11113).
+func screenText(text string) string {
+	var b strings.Builder
+	b.Grow(len(text))
+	white, row := false, false
+	for i, r := range text {
+		if unicode.IsSpace(r) {
+			if !white {
+				white, row = true, false
+			}
+			row = row || r == '\n' || r == '\r'
+			continue
+		}
+		if white && b.Len() > 0 {
+			if row {
+				b.WriteByte('\n')
+			} else {
+				b.WriteByte(' ')
+			}
+		}
+		white = false
+		_, n := utf8.DecodeRuneInString(text[i:])
+		b.WriteString(text[i : i+n])
+	}
+	return b.String()
+}
+
+// wrapped is the pattern of a mark's words as a screen shows them
+// (screenText): a row may end between any two of their characters, and a
+// space of theirs is a space or a row's end, as a row ending on one
+// doesn't draw it.
+func wrapped(words string) string {
+	var b strings.Builder
+	space := true
+	for _, r := range words {
+		if unicode.IsSpace(r) {
+			b.WriteString(`[ \n]`)
+			space = true
+			continue
+		}
+		if !space {
+			b.WriteString(`\n?`)
+		}
+		b.WriteString(regexp.QuoteMeta(string(r)))
+		space = false
+	}
+	return b.String()
+}
+
+// wordsAt is where words (a space between two) end when text
+// (screenText's) shows them from i, -1 where it doesn't: as wrapped
+// matches, a row's end in text may come between any two of their
+// characters, and stands for a space of theirs.
+func wordsAt(text string, i int, words string) int {
+	for j := 0; j < len(words); {
+		if i >= len(text) {
+			return -1
+		}
+		switch {
+		case words[j] == ' ' && (text[i] == ' ' || text[i] == '\n'):
+			i, j = i+1, j+1
+		case text[i] == '\n' && words[j] != ' ':
+			i++
+		default:
+			r, n := utf8.DecodeRuneInString(words[j:])
+			t, m := utf8.DecodeRuneInString(text[i:])
+			if r != t || n != m {
+				return -1
+			}
+			i, j = i+m, j+n
+		}
+	}
+	return i
+}
+
+// wordsIn says whether text (screenText's) shows words (wordsAt), ending
+// it when end is set. No words are nowhere.
+func wordsIn(text, words string, end bool) bool {
+	if words == "" {
+		return false
+	}
+	first, size := utf8.DecodeRuneInString(words)
+	for at := 0; at < len(text); {
+		k := strings.IndexRune(text[at:], first)
+		if k < 0 {
+			return false
+		}
+		if e := wordsAt(text, at+k, words); e >= 0 && (!end || e == len(text)) {
+			return true
+		}
+		at += k + size
+	}
+	return false
 }
 
 // lastMark is the number of the mark re matches at the end of the prompt
@@ -1676,12 +1835,12 @@ func lastMark(re *lazyre.RE, prompt string) int {
 	if len(m) == 0 || m[len(m)-1][1] != len(prompt) {
 		return 0
 	}
-	n, _ := strconv.Atoi(prompt[m[len(m)-1][2]:m[len(m)-1][3]])
-	return n
+	return markNumber(prompt[m[len(m)-1][2]:m[len(m)-1][3]])
 }
 
-// textLast is Claude Code's whole mark of a long paste.
-var textLast = lazyre.New(`\[Pasted text #(\d+) \+\d+ lines\]`)
+// textLast is Claude Code's whole mark of a long paste, as a screen may
+// show it wrapped (wrapped).
+var textLast = lazyre.New(wrapped("[Pasted text #") + markDigits + `[ \n]\+\n?\d(?:\n?\d)*[ \n]` + wrapped("lines]"))
 
 // path is where Claude Code reads a file of the helper's at path: one in
 // WSL under the distro's mount of the drive.
@@ -1764,8 +1923,8 @@ func (e *imageUnpasted) Error() string {
 // past after: drawn since the paste, or ending the prompt as the screen
 // shows it (prompt). 0 while it shows none.
 func (s *shim) imageTaken(after int) int {
-	for _, m := range imageShown.FindAllStringSubmatch(s.Plain(), -1) {
-		if n, _ := strconv.Atoi(m[1]); n > after {
+	for _, m := range imageShown.FindAllStringSubmatch(screenText(s.Plain()), -1) {
+		if n := markNumber(m[1]); n > after {
 			return n
 		}
 	}
@@ -1782,7 +1941,9 @@ func shownWait(n int) time.Duration {
 	return pasteWait + time.Duration(n/(64<<10))*time.Second
 }
 
-var textShown = lazyre.New(`\[Pasted text #(\d+)`)
+// textShown is the start of Claude Code's mark of a long paste, as a
+// screen may show it wrapped (wrapped).
+var textShown = lazyre.New(wrapped("[Pasted text #") + markDigits)
 
 // shown waits for the prompt to show pasted text: its last words, or
 // Claude Code's "[Pasted text #<n>" for a long one, numbered past after,
@@ -1790,7 +1951,10 @@ var textShown = lazyre.New(`\[Pasted text #(\d+)`)
 // before. They are looked for in what was drawn since the paste, and at
 // the end of the prompt as the screen shows it (prompt). It returns the
 // number shown, or after where the words show as themselves. Text ""
-// waits for nothing.
+// waits for nothing, nor do words with nothing to see in them. Words the
+// prompt may draw otherwise than they were written (seenTail) are looked
+// for as they are seen too: a letter written as two characters is drawn as
+// one, and looked for as two it held each message for all of wait.
 func (s *shim) shown(text string, after int, wait time.Duration) (int, error) {
 	if text == "" {
 		return after, nil
@@ -1802,10 +1966,14 @@ func (s *shim) shown(text string, after int, wait time.Duration) (int, error) {
 	if r := []rune(tail); len(r) > 16 {
 		tail = string(r[len(r)-16:])
 	}
+	seen, asWritten := seenTail(text, tail)
 	shownBy := time.After(wait)
 	for {
 		if n, ok := s.textTaken(tail, after); ok {
 			return n, nil
+		}
+		if !asWritten && s.seenTaken(seen) {
+			return after, nil
 		}
 		select {
 		case <-s.Changed():
@@ -1820,27 +1988,89 @@ func (s *shim) shown(text string, after int, wait time.Duration) (int, error) {
 
 // textTaken says whether the prompt shows pasted words taken: a "[Pasted
 // text #<n>" numbered past after, or the words' last, tail, drawn since
-// the paste or ending the prompt as the screen shows it (prompt). It is
-// the number shown, or after where the words show as themselves.
+// the paste or ending the prompt as the screen shows it (prompt), a row's
+// end anywhere in them (wordsIn). It is the number shown, or after where
+// the words show as themselves.
 func (s *shim) textTaken(tail string, after int) (int, bool) {
-	p := s.Plain()
+	p := screenText(s.Plain())
 	for _, m := range textShown.FindAllStringSubmatch(p, -1) {
-		if n, _ := strconv.Atoi(m[1]); n > after {
+		if n := markNumber(m[1]); n > after {
 			return n, true
 		}
 	}
 	words := strings.Join(strings.Fields(tail), " ")
-	if words != "" && strings.Contains(strings.Join(strings.Fields(p), " "), words) {
+	if wordsIn(p, words, false) {
 		return after, true
 	}
 	on := s.prompt()
 	if n := lastMark(textLast, on); n > after {
 		return n, true
 	}
-	if words != "" && strings.HasSuffix(on, words) {
+	if wordsIn(on, words, true) {
 		return after, true
 	}
 	return 0, false
+}
+
+// seenTail is the last words of text as they are seen (seenForm), 16
+// letters at most. asWritten is whether tail, shown's, can only be drawn as
+// it is written: seen isn't worked out then.
+func seenTail(text, tail string) (seen string, asWritten bool) {
+	if !strings.ContainsFunc(tail, Unshown) && norm.NFC.IsNormalString(tail) && norm.NFC.PropertiesString(tail).BoundaryBefore() {
+		return "", true
+	}
+	// composed before its end is trimmed: an accent ending it is a letter's
+	if most := 4 << 10; len(text) > most {
+		text = strings.TrimRightFunc(text, unicode.IsSpace)
+		text = strings.ToValidUTF8(text[max(0, len(text)-most):], "")
+	}
+	text = strings.TrimRightFunc(composed(text), unread)
+	r := []rune(seenForm(text[strings.LastIndexByte(text, '\n')+1:]))
+	return string(r[max(0, len(r)-16):]), false
+}
+
+// seenForm is what is seen of text whichever way it was written, for
+// looking for it on a screen: asRead without white space, which a row's end
+// can take the place of.
+func seenForm(text string) string {
+	return strings.Map(func(r rune) rune {
+		if unread(r) || unicode.IsSpace(r) {
+			return -1
+		}
+		return r
+	}, composed(text))
+}
+
+// asRead is text as Claude Code may read it once it has composed it and
+// left out what shows as nothing: its letters composed, and nothing that is
+// Unshown. Only for judging and comparing: what Claude Code is given is the
+// text as written.
+func asRead(text string) string {
+	return strings.Map(func(r rune) rune {
+		if Unshown(r) {
+			return -1
+		}
+		return r
+	}, composed(text))
+}
+
+// composed is text without the characters that show as nothing, its letters
+// composed: é is one letter however it was typed (NFC). They are left out
+// first, as one between a letter and its accent keeps the two apart. Two
+// characters that only look alike stay two (NFKC would make them one).
+func composed(text string) string {
+	return norm.NFC.String(strings.Map(func(r rune) rune {
+		if r >= utf8.RuneSelf && unicode.In(r, unicode.Cf, unicode.Other_Default_Ignorable_Code_Point, unicode.Variation_Selector) {
+			return -1
+		}
+		return r
+	}, text))
+}
+
+// seenTaken is whether the prompt shows words seen as seen (seenTail),
+// drawn since the paste or ending the prompt, as textTaken looks for them.
+func (s *shim) seenTaken(seen string) bool {
+	return strings.Contains(seenForm(s.Plain()), seen) || strings.HasSuffix(seenForm(s.prompt()), seen)
 }
 
 // transcript is the session's transcript, "" before Claude Code writes it.

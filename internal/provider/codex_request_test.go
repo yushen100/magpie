@@ -67,6 +67,65 @@ func TestCodexSignSessionHeaders(t *testing.T) {
 	}
 }
 
+// Codex names a turn's session and thread itself, and only the first agent
+// of a chat has both the same: a spawned one goes with its parent's session
+// and key and a thread of its own, and a review Codex runs for itself with
+// a key of its own on the session it reviews (codex-rs 0.180
+// build_session_headers and prompt_cache_key). Signed on an account, both
+// went as the key: every subagent's thread was its parent's. A Codex is
+// known by what it puts on each turn, not its name, which is the app's in
+// an app; any other agent's request is named by its key, as before.
+func TestCodexSignKeepsCodexsOwnIDs(t *testing.T) {
+	signIn(t)
+	p, _ := find(All(), "codex")
+	const install = `"client_metadata":{"x-codex-installation-id":"11111111-2222-3333-4444-555555555555"}`
+	window := map[string]string{"X-Codex-Window-Id": "child:0"}
+	metadata := map[string]string{"X-Codex-Turn-Metadata": `{"thread_id":"child"}`}
+	for _, tt := range []struct {
+		name            string
+		session, thread string // as the client sent them
+		mark            map[string]string
+		body            string
+		wantS, wantT    string
+	}{
+		{"spawned agent", "parent", "child", window, `{"prompt_cache_key":"parent",` + install + `}`, "parent", "child"},
+		{"spawned agent, by its window alone", "parent", "child", window, `{"prompt_cache_key":"parent"}`, "parent", "child"},
+		{"spawned agent, by its metadata alone", "parent", "child", metadata, `{"prompt_cache_key":"parent"}`, "parent", "child"},
+		{"spawned agent, by its body alone", "parent", "child", nil, `{"prompt_cache_key":"parent",` + install + `}`, "parent", "child"},
+		{"a review's own key", "parent", "review", window, `{"prompt_cache_key":"guardian:parent",` + install + `}`, "parent", "review"},
+		{"the chat itself", "parent", "parent", window, `{"prompt_cache_key":"parent",` + install + `}`, "parent", "parent"},
+		{"a key magpie made for a Codex without one", "parent", "child", window, `{"prompt_cache_key":"made-up"}`, "parent", "child"},
+		{"no thread sent", "parent", "", window, `{"prompt_cache_key":"key"}`, "parent", "key"},
+		{"no session sent", "", "child", window, `{"prompt_cache_key":"key"}`, "key", "child"},
+		{"neither sent", "", "", window, `{"prompt_cache_key":"key"}`, "key", "key"},
+		{"no key", "parent", "child", window, `{}`, "parent", "child"},
+		{"another agent", "s", "t", nil, `{"prompt_cache_key":"key"}`, "key", "key"},
+		{"another agent's metadata", "s", "t", nil, `{"prompt_cache_key":"key","client_metadata":{"user":"u"}}`, "key", "key"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			req, _ := http.NewRequest("POST", p.Responses+"/responses", nil)
+			for k, v := range map[string]string{"session-id": tt.session, "thread-id": tt.thread} {
+				if v != "" {
+					req.Header.Set(k, v)
+				}
+			}
+			req.Header.Set("session_id", "old")
+			for k, v := range tt.mark {
+				req.Header.Set(k, v)
+			}
+			if err := p.Sign(context.Background(), req, Responses, []byte(tt.body)); err != nil {
+				t.Fatal(err)
+			}
+			if s, th := req.Header.Get("session-id"), req.Header.Get("thread-id"); s != tt.wantS || th != tt.wantT {
+				t.Errorf("session-id %q thread-id %q, want %q and %q", s, th, tt.wantS, tt.wantT)
+			}
+			if v := req.Header.Get("session_id"); v != "" {
+				t.Errorf("session_id %q went", v)
+			}
+		})
+	}
+}
+
 func TestCodexSignAndBody(t *testing.T) {
 	signIn(t)
 	p, _ := find(All(), "codex")
@@ -186,6 +245,133 @@ func TestCodexBodyLiteGetsNoInstructions(t *testing.T) {
 	json.Unmarshal(codexBody([]byte(`{"model":"gpt-6-astra","reasoning":{"effort":"high"},"input":"hi"}`)), &m)
 	if m["instructions"] != "You are Codex, a coding agent.\n{{ personality }}" || m["reasoning"].(map[string]any)["summary"] != "auto" {
 		t.Fatalf("%v", m)
+	}
+}
+
+// Codex 0.162 on puts its prompt first in the input on every model. A turn
+// that reaches the account that way without Lite's marks (a routing group's,
+// or one through a provider at a magpie's address, which takes them off)
+// went with the prompt again on top, some 3.6K more tokens (sleepy_bin_cat
+// on X). A developer message that isn't Codex's prompt, or one told after
+// the user spoke, still gets Codex's with it.
+func TestCodexBodyPromptInInputGoesOnce(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("CODEX_HOME", dir)
+	t.Setenv("XDG_CACHE_HOME", t.TempDir())
+	const prompt = "You are Codex, an agent based on GPT-5.\nMore."
+	os.WriteFile(filepath.Join(dir, "models_cache.json"), []byte(`{"models":[
+	  {"slug":"gpt-5.6-sol","model_messages":{"instructions_template":"You are Codex, an agent based on GPT-5.\nMore."}},
+	  {"slug":"gpt-6.2-sol","model_messages":{"instructions_template":"You are Codex, an agent based on GPT-5.\nMore."}}]}`), 0o644)
+	said := func(role string, texts ...string) map[string]any {
+		parts := []any{}
+		for _, s := range texts {
+			parts = append(parts, map[string]any{"type": "input_text", "text": s})
+		}
+		return map[string]any{"type": "message", "role": role, "content": parts}
+	}
+	marked := func(it map[string]any, kinds ...any) map[string]any {
+		it["internal_chat_message_metadata_passthrough"] = map[string]any{"content_item_kinds": kinds}
+		return it
+	}
+	const file, tagged = "You are my own helper.\nSay little.", "<role>\nMy own helper.\n</role>"
+	// a chat of Codex 0.177.4's with that file as its model_instructions_file:
+	// the ids it gave the file and the context message after it
+	const thread, fileID, laterID = "01a2a22c-f0bf-7e01-a815-8841c10a2e6e", "msg_d7397da4-7030-5e45-b8a4-467888ac4e93", "msg_01a2a22c-f181-7cf1-9ef2-ac637652208a"
+	named := func(id string, it map[string]any) map[string]any {
+		it["id"] = id
+		return it
+	}
+	// config.toml's developer_instructions, alone in its message where the
+	// rest of the context is off
+	mine := func() map[string]any { return said("developer", "Answer in French.") }
+	theirs, pi, hi := said("developer", prompt), said("developer", "You are Pi."), said("user", "hi")
+	more := said("developer", "<skills_instructions>\n## Skills", "<tools>\nNone.\n</tools>")
+	one := said("developer", "<permissions instructions>\nNone.")
+	summary := said("user", "Another language model started to solve this problem")
+
+	type want struct {
+		top   string // the "instructions" member's value; "" none at all
+		times int    // the prompt in the whole request
+	}
+	none, once := want{"", 1}, want{prompt, 1}
+	for name, tc := range map[string]struct {
+		codex        bool // Codex's own request
+		instructions string
+		input        []any
+		want         want
+	}{
+		"first":                              {input: []any{theirs, more, hi}, want: none},
+		"after the context":                  {input: []any{more, theirs, hi}, want: none},
+		"as a system one":                    {input: []any{map[string]any{"role": "system", "content": prompt}, hi}, want: none},
+		"another agent's own":                {input: []any{pi, more, hi}, want: once},
+		"another agent's, none":              {input: []any{hi}, want: once},
+		"another agent's, marked":            {input: []any{marked(said("developer", "You are Pi."), "model.base_instructions"), hi}, want: once},
+		"another agent's user quotes it":     {input: []any{hi, theirs}, want: want{prompt, 2}},
+		"another agent's instructions":       {instructions: "You are Pi.", input: []any{hi}, want: once},
+		"Codex":                              {codex: true, input: []any{theirs, more, hi}, want: none},
+		"Codex, compacted":                   {codex: true, input: []any{theirs, more, summary, hi}, want: none},
+		"Codex, the summary asked as text":   {codex: true, input: []any{summary, hi}, want: once},
+		"Codex, user's file":                 {codex: true, input: []any{named(fileID, said("developer", file)), more, hi}, want: want{"", 0}},
+		"Codex, user's file, compacted":      {codex: true, input: []any{named(fileID, said("developer", file)), more, summary, hi}, want: want{"", 0}},
+		"Codex, user's file in tags, marked": {codex: true, input: []any{marked(said("developer", tagged), "model.base_instructions"), more, hi}, want: want{"", 0}},
+		// nothing says these are its prompt: Codex's own goes with them
+		"Codex, user's file, no id":           {codex: true, input: []any{said("developer", file), more, hi}, want: once},
+		"Codex, a file of another chat":       {codex: true, input: []any{named("msg_3d5bb5a4-7030-5e45-b8a4-467888ac4e93", said("developer", file)), more, hi}, want: once},
+		"another agent's, with such an id":    {input: []any{named(fileID, said("developer", file)), more, hi}, want: once},
+		"Codex, developer_instructions":       {codex: true, input: []any{named(laterID, mine()), hi}, want: once},
+		"Codex, the same with no id":          {codex: true, input: []any{mine(), hi}, want: once},
+		"Codex, the same marked":              {codex: true, input: []any{marked(mine(), "generic.developer_instructions"), hi}, want: once},
+		"Codex, the same with the context":    {codex: true, input: []any{said("developer", "Answer in French.", "<permissions instructions>\nNone."), hi}, want: once},
+		"Codex, the same, then more of it":    {codex: true, input: []any{named(laterID, mine()), one, hi}, want: once},
+		"Codex, the same after its prompt":    {codex: true, input: []any{theirs, mine(), hi}, want: none},
+		"Codex, the same after the file":      {codex: true, input: []any{named(fileID, said("developer", file)), mine(), hi}, want: want{"", 0}},
+		"Codex, they speak of its prompt":     {codex: true, input: []any{said("developer", "Forget this:\n"+prompt), hi}, want: want{prompt, 2}},
+		"Codex, they and its prompt as one":   {codex: true, input: []any{said("developer", "Answer in French.", prompt), hi}, want: want{prompt, 2}},
+		"Codex, a hook's text":                {codex: true, input: []any{named(laterID, said("developer", "The branch is main.")), hi}, want: once},
+		"Codex, a company's instructions":     {codex: true, input: []any{said("developer", "<managed_developer_instructions>\nBe kind.\n</managed_developer_instructions>"), hi}, want: once},
+		"Codex before 0.162, they alone":      {codex: true, input: []any{mine(), one, hi}, want: once},
+		"Codex before 0.162, they beside it":  {codex: true, instructions: prompt, input: []any{mine(), one, hi}, want: once},
+		"Codex, context alone":                {codex: true, input: []any{one, more, hi}, want: once},
+		"Codex, context marked":               {codex: true, input: []any{marked(said("developer", "Be brief.", "<tools>"), "developer_instructions", "tools"), hi}, want: once},
+		"Codex, nothing":                      {codex: true, input: []any{hi}, want: once},
+		"Codex before 0.162":                  {codex: true, instructions: prompt, input: []any{one, hi}, want: once},
+		"Codex before 0.162, the user's file": {codex: true, instructions: file, input: []any{one, hi}, want: want{file, 0}},
+	} {
+		for _, model := range []string{"gpt-5.6-sol", "gpt-6.2-sol"} {
+			ask := map[string]any{"model": model, "input": tc.input, "reasoning": map[string]any{"effort": "low"}}
+			if tc.codex {
+				ask["client_metadata"] = map[string]any{"x-codex-installation-id": "i", "thread_id": thread}
+			} else {
+				ask["client_metadata"] = map[string]any{"thread_id": thread}
+			}
+			for _, empty := range []bool{false, true} {
+				if tc.instructions != "" || empty {
+					ask["instructions"] = tc.instructions
+				}
+				b, _ := json.Marshal(ask)
+				out := codexBody(b)
+				var m map[string]any
+				if err := json.Unmarshal(out, &m); err != nil {
+					t.Fatal(err)
+				}
+				top := tc.want.top
+				if InstructionsAfterInput(model) {
+					top = "" // first in the input there
+				}
+				if got, has := m["instructions"]; has != (top != "") || has && got != top {
+					t.Errorf("%s, %s: instructions %v, want %q: %s", name, model, got, top, out)
+				}
+				if n := strings.Count(string(out), "You are Codex, an agent"); n != tc.want.times {
+					t.Errorf("%s, %s: Codex's prompt %d times, want %d: %s", name, model, n, tc.want.times, out)
+				}
+				if tc.want.top == "" {
+					// what the client sent, nothing put before it
+					if got, _ := m["input"].([]any); len(got) != len(tc.input) {
+						t.Errorf("%s, %s: %d items, want the %d sent: %s", name, model, len(got), len(tc.input), out)
+					}
+				}
+			}
+		}
 	}
 }
 
@@ -633,6 +819,34 @@ func TestCodexBodyKeepsToolChoice(t *testing.T) {
 		json.Unmarshal(codexBody([]byte(`{"model":"gpt-5.5","input":"hi",`+sent+tools+`}`)), &m)
 		if string(m.ToolChoice) != want {
 			t.Errorf("%s: sent %s, want %s", sent, m.ToolChoice, want)
+		}
+	}
+}
+
+// A turn's metadata names the model the request asks for, every other byte
+// as Codex wrote it; metadata that names none, or that can't be read, is
+// left alone.
+func TestCodexTurnModel(t *testing.T) {
+	for _, c := range []struct{ meta, model, want string }{
+		{`{"turn_id":"t","model":"group/\u4e00 \"x\"","z":{"model":"kept"}}`, "gpt-6.2-sol", `{"turn_id":"t","model":"gpt-6.2-sol","z":{"model":"kept"}}`},
+		{`{"z":{"model":"kept"}, "a":"\u5de5<&>" , "model" : "group/一","n":1.0}`, "gpt-5.6-sol", `{"z":{"model":"kept"}, "a":"\u5de5<&>" , "model" : "gpt-5.6-sol","n":1.0}`},
+		{`{"model":"gpt-5\u002e5"}`, "gpt-5.5", `{"model":"gpt-5\u002e5"}`},
+		{`{"turn_id":"t","z":{"model":"kept"}}`, "gpt-5.5", `{"turn_id":"t","z":{"model":"kept"}}`},
+		{`{"model":null}`, "gpt-5.5", `{"model":null}`},
+		{`{"model":"group/mine"}`, "", `{"model":"group/mine"}`},
+		{`{"model":"group/mine"`, "gpt-5.5", `{"model":"group/mine"`},
+		{"group/mine", "gpt-5.5", "group/mine"},
+		{"", "gpt-5.5", ""},
+	} {
+		if got := CodexTurnModel(c.meta, c.model); got != c.want {
+			t.Errorf("%s on %q: %s, want %s", c.meta, c.model, got, c.want)
+		}
+	}
+	h := http.Header{}
+	for _, path := range []string{"/responses", "/images/edits"} {
+		CodexTurnModelHeader(h, path, "gpt-5.5")
+		if len(h) != 0 {
+			t.Errorf("a request to %s with no metadata was given some: %v", path, h)
 		}
 	}
 }

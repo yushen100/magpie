@@ -208,15 +208,20 @@ func DesktopNumber(e provider.Entry) string {
 // it keeps (claudeLooking), named as the agents' lists name models
 // (desktopNames: the Provider in model names setting, so its menu reads
 // like Codex's, #1746). Desktop shows the name, not the id, and its
-// description after it, so none is given but a 1M entry's (desktop1M) and
-// the provider of a row Desktop names after its catalog (desktopSaidBy); it
-// folds rows of one name into one entry, so no two of one name read the
-// same (desktopNames). A model of 1M or more is listed by its "[1m]" id
-// under settings.DesktopLongest, described as Desktop's own 1M entry is
-// (desktop1M). A build that has no mythos word (desktopKnowsMythos) is
+// description after it, so none is given but the note the user wrote for
+// the model (provider.ModelNote, lixiaoshuang15 on X; after a routing
+// group's note, Entry.Note), a 1M entry's
+// (desktop1M) and the provider of a row Desktop names after its catalog
+// (desktopSaidBy), in that order; it folds rows of one name into one entry,
+// so no two of one name read the same (desktopNames). The note is shown
+// only: this list is the one place it goes. A model of 1M or more is
+// listed by its "[1m]" id under settings.DesktopLongest, described as
+// Desktop's own 1M entry is (desktop1M). A build that has no mythos word (desktopKnowsMythos) is
 // shown a reasoning-level model by its plain alias instead of the picker
-// one, which such a build would drop whole (#2426).
-func desktopModels(entries []provider.Entry, knowsMythos bool) []map[string]any {
+// one, which such a build would drop whole (#2426). told is whether the
+// caller is told the owner's notes: a caller the gateway is shared with
+// (listTrimmed) is not, as it isn't told a group's (notesUntold).
+func desktopModels(entries []provider.Entry, knowsMythos, told bool) []map[string]any {
 	names := desktopNames("claude-desktop", entries)
 	// the tier each model stands in for: the user's pick only (a model
 	// picked for two is tagged with the first, desktopTierTurn sends the
@@ -227,7 +232,11 @@ func desktopModels(entries []provider.Entry, knowsMythos bool) []map[string]any 
 	// Untagged, Claude Code asks for its own id of the tier, which
 	// desktopTurn keeps on the chat's provider (servedBeside).
 	tierOf := desktopTierOf(DesktopTiers())
-	longest := settings.Shared().DesktopLongest
+	held := settings.Shared()
+	longest, notes := held.DesktopLongest, held.ModelNotes
+	if !told {
+		notes = nil
+	}
 	labels := provider.LabelsFor("claude-desktop", entries)
 	data := make([]map[string]any, 0, len(entries))
 	for i, e := range entries {
@@ -238,7 +247,18 @@ func desktopModels(entries []provider.Entry, knowsMythos bool) []map[string]any 
 			id = aliasFor(e.ID)
 		}
 		m["id"] = id
+		// a routing group's note on it first, the user's own word
+		// (asterwyx on X)
 		var said []string
+		if e.Note != "" {
+			said = append(said, e.Note)
+		}
+		// then a model's own note, the user's one line on it
+		// (lixiaoshuang15 on X); a group's id is its own, never a
+		// member's, so it has none
+		if n := notes[e.ID]; n != "" && e.Group == "" {
+			said = append(said, n)
+		}
 		if desktopListed1M(e, longest) {
 			m["id"] = m["id"].(string) + "[1m]"
 			said = append(said, desktopWindowSaid(e))
@@ -1189,20 +1209,28 @@ func desktopServes(m string) bool {
 // was turned away there, shown as the haiku rejected (CyberCaius on
 // Discord, v0.1.1838).
 func desktopProbe(body []byte) bool {
+	// read alone first: every request of Claude Desktop is asked, and all
+	// but its check want more than one token
+	var n struct {
+		MaxTokens int `json:"max_tokens"`
+	}
+	if decodeJSONView(body, &n) != nil || n.MaxTokens != 1 {
+		return false
+	}
 	var v struct {
 		MaxTokens int               `json:"max_tokens"`
 		System    json.RawMessage   `json:"system"`
 		Tools     json.RawMessage   `json:"tools"`
 		Messages  []json.RawMessage `json:"messages"`
 	}
-	if json.Unmarshal(body, &v) != nil || v.MaxTokens != 1 || len(v.System) > 0 || len(v.Tools) > 0 || len(v.Messages) != 1 {
+	if decodeJSONView(body, &v) != nil || v.MaxTokens != 1 || len(v.System) > 0 || len(v.Tools) > 0 || len(v.Messages) != 1 {
 		return false
 	}
 	var m struct {
 		Role    string `json:"role"`
 		Content string `json:"content"`
 	}
-	return json.Unmarshal(v.Messages[0], &m) == nil && m.Role == "user" && m.Content == "."
+	return decodePart(v.Messages[0], &m, shareRaw) == nil && m.Role == "user" && m.Content == "."
 }
 
 // desktopProbeTokens is the reply Desktop's check is asked for upstream:
@@ -1236,7 +1264,7 @@ func desktopSuggestion(body []byte) bool {
 			Content json.RawMessage `json:"content"`
 		} `json:"messages"`
 	}
-	if json.Unmarshal(body, &v) != nil || len(v.Messages) == 0 {
+	if decodeJSONView(body, &v) != nil || len(v.Messages) == 0 {
 		return false
 	}
 	last := v.Messages[len(v.Messages)-1]
@@ -1244,13 +1272,13 @@ func desktopSuggestion(body []byte) bool {
 		return false
 	}
 	var text string
-	if json.Unmarshal(last.Content, &text) == nil {
+	if decodePart(last.Content, &text, shareRaw) == nil {
 		return strings.HasPrefix(strings.TrimSpace(text), desktopSuggestionPrompt)
 	}
 	var blocks []struct {
 		Text string `json:"text"`
 	}
-	if json.Unmarshal(last.Content, &blocks) != nil {
+	if decodePart(last.Content, &blocks, shareRaw) != nil {
 		return false
 	}
 	for _, b := range blocks {
@@ -1282,17 +1310,17 @@ func desktopTitle(body []byte) bool {
 	var v struct {
 		System json.RawMessage `json:"system"`
 	}
-	if json.Unmarshal(body, &v) != nil {
+	if decodeJSONView(body, &v) != nil {
 		return false
 	}
 	var text string
-	if json.Unmarshal(v.System, &text) == nil {
+	if decodePart(v.System, &text, shareRaw) == nil {
 		return strings.HasPrefix(text, desktopTitlePrompt)
 	}
 	var blocks []struct {
 		Text string `json:"text"`
 	}
-	if json.Unmarshal(v.System, &blocks) != nil {
+	if decodePart(v.System, &blocks, shareRaw) != nil {
 		return false
 	}
 	for _, b := range blocks {
@@ -1309,7 +1337,7 @@ func small(body []byte) bool {
 	var v struct {
 		MaxTokens int `json:"max_tokens"`
 	}
-	return json.Unmarshal(body, &v) == nil && v.MaxTokens > 0 && v.MaxTokens <= 4096
+	return decodeJSONView(body, &v) == nil && v.MaxTokens > 0 && v.MaxTokens <= 4096
 }
 
 // desktopSearchHelper is a Desktop search taken by its served haiku pick,
@@ -1350,7 +1378,7 @@ func desktopSearchCall(body []byte) bool {
 			Name string `json:"name"`
 		} `json:"tool_choice"`
 	}
-	if json.Unmarshal(body, &v) != nil || len(v.Tools) != 1 ||
+	if decodeJSONView(body, &v) != nil || len(v.Tools) != 1 ||
 		!strings.HasPrefix(v.Tools[0].Type, "web_search_") || v.Tools[0].Name != "web_search" {
 		return false
 	}
@@ -1372,5 +1400,5 @@ func hasTools(body []byte) bool {
 	var v struct {
 		Tools []json.RawMessage `json:"tools"`
 	}
-	return json.Unmarshal(body, &v) == nil && len(v.Tools) > 0
+	return decodeJSONView(body, &v) == nil && len(v.Tools) > 0
 }

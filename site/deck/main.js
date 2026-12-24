@@ -36,7 +36,7 @@ function placePill() {
   pill.style.transform = `translateX(${b.offsetLeft}px)`;
 }
 const builds = (n) => (n === 1 ? words.builds[0] : words.builds[1].replace("{n}", String(n)));
-const sound = createDeckSound({ button: $(".dk-sound"), prefsUrl: words.prefsUrl || "" });
+const sound = createDeckSound({ button: $(".dk-sound"), slider: $(".dk-vol input"), prefsUrl: words.prefsUrl || "" });
 const ui = {
   mode(m) { for (const b of modes.querySelectorAll("button")) b.setAttribute("aria-pressed", String(b.dataset.m === m)); placePill(); },
   at(c) {
@@ -68,27 +68,23 @@ async function main() {
   }
   document.documentElement.classList.add("dk-on");
   for (const el of document.querySelectorAll(".dk-modes, .dk-tools, .dk-find, .dk-sound")) el.hidden = false;
-  const [list, bird] = await Promise.all([
+  const [list] = await Promise.all([
     fetch(words.deckUrl || "/contributors/deck.json").then((r) => (r.ok ? r.json() : null)).catch(() => null),
-    MC.load(words.birdUrl || "/img/magpie-small.svg"),
+    // the serif the cards' names are set in, so none is drawn in another
+    MC.fonts,
   ]);
   if (!list || !list.length) return off();
-  const deck = start(list, renderer, canvas, MC, bird);
+  const deck = start(list, renderer, canvas, MC);
   wire(deck);
 }
 
-function start(cards, renderer, canvas, MC, bird) {
+function start(cards, renderer, canvas, MC) {
   const N = cards.length;
   // what each card's two sides say, in the page's language
-  const wordsOf = (c) => ({ role: c.t[LI] || c.t[0], contributor: words.contributor, built: words.built, since: words.since, releases: words.releases, more: words.more });
-  function artOf(c, face) {
-    const a = MC.art(c, wordsOf(c));
-    a.assets.bird = bird;
-    a.assets.face = face || null;
-    return a;
-  }
+  const wordsOf = (c) => ({ role: c.t[LI] || c.t[0], since: words.since });
+  const artOf = (c) => MC.art(c, wordsOf(c));
 
-  // ---- the card: 1 wide, as the printed card's 1000x631, corner 38 ----
+  // ---- the card: 1 wide, as the drawn card's 1000x631, corner 38 ----
   const CW = 1, CH = 0.631, CR = 0.038, T = 0.011;
   const shape = new THREE.Shape();
   {
@@ -164,16 +160,15 @@ function start(cards, renderer, canvas, MC, bird) {
   // the lights light both passes (FRONT, below)
   for (const l of [key, amb]) { l.layers.enableAll(); scene.add(l); }
 
-  // each card's edge: the colour of its core, black for night, off-white
-  // for every other edition (card.js EDITION core, for the page's)
+  // each card's edge: the colour of its core, a shade off its paper
+  // (card.js EDITION core, which the card's own page draws too)
   const lin = (hex) => new THREE.Color(hex).toArray().map((v) => v.toFixed(4)).join(", ");
   const core = (ed) => new THREE.Color().setRGB(...MC.EDITION[ed].core.map((v) => v / 255), THREE.SRGBColorSpace).getHex();
-  const RIM = { plat: core("snow"), black: core("night"), gold: core("sand") };
-  const TIER = { plat: 0, black: 1, gold: 2 };
+  const EDS = Object.keys(MC.EDITION), RIM = EDS.map(core);
   // per card: its two cells, how lit (1 = as is, lower = dimmed), and its
-  // tier (card.js tierOf: 0 snow, 1 night, 2 a season), for its edge
+  // edition's place in EDS, for its edge
   const aCell = new THREE.InstancedBufferAttribute(new Float32Array(N * 4), 4);
-  const aTier = new THREE.InstancedBufferAttribute(new Float32Array(N).map((_, i) => TIER[MC.tierOf(cards[i])]), 1);
+  const aEd = new THREE.InstancedBufferAttribute(new Float32Array(N).map((_, i) => EDS.indexOf(MC.editionOf(cards[i]))), 1);
   const aShade = new THREE.InstancedBufferAttribute(new Float32Array(N).fill(1), 1);
   aShade.setUsage(THREE.DynamicDrawUsage);
   for (let i = 0; i < N; i++) {
@@ -182,28 +177,29 @@ function start(cards, renderer, canvas, MC, bird) {
   }
   geo.setAttribute("aCell", aCell);
   geo.setAttribute("aShade", aShade);
-  geo.setAttribute("aTier", aTier);
+  geo.setAttribute("aEd", aEd);
   const grid = new THREE.Vector2(AT / cellW, AT / cellH), inset = new THREE.Vector2(1.5 / cellW, 1.5 / cellH);
   function patch(m, side) {
     m.onBeforeCompile = (s) => {
       s.uniforms.uGrid = { value: grid };
       s.uniforms.uInset = { value: inset };
       s.vertexShader = s.vertexShader
-        .replace("#include <common>", "#include <common>\nattribute vec4 aCell;\nattribute float aShade;\nattribute float aTier;\nvarying float vShade;\nvarying float vTier;\nuniform vec2 uGrid;\nuniform vec2 uInset;")
-        .replace("#include <uv_vertex>", "#include <uv_vertex>\nvShade = aShade;\nvTier = aTier;" + (side ? `\n#ifdef USE_MAP\nvMapUv = (aCell.${side} + uInset + vMapUv * (1.0 - 2.0 * uInset)) / uGrid;\n#endif` : ""));
+        .replace("#include <common>", "#include <common>\nattribute vec4 aCell;\nattribute float aShade;\nattribute float aEd;\nvarying float vShade;\nvarying float vEd;\nuniform vec2 uGrid;\nuniform vec2 uInset;")
+        .replace("#include <uv_vertex>", "#include <uv_vertex>\nvShade = aShade;\nvEd = aEd;" + (side ? `\n#ifdef USE_MAP\nvMapUv = (aCell.${side} + uInset + vMapUv * (1.0 - 2.0 * uInset)) / uGrid;\n#endif` : ""));
       s.fragmentShader = s.fragmentShader
-        .replace("#include <common>", "#include <common>\nvarying float vShade;\nvarying float vTier;")
+        .replace("#include <common>", "#include <common>\nvarying float vShade;\nvarying float vEd;")
         .replace("#include <dithering_fragment>", "gl_FragColor.rgb *= vShade;\n#include <dithering_fragment>");
       // the edge in its card's core
-      if (!side) s.fragmentShader = s.fragmentShader.replace("vec4 diffuseColor = vec4( diffuse, opacity );", `vec4 diffuseColor = vec4( vTier > 1.5 ? vec3(${lin(RIM.gold)}) : vTier > .5 ? vec3(${lin(RIM.black)}) : vec3(${lin(RIM.plat)}), opacity );`);
+      if (!side) s.fragmentShader = s.fragmentShader.replace("vec4 diffuseColor = vec4( diffuse, opacity );", `vec4 diffuseColor = vec4( ${RIM.map((c, i) => (i < RIM.length - 1 ? `vEd < ${i}.5 ? ` : "") + `vec3(${lin(c)})`).join(" : ")}, opacity );`);
     };
     m.customProgramCacheKey = () => "deck-" + side;
   }
-  // the lacquer: COAT in the deck and the hand, COAT1 on a dealt card close up
-  const COAT = 0.8, COAT1 = 0.25;
-  const faceMat = (map) => new THREE.MeshPhysicalMaterial({ map, roughness: 0.55, metalness: 0.1, clearcoat: COAT, clearcoatRoughness: 0.3 });
+  // the card is paper: nothing clear over it, whose mirror of the room was
+  // a grey film on the black, as if it were laminated. Its metal's light is
+  // in its drawing
+  const faceMat = (map) => new THREE.MeshStandardMaterial({ map, roughness: 0.9, metalness: 0 });
   const mFront = faceMat(atlas), mBack = faceMat(atlas);
-  const mRim = new THREE.MeshPhysicalMaterial({ color: RIM.plat, metalness: 0, roughness: 0.6 });
+  const mRim = new THREE.MeshPhysicalMaterial({ color: RIM[0], metalness: 0, roughness: 0.6 });
   patch(mFront, "xy"); patch(mBack, "zw"); patch(mRim, "");
   const mesh = new THREE.InstancedMesh(geo, [mFront, mBack, mRim], N);
   mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
@@ -223,32 +219,21 @@ function start(cards, renderer, canvas, MC, bird) {
   const geo1 = geo.clone();
   geo1.setAttribute("aCell", new THREE.InstancedBufferAttribute(new Float32Array(4), 4));
   geo1.setAttribute("aShade", new THREE.InstancedBufferAttribute(new Float32Array(1), 1));
-  geo1.setAttribute("aTier", new THREE.InstancedBufferAttribute(new Float32Array(1), 1));
+  geo1.setAttribute("aEd", new THREE.InstancedBufferAttribute(new Float32Array(1), 1));
   const one = new THREE.InstancedMesh(geo1, [mFront, mBack, mRim], 1);
   one.frustumCulled = false;
   one.layers.set(FRONT);
   one.visible = false;
   scene.add(one);
 
-  // ---- the cards nearest the eye, drawn at full size with their pictures ----
-  const faces = new Map(); // i -> picture, null when there is none, or a promise
-  function faceOf(i) {
-    if (faces.has(i)) return faces.get(i);
-    const c = cards[i];
-    if (!c.pic) { faces.set(i, null); return null; }
-    const p = MC.load(c.pic, true).then((im) => { const g = im ? MC.portrait(im) : null; faces.set(i, g); return g; });
-    faces.set(i, p);
-    return p;
-  }
+  // ---- the cards nearest the eye, drawn at full size ----
   const big = new Map(); // i -> { w, tex: [front, back] }, oldest first
   // at most BIG of them, and as many pixels as BIG at 512 and two at 2048
   // (the cards read are drawn as wide as they show)
   const BIG = 28, AREA = BIG * 512 * 512 + 2 * 2048 * 2048;
   let area = 0;
   function drawBig(i, w) {
-    const f = faceOf(i);
-    if (f && typeof f.then === "function") return false;
-    const a = artOf(cards[i], f), h = Math.round((w * a.H) / a.W), k = w / a.W;
+    const a = artOf(cards[i]), h = Math.round((w * a.H) / a.W), k = w / a.W;
     const tex = [0, 1].map((s) => {
       const cv = document.createElement("canvas");
       cv.width = w; cv.height = h;
@@ -272,7 +257,6 @@ function start(cards, renderer, canvas, MC, bird) {
       area -= o.w * o.w;
       for (const t of o.tex) t.dispose();
     }
-    return true;
   }
   const plain = geo.clone();
   plain.deleteAttribute("aCell"); plain.deleteAttribute("aShade");
@@ -1114,7 +1098,7 @@ function start(cards, renderer, canvas, MC, bird) {
     while (performance.now() < end) {
       if (fill.row < 0) {
         fill.row = nextRow();
-        if (fill.row < 0) return;
+        if (fill.row < 0) return true; // all of it is drawn
         fill.k = 0;
         sx.setTransform(1, 0, 0, 1, 0, 0);
         sx.clearRect(0, 0, AT, cellH);
@@ -1122,7 +1106,7 @@ function start(cards, renderer, canvas, MC, bird) {
       const cell = fill.row * cols + fill.k, i = cell >> 1;
       if (i < N) {
         let a = arts.get(i);
-        if (!a) { a = artOf(cards[i], null); arts.set(i, a); }
+        if (!a) { a = artOf(cards[i]); arts.set(i, a); }
         sx.setTransform(cellW / a.W, 0, 0, cellH / a.H, fill.k * cellW, 0);
         if (cell & 1) { a.back(sx, true); arts.delete(i); } else a.front(sx, true);
       }
@@ -1237,8 +1221,29 @@ function start(cards, renderer, canvas, MC, bird) {
   // so one growing on the screen is drawn again only now and then
   const SIZES = [512, 768, 1024, 1536, 2048];
   const sizeFor = (px) => SIZES.find((s) => s >= px) || 2048;
+  // the card in the hand is drawn by the screen's width, wider once dealt
+  const inHand = (dealt, dpr) => Math.min(dealt ? 2048 : 1600, Math.max(640, Math.round((canvas.clientWidth * dpr * (dealt ? 0.85 : 0.6)) / 128) * 128));
+  // An edition's bird and wing take up to half a second to make at a size
+  // not drawn yet (card.js's prepare), so they are made a few milliseconds a
+  // frame, the card shown smaller until then, and those likely to be wanted
+  // next are made while the deck is at rest: each edition at 512 and at the
+  // size cards are read at, then this card's for the hand and for the deal
+  const madeAt = new Set();
+  function prepared(i, w, until) {
+    const ed = MC.editionOf(cards[i]), k = ed + w;
+    if (!MC.prepare(ed, w / 1000, until)) return false;
+    madeAt.add(k);
+    return true;
+  }
+  const firstOf = EDS.map((ed) => cards.findIndex((c) => MC.editionOf(c) === ed)).filter((i) => i >= 0);
+  function ahead(at, dpr, until) {
+    const read = state.mode === "sky" ? 512 : sizeFor(onScreen(at, dpr)), i = state.held >= 0 ? state.held : at;
+    for (const [j, w] of [...firstOf.map((j) => [j, 512]), ...firstOf.map((j) => [j, read]), [i, inHand(false, dpr)], ...(state.held >= 0 ? [[i, inHand(true, dpr)]] : [])]) {
+      if (!madeAt.has(MC.editionOf(cards[j]) + w) && !prepared(j, w, until)) return;
+    }
+  }
   function frame(now) {
-    const dt = Math.min(0.05, (now - last) / 1000);
+    const took = now - last, dt = Math.min(0.05, took / 1000);
     last = now;
     if (dt > 1 / 250 && dt < 1 / 20) hz = mix(hz, 1 / dt, 0.05);
     state.t += dt;
@@ -1407,8 +1412,8 @@ function start(cards, renderer, canvas, MC, bird) {
         one.setMatrixAt(0, tmpM);
         geo1.attributes.aCell.setXYZW(0, aCell.getX(i), aCell.getY(i), aCell.getZ(i), aCell.getW(i));
         geo1.attributes.aShade.setX(0, SH[i]);
-        geo1.attributes.aTier.setX(0, aTier.getX(i));
-        for (const a of [one.instanceMatrix, geo1.attributes.aCell, geo1.attributes.aShade, geo1.attributes.aTier]) a.needsUpdate = true;
+        geo1.attributes.aEd.setX(0, aEd.getX(i));
+        for (const a of [one.instanceMatrix, geo1.attributes.aCell, geo1.attributes.aShade, geo1.attributes.aEd]) a.needsUpdate = true;
         tmpM.makeScale(0, 0, 0);
       }
       // state.solo draws the card in the hand alone (deck.browser.mjs holds
@@ -1441,19 +1446,25 @@ function start(cards, renderer, canvas, MC, bird) {
     for (const i of best) if (want.length < POOL) want.push(i);
     for (const m of pool) if (!want.includes(m.userData.i)) { m.visible = false; m.userData.i = -1; }
     // one full-size drawing a frame at most, the held card's sharper
-    const dpr = renderer.getPixelRatio();
+    // what is made ahead takes a share of the frame, not so many
+    // milliseconds: at a slow machine's five frames a second, four in each
+    // had a card wait half a minute for its full size
+    const dpr = renderer.getPixelRatio(), until = performance.now() + (frames < 4 ? 60 : clamp(took * (mv < 0.01 ? 0.5 : 0.25), 3, 60));
+    // cards going by too fast to read are drawn at 512
+    const quick = Math.abs(state.fv) > 8;
     let drew = false;
     one.visible = lifted >= 0;
     for (const i of want) {
       // the card in the hand by the screen's width; the card read at least
       // as wide as it shows in its place (512 stretched over 1166 pixels
       // was a blur); the rest, mostly under other cards, at 512
-      const need = i === state.held ? Math.min(deal.on ? 2048 : 1600, Math.max(640, Math.round(canvas.clientWidth * dpr * (deal.on ? 0.85 : 0.6) / 128) * 128))
-        : i === at || i === at1 ? sizeFor(onScreen(i, dpr)) : 512;
+      const need = i === state.held ? inHand(deal.on, dpr)
+        : (i === at || i === at1) && !quick ? sizeFor(onScreen(i, dpr)) : 512;
       const b = big.get(i);
-      if (!b || b.w < need) {
-        const f = faceOf(i);
-        if (!drew && (!f || typeof f.then !== "function")) { drawBig(i, need); drew = true; }
+      if (!drew && (!b || b.w < need)) {
+        // one not drawn at all yet is drawn at 512 first, the sooner to show
+        const w = prepared(i, need, b ? until : 0) ? need : !b && prepared(i, 512, until) ? 512 : 0;
+        if (w) { drawBig(i, w); drew = true; }
       }
       const got = big.get(i);
       if (!got) continue;
@@ -1463,13 +1474,9 @@ function start(cards, renderer, canvas, MC, bird) {
       m.userData.i = i;
       m.matrix.compose(P[i], Q[i], tmpV.set(S[i], S[i], S[i] * TH[i]));
       m.matrixWorldNeedsUpdate = true;
-      m.material[2].color.setHex(RIM[got.a.tier]);
+      m.material[2].color.setHex(RIM[EDS.indexOf(got.a.edition)]);
       const sh = Math.min(1, SH[i]);
       m.material[0].color.setScalar(sh); m.material[1].color.setScalar(sh);
-      // the dealt card close up: its lacquer's mirror of the room is a
-      // milky veil over the black, so the coat thins as the camera comes in
-      const coat = i === state.held ? COAT - (COAT - COAT1) * hi : COAT;
-      m.material[0].clearcoat = coat; m.material[1].clearcoat = coat;
       m.visible = !state.solo || i === state.held;
       m.layers.set(i === lifted ? FRONT : 0);
       if (i === lifted) one.visible = false;
@@ -1491,7 +1498,7 @@ function start(cards, renderer, canvas, MC, bird) {
       renderer.autoClear = true;
     }
     // what is left of the frame goes to the atlas
-    fillSome(drew ? 2 : frames < 3 ? 12 : 6);
+    if (fillSome(drew ? 2 : frames < 3 ? 12 : 6) && !drew && mv < 0.01) ahead(state.held >= 0 ? state.held : clamp(Math.round(state.f), 0, N - 1), dpr, until);
 
     const now_ = state.held >= 0 ? state.held : clamp(Math.round(state.f), 0, N - 1);
     if (now_ !== shown) {

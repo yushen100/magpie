@@ -100,8 +100,10 @@ type Provider struct {
 	// for: a relay that hands out one key for Anthropic and another for
 	// OpenAI (see KeyAccount.Protocol).
 	KeyProtocol Protocol `json:"keyProtocol,omitempty"`
-	// KeyWeight is the first key's weight (see KeyAccount.Weight).
-	KeyWeight int `json:"keyWeight,omitempty"`
+	// KeyWeight is the first key's weight, KeyWeightTenths one with a
+	// decimal (see KeyAccount.Weight).
+	KeyWeight       int `json:"keyWeight,omitempty"`
+	KeyWeightTenths int `json:"keyWeightTenths,omitempty"`
 	// KeyPlan is the first key's plan (see KeyAccount.Plan).
 	KeyPlan string `json:"keyPlan,omitempty"`
 
@@ -110,6 +112,13 @@ type Provider struct {
 	// the Anthropic base is the root (what ANTHROPIC_BASE_URL takes).
 	Chat      string `json:"chat,omitempty"`
 	Responses string `json:"responses,omitempty"`
+	// Decisions is where an API key's OpenAI Decisions API is asked
+	// (POST {Decisions}/decisions), set by the user apart from Chat's
+	// (shin4, IceCodeNew, #5749). Empty, the default and every provider
+	// saved before it, it is asked under OpenAIBase as it always was
+	// (DecisionsBase): no preset fills it, so a Chat URL moved to a relay
+	// never leaves the key's decisions at the vendor's own host.
+	Decisions string `json:"decisions,omitempty"`
 	Anthropic string `json:"anthropic,omitempty"`
 	// Gemini is the base of Google's Gemini API, or of one that answers as
 	// it does (…/v1beta): models/{model}:streamGenerateContent is asked
@@ -246,6 +255,12 @@ type Provider struct {
 	// (case-insensitive). Empty means every eligible enabled ChatGPT account
 	// not held by Codex is a candidate. Kept on this computer.
 	PiPool []string `json:"piPool,omitempty"`
+	// CodexContinue, on Codex's subscription, is the word magpie sends
+	// in a Codex session whose task stopped because its account was used
+	// up, once magpie has switched Codex to another (codex_continue.go,
+	// AAAblwzw on X); "" sends none. Off by default, kept on this
+	// computer.
+	CodexContinue string `json:"codexContinue,omitempty"`
 	// KeepSelf, on a Remote magpie that turned out to be this magpie
 	// (SelfAnswered), keeps it in routing anyway: left alone, such a
 	// provider is left out (SelfLeftOut). It is this computer's own, as
@@ -285,7 +300,10 @@ type Provider struct {
 	// Weighted routing, by its name in lower case (rubbzha on X: a Max
 	// account and a Pro one shared by how much more one allows); one not
 	// in it weighs 1. A key's weight is its own (KeyAccount.Weight).
-	AccountWeights map[string]int `json:"accountWeights,omitempty"`
+	// AccountWeightTenths holds, in tenths, those with a decimal
+	// (weight.go).
+	AccountWeights      map[string]int `json:"accountWeights,omitempty"`
+	AccountWeightTenths map[string]int `json:"accountWeightTenths,omitempty"`
 	// QueueLimit is how many requests may wait for a slot of each key or
 	// account at once (#892); one more is turned away as the queue being
 	// full. 0 is no bound.
@@ -352,6 +370,13 @@ type Provider struct {
 	// upstreams, and a rest of half an hour held every request back until
 	// magpie restarted). Off by default: such a refusal rests it as ever.
 	LimitRestOff bool `json:"limitRestOff,omitempty"`
+	// RateRestOff rests them for a limit only once a quota is used up, as
+	// the vendor says it or a window read at 100% does: a 429 with quota
+	// left sets nothing aside (asterwyx on X: LimitRestOff, turned on for a
+	// vendor's passing 429s, left an account whose week was used up asked
+	// too). LimitRestOff stands over it. A magpie that doesn't know the
+	// field rests for both, as with neither set (RestsOnlySpent).
+	RateRestOff bool `json:"rateRestOff,omitempty"`
 	// LimitRestCap is the most, in minutes, one of its keys or accounts
 	// sits out once the vendor says it is out of quota or credit or rate
 	// limited, a time the vendor names included: a relay's "resets in 7
@@ -527,6 +552,14 @@ type Provider struct {
 	// provider of a key takes it (TakesStreamOff, AsksWhole). It is not
 	// detected yet (#8226).
 	StreamOff bool `json:"streamOff,omitempty"`
+
+	// StreamOnly, `stream=only`, declares that the provider only accepts
+	// streaming requests (#10980, okerivy): non-streaming requests are sent
+	// streamed and gathered back into a complete JSON response for the
+	// client, while streaming requests pass straight through. Mutually
+	// exclusive with StreamOff; only a provider of a key takes it
+	// (TakesStreamOff, AsksStreamOnly).
+	StreamOnly bool `json:"streamOnly,omitempty"`
 
 	// Patience is how many seconds more a request to this provider alone,
 	// not through a group, may be kept once it has failed in a way that
@@ -749,6 +782,13 @@ type Provider struct {
 	// Discord), by account and window as AccountWindowCaps. A window has
 	// one or the other.
 	AccountWindowAmounts map[string]map[string]float64 `json:"accountWindowAmounts,omitempty"`
+	// AccountWindowPaces is, for a subscription, the usage windows an
+	// account is held in once it has used more of them than the share of
+	// their time gone by (chet030714 on X), by account and window as
+	// AccountWindowCaps: true, or not there. A window may have a share or
+	// an amount beside it (cap_pace.go). An older magpie doesn't know the
+	// field and drops it when it saves the provider.
+	AccountWindowPaces map[string]map[string]bool `json:"accountWindowPaces,omitempty"`
 	// CapStop, for a subscription whose accounts are capped, ends there
 	// (plugins#349): while every account is held at its cap, a request is
 	// answered 429, as the vendor would, rather than sent on to Fallback.
@@ -779,9 +819,10 @@ type Provider struct {
 	// until the period renews (see key_spend.go).
 	KeySpendCaps map[string]SpendCap `json:"keySpendCaps,omitempty"`
 	// Budgets is, for a provider of API keys, how much the whole provider
-	// may spend a day, a week or a month, at most one a period, as the
-	// Usage page prices its calls (#1410): past one, routing takes the
-	// provider for used up until that period renews (see budget.go).
+	// may spend a day, a week or a month, as the Usage page prices its
+	// calls (#1410), or how many tokens it may use (SpendCap.Tokens), at
+	// most one of each a period: past one, routing takes the provider for
+	// used up until that period renews (see budget.go).
 	Budgets []SpendCap `json:"budgets,omitempty"`
 	// KeyOwnBalances is, for a provider of API keys whose vendor tells no
 	// balance, what the user typed is left on each key, by its KeyID: the
@@ -794,7 +835,7 @@ type Provider struct {
 	// (see key_rate.go).
 	KeyPriceRates map[string]float64 `json:"keyPriceRates,omitempty"`
 	// TopUpRate is, for a relay built on sub2api, what one of its dollars
-	// cost the user (@YIXIE233 on X: ¥7 for $100 is 0.07): each key's
+	// cost the user, in US dollars (¥7 for $100 is about 0.01): each key's
 	// group rate is read from the relay (key_rate_read.go) and the key
 	// bills at that times this, unless it has a rate in KeyPriceRates.
 	// 0 is none: no group rate is read.
@@ -821,6 +862,10 @@ type Provider struct {
 	// relay key for Claude Code, another for Codex); an agent not in it
 	// uses every one (agent_accounts.go)
 	AgentAccounts map[string]string `json:"agentAccounts,omitempty"`
+	// OnlyAgents is the agents that may use the provider at all, by the
+	// ids AgentAccounts has (CyberCaius on Discord: only Claude Code on
+	// their own subscription); none for every agent (only_agents.go)
+	OnlyAgents []string `json:"onlyAgents,omitempty"`
 	// zeroRate marks a PriceRate of 0 that is a rate, a free group's, not
 	// the price as listed; set by atKeyRate alone
 	zeroRate bool
@@ -833,6 +878,10 @@ type Provider struct {
 	// (relay_price_read.go); set by atKeyRate alone
 	relayPriced bool
 	relayRate   float64
+	// ownKeyRate is the key's own rate (KeyPriceRates) when it prices at
+	// one, which a price the user set for a model is billed at too; set by
+	// atKeyRate alone
+	ownKeyRate float64
 	// modelAPIs holds unsaved per-model API overrides for one in-memory
 	// operation (such as testing a model in the editor before Save); set by
 	// WithModelAPIs alone. An empty protocol clears a saved override to Auto.
@@ -848,6 +897,11 @@ type Provider struct {
 	// no body, for an endpoint that answers only a POST (#2368). Any other
 	// is refused when the balance is read (balanceMethodOf).
 	BalanceMethod string `json:"balanceMethod,omitempty"`
+	// BalanceEvery is the least time, in minutes, between two reads of
+	// one key's balance, for a relay that limits how often its balance
+	// is asked (cxzlw on Discord); 0 is magpie's own pace, a minute.
+	// Asking a card again reads it at once.
+	BalanceEvery int `json:"balanceEvery,omitempty"`
 	// QuotaGroups are the allowances the user named, each read from the
 	// Balance URL's reply or a URL of its own and shown on the provider's
 	// card as a window of its own (quota_groups.go): a month's total and
@@ -952,13 +1006,22 @@ type Provider struct {
 	Delisted []string `json:"delisted,omitempty"`
 	// DelistedAt is when the list left out the last pick still in Models,
 	// so that every pick is in Delisted: none is served until then and
-	// pickWait after it (waitsForPicks), and the list is served as if none
+	// picksWait after it (waitsForPicks), and the list is served as if none
 	// were picked from then on. A vendor takes a model off for good too:
 	// WorkBuddy AI's free deepseek-v4.1-flash, a Free plan account's one
 	// pick, left its list for hy3, and the account was served none
 	// (maxleebeta on Discord). Zero, while some pick is still in Models, or
 	// for picks set aside before it was kept.
 	DelistedAt time.Time `json:"delistedAt,omitzero"`
+	// ByHand are the Models the user typed in while the account's list
+	// didn't have them, on an account offered only what its list has
+	// (Account.listedOnly, Account.unusable): they are offered all the same,
+	// where a pick made from the list that dropped it since isn't (#4772).
+	// ChatGPT answers for some models it offers nobody (sleepy_bin_cat
+	// on X: gpt-5.6-sol, hidden in its list). Whoever saves the picks says
+	// which were typed; byHandWith keeps those the list lacks. See
+	// by_hand.go.
+	ByHand []string `json:"byHand,omitempty"`
 	// RefreshEvery, for a provider of the user's own, is how often the
 	// gateway fetches its model list by itself ("6h", "1d"; none, only when
 	// asked), as Fetch models does (#2135). See autolist.go.
@@ -990,7 +1053,8 @@ type Provider struct {
 	// request that names one still makes its video.
 	HiddenVideomakers []string `json:"hiddenVideomakers,omitempty"`
 	// HiddenAPIModels are its embedding, rerank, speech-to-text and
-	// text-to-speech models unticked in its editor, as HiddenDrawers are
+	// text-to-speech models (and Decisions models, OpenAIDecisionModels)
+	// unticked in its editor, as HiddenDrawers are
 	// its image models (南京最清纯 on Discord: Qwen (China)'s embedding
 	// models looked unticked and couldn't be ticked): left out of what
 	// lists them to pick from (/v1/models' ?kind=embedding, rerank,
@@ -998,6 +1062,11 @@ type Provider struct {
 	// Speech) and of Speech's Automatic. A request that names one is
 	// still served. One list for the four kinds: a model id is of one.
 	HiddenAPIModels []string `json:"hiddenApiModels,omitempty"`
+	// DecisionIDs are the OpenAI Decisions models the user added to an
+	// OpenAI key's Decisions row by hand, beside gpt-6-luna
+	// (OpenAIDecisionModels; new_niu_ma on X). Those unticked there are
+	// in HiddenAPIModels, as an embedding model's are.
+	DecisionIDs []string `json:"decisionIds,omitempty"`
 	// Off switches the provider off without removing it: its keys and
 	// settings stay, but agents aren't given its models, no request,
 	// routing group or fallback goes to it, and its balance isn't asked,
@@ -1346,6 +1415,7 @@ func (p Provider) clone() Provider {
 	p.Match = slices.Clone(p.Match)
 	p.PickedFrom = slices.Clone(p.PickedFrom)
 	p.Delisted = slices.Clone(p.Delisted)
+	p.ByHand = slices.Clone(p.ByHand)
 	p.AutoInclude = slices.Clone(p.AutoInclude)
 	p.Headers = maps.Clone(p.Headers)
 	p.ExtraBody = maps.Clone(p.ExtraBody)
@@ -1365,6 +1435,7 @@ func (p Provider) clone() Provider {
 	p.KeyAccessKeys = maps.Clone(p.KeyAccessKeys)
 	p.QuotaGroups = cloneQuotaGroups(p.QuotaGroups)
 	p.AgentAccounts = maps.Clone(p.AgentAccounts)
+	p.OnlyAgents = slices.Clone(p.OnlyAgents)
 	if p.AccountWindowCaps != nil {
 		p.AccountWindowCaps = cloneNested(p.AccountWindowCaps)
 	}
@@ -1378,8 +1449,15 @@ func (p Provider) clone() Provider {
 		}
 		p.AccountWindowAmounts = m
 	}
+	if p.AccountWindowPaces != nil {
+		m := make(map[string]map[string]bool, len(p.AccountWindowPaces))
+		for k, v := range p.AccountWindowPaces {
+			m[k] = maps.Clone(v)
+		}
+		p.AccountWindowPaces = m
+	}
 	p.AccountConcurrency = maps.Clone(p.AccountConcurrency)
-	p.AccountWeights = maps.Clone(p.AccountWeights)
+	p.AccountWeights, p.AccountWeightTenths = maps.Clone(p.AccountWeights), maps.Clone(p.AccountWeightTenths)
 	p.Contexts = maps.Clone(p.Contexts)
 	p.MaxImages = maps.Clone(p.MaxImages)
 	p.AccountModelsAll = maps.Clone(p.AccountModelsAll)
@@ -1409,6 +1487,7 @@ func (p Provider) clone() Provider {
 	p.HiddenDrawers = slices.Clone(p.HiddenDrawers)
 	p.HiddenVideomakers = slices.Clone(p.HiddenVideomakers)
 	p.HiddenAPIModels = slices.Clone(p.HiddenAPIModels)
+	p.DecisionIDs = slices.Clone(p.DecisionIDs)
 	if p.Resolve != nil {
 		m := make(map[string][]string, len(p.Resolve))
 		for k, v := range p.Resolve {
@@ -1554,11 +1633,12 @@ func withPicks(a, pk Provider) Provider {
 // back but never written, and its rests out of quota and after failures
 // written but never read back.
 func accountSettings(a, pk Provider) Provider {
-	a.PickedFrom, a.Delisted, a.DelistedAt = pk.PickedFrom, pk.Delisted, pk.DelistedAt
+	a.PickedFrom, a.Delisted, a.DelistedAt, a.ByHand = pk.PickedFrom, pk.Delisted, pk.DelistedAt, pk.ByHand
 	a.Models, a.Unlisted, a.Off, a.Fallback, a.Routing, a.Affinity, a.KeepLogin, a.KeepLoginAs, a.Contexts, a.Family = pk.Models, pk.Unlisted, pk.Off, pk.Fallback, pk.Routing, pk.Affinity, pk.KeepLogin, pk.KeepLoginAs, pk.Contexts, pk.Family
 	a.OffUntil = pk.OffUntil // a timed stop (provider_off_until.go)
 	a.SwitchOnly, a.RestartApp, a.AutoSwitch, a.AutoSwitchSet = pk.SwitchOnly, pk.RestartApp, pk.AutoSwitch, pk.AutoSwitchSet
 	a.PiAutoSwitch, a.PiPool = pk.PiAutoSwitch, slices.Clone(pk.PiPool)
+	a.CodexContinue = pk.CodexContinue
 
 	a.Isolated = pk.Isolated
 	a.Sink, a.NoModels, a.BestInFamily, a.FreeOnly = pk.Sink, pk.NoModels, pk.BestInFamily, pk.FreeOnly
@@ -1577,16 +1657,18 @@ func accountSettings(a, pk Provider) Provider {
 	a.Proxy, a.AccountProxies, a.AccountModels, a.AccountModelsAll, a.AccountModelsSeen = pk.Proxy, pk.AccountProxies, pk.AccountModels, pk.AccountModelsAll, pk.AccountModelsSeen
 	a.AccountAdded = pk.AccountAdded
 	a.AccountCaps, a.AccountWindowCaps, a.AccountWindowAmounts = pk.AccountCaps, pk.AccountWindowCaps, pk.AccountWindowAmounts
+	a.AccountWindowPaces = pk.AccountWindowPaces
 	a.AccountCapsPermille, a.AccountWindowCapsPermille = pk.AccountCapsPermille, pk.AccountWindowCapsPermille
 	a.CapStop, a.CapCareful = pk.CapStop, pk.CapCareful
 	a.UseFirst = pk.UseFirst
 	a.NoStandIn = pk.NoStandIn
 	a.AccountNames = pk.AccountNames
 	a.AgentAccounts = pk.AgentAccounts // the account each agent uses
+	a.OnlyAgents = pk.OnlyAgents       // the agents that may use it at all
 	a.MaxConcurrency, a.PinUpstream = pk.MaxConcurrency, pk.PinUpstream
 	a.MaxAccounts = pk.MaxAccounts
 	a.AccountConcurrency, a.QueueLimit, a.QueueWait, a.NoQueue = pk.AccountConcurrency, pk.QueueLimit, pk.QueueWait, pk.NoQueue
-	a.AccountWeights = pk.AccountWeights
+	a.AccountWeights, a.AccountWeightTenths = pk.AccountWeights, pk.AccountWeightTenths
 	a.MaxRPM = pk.MaxRPM
 	a.MaxSessions = pk.MaxSessions
 	a.MaxImages = pk.MaxImages
@@ -1598,6 +1680,7 @@ func accountSettings(a, pk Provider) Provider {
 	// how long its accounts rest out of quota, and the most they rest
 	// while they keep failing (#2008); or not at all for a limit
 	a.QuotaRest, a.QuotaResetAt, a.RestCap, a.LimitRestOff = pk.QuotaRest, pk.QuotaResetAt, pk.RestCap, pk.LimitRestOff
+	a.RateRestOff = pk.RateRestOff
 	// and the most they rest for a limit, and whether one is asked again
 	// in place (#1421)
 	a.LimitRestCap, a.RetryInPlaceOff = pk.LimitRestCap, pk.RetryInPlaceOff
@@ -1620,6 +1703,7 @@ func accountSettings(a, pk Provider) Provider {
 	a.HiddenDrawers = pk.HiddenDrawers
 	a.HiddenVideomakers = pk.HiddenVideomakers
 	a.HiddenAPIModels = pk.HiddenAPIModels
+	a.DecisionIDs = pk.DecisionIDs
 	// and the headers of its replies passed on (#4145)
 	a.ReplyHeaders = pk.ReplyHeaders
 	// and the headers of the agent's requests passed on
@@ -1960,6 +2044,7 @@ func save(p Provider, picked bool, stamps stampMode) error {
 	p.PickedFrom = listedWith(p, was, picked)
 	p.Delisted = delistedWith(p, was)
 	p.DelistedAt = delistedAtWith(p, was)
+	p.ByHand = byHandWith(p, was)
 	if was != nil {
 		if p.Was == nil {
 			p.Was = was.Was
@@ -2019,9 +2104,10 @@ func sameStored(a, b Provider) bool {
 // delistedWith is what p.Delisted is saved as: what was set aside before,
 // as an editor sends none and couldn't show them to unpick, less what p
 // picks again; none after Select none, or the vendor's list picked in
-// place of picks (no picks saved over some).
+// place of picks (no picks saved over some, or those set aside given up,
+// DropAway), Best in family and Free only too.
 func delistedWith(p Provider, was *Provider) []string {
-	if p.ServesNone() || len(p.Models) == 0 && was != nil && len(was.Models) > 0 {
+	if p.ServesNone() || len(p.Models) == 0 && (p.BestInFamily || p.FreeOnly || was != nil && len(was.Models) > 0) {
 		return nil
 	}
 	d := p.Delisted
@@ -2112,6 +2198,9 @@ func delistedAtWith(p Provider, was *Provider) time.Time {
 // when the picks were saved before are kept too: a model the user saw and
 // left unpicked isn't new when the list that left it out for a while has it
 // again (an Our Free Model channel not read yet when the picks were saved).
+// So is one left unpicked before when the same picks are saved again: an
+// editor's Save of a new name, made while a relay lists less, says nothing
+// of it (33333 on Discord).
 // A list short of no pick is taken as it is: what it left out and lists
 // again later is new (TestClaudePicksOfEveryModelTakeOnesListedSince). A
 // provider of keys saved before PickedFrom was kept is given it at its next
@@ -2143,9 +2232,11 @@ func listedWith(p Provider, was *Provider, picked bool) []string {
 		// no list read now says nothing of what the user saw
 		return was.PickedFrom
 	}
-	if was != nil && len(ids) > 0 && len(delistedWith(p, was)) > 0 {
+	if was != nil && len(ids) > 0 {
+		short := len(delistedWith(p, was)) > 0
 		for _, id := range was.PickedFrom {
-			if !slices.Contains(ids, id) {
+			left := same && !slices.Contains(was.Models, id) && !slices.Contains(was.Delisted, id)
+			if (short || left) && !slices.Contains(ids, id) {
 				ids = append(ids, id)
 			}
 		}
@@ -2221,7 +2312,7 @@ func AddCopy(p Provider, from string) (string, error) {
 		return "", fmt.Errorf("%s is a signed-in account, which can't be copied", src.Name)
 	}
 	if p.Key == "" {
-		p.Key, p.KeyName, p.KeyProtocol, p.KeyWeight, p.KeyPlan = src.Key, src.KeyName, src.KeyProtocol, src.KeyWeight, src.KeyPlan
+		p.setFirst(src.first())
 		p.Keys = slices.Clone(src.Keys)
 		p.Routing, p.Sink, p.Affinity = src.Routing, src.Sink, src.Affinity
 		// the balance token belongs to the account the keys sign in to, so it
@@ -2269,6 +2360,9 @@ func AddCopy(p Provider, from string) (string, error) {
 	}
 	if p.HiddenAPIModels == nil {
 		p.HiddenAPIModels = slices.Clone(src.HiddenAPIModels)
+	}
+	if p.DecisionIDs == nil {
+		p.DecisionIDs = slices.Clone(src.DecisionIDs)
 	}
 	p.Searches = p.Searches || src.Searches
 	p.NativeFetch = p.NativeFetch || src.NativeFetch
@@ -2489,7 +2583,30 @@ func Delete(id string) error {
 	if err := forgetQianwen(id); err != nil {
 		return err
 	}
-	return forgetQianfan(id)
+	if err := forgetQianfan(id); err != nil {
+		return err
+	}
+	return forgetSkillsYes(id)
+}
+
+// forgetSkillsYes takes back the user's yes to sending the installed
+// skills' descriptions to provider id (settings.TranslateSkills): it was
+// about that provider, not one added later under its id. What it
+// translated stays; a no stays too.
+func forgetSkillsYes(id string) error {
+	s, err := settings.SharedChecked()
+	if err != nil {
+		return err
+	}
+	if s.TranslateSkills[id] != settings.SkillsTranslated {
+		return nil
+	}
+	return settings.Edit(func(s *settings.Settings) error {
+		if s.TranslateSkills[id] == settings.SkillsTranslated {
+			s.TranslateSkills[id] = settings.SkillsWereTranslated
+		}
+		return nil
+	})
 }
 
 // keyOptional is true for a server on this computer or on the user's own
@@ -2535,6 +2652,27 @@ func ownNetwork(hostport string) bool {
 // openAIEndpoints are the paths magpie asks under an OpenAI base (Chat's
 // and Responses'), which a base given whole is cut of (openAIBase).
 var openAIEndpoints = [...]string{"/chat/completions", "/responses"}
+
+// DecisionsBaseOf is u, a Decisions URL typed in an editor, as a save
+// keeps it: the base /decisions is asked under, so a test before the save
+// asks where a request will after it.
+func DecisionsBaseOf(u string) string {
+	return decisionsBase(strings.TrimRight(WithScheme(u, "https"), "/"))
+}
+
+// decisionsBase is u, a Decisions base, without the /decisions a user may
+// have pasted with it (…/v1/decisions is …/v1), so the endpoint is asked
+// once; any case, a trailing slash or none.
+func decisionsBase(u string) string {
+	t := trimBase(u)
+	const end = "/decisions"
+	if len(t) > len(end) && strings.EqualFold(t[len(t)-len(end):], end) {
+		if b := trimBase(t[:len(t)-len(end)]); hasHost(b) && HostOf(b) == HostOf(t) {
+			return b
+		}
+	}
+	return t
+}
 
 // openAIBase is u, an OpenAI base URL (Chat's or Responses'), without the
 // endpoint it was given with: …/v1/responses or …/v1/chat/completions,
@@ -2647,6 +2785,7 @@ func normalize(p Provider) Provider {
 	p.AccountCapsPermille = normalCapsPermille(p.AccountCapsPermille, p.AccountCaps)
 	p.AccountWindowCapsPermille = normalWindowCapsPermille(p.AccountWindowCapsPermille, p.AccountWindowCaps)
 	p.AccountWindowAmounts = normalWindowAmounts(p.AccountWindowAmounts)
+	p.AccountWindowPaces = normalWindowPaces(p.AccountWindowPaces)
 	p.AccountNames = normalAccountNames(p.AccountNames)
 	p.KeySpendCaps = normalKeySpendCaps(p.KeySpendCaps)
 	p.Budgets = normalBudgets(p.Budgets)
@@ -2655,6 +2794,7 @@ func normalize(p Provider) Provider {
 	p.KeyRateFactors = normalKeyRateFactors(p.KeyRateFactors)
 	p.EndpointPriceRates = normalEndpointPriceRates(p)
 	p.AgentAccounts = normalAgentAccounts(p.AgentAccounts)
+	p.OnlyAgents = normalOnlyAgents(p.OnlyAgents)
 	p.KeyBalanceAuth = normalKeyBalanceAuth(p.KeyBalanceAuth, p)
 	p.KeyAccessKeys = normalKeyAccessKeys(p.KeyAccessKeys, p)
 	p.QuotaGroups = normalQuotaGroups(p.QuotaGroups)
@@ -2689,9 +2829,9 @@ func normalize(p Provider) Provider {
 		// BaseURL, with a key), with a Google token that no other address
 		// is to be sent: the URLs of a provider put in providers.json by
 		// hand are dropped. It has one key, or none.
-		p.Chat, p.Responses, p.Anthropic, p.Gemini, p.Decide, p.MediaURL = "", "", "", "", "", ""
+		p.Chat, p.Responses, p.Decisions, p.Anthropic, p.Gemini, p.Decide, p.MediaURL = "", "", "", "", "", "", ""
 		p.Key = strings.TrimSpace(p.Key)
-		p.KeyName, p.Keys, p.KeyProtocol, p.KeyWeight, p.KeyPlan = "", nil, "", 0, ""
+		p.KeyName, p.Keys, p.KeyProtocol, p.KeyWeight, p.KeyWeightTenths, p.KeyPlan = "", nil, "", 0, 0, ""
 		if p.Key == "" && p.Vertex != nil && p.Vertex.BaseURL != "" {
 			// no key to go with it: Google's token must not go there
 			v := *p.Vertex
@@ -2700,7 +2840,7 @@ func normalize(p Provider) Provider {
 		}
 	}
 	p.remoteMagpieEndpoints()
-	for _, u := range []*string{&p.Chat, &p.Responses, &p.Anthropic, &p.Gemini, &p.Decide, &p.MediaURL, &p.Website, &p.KeysURL} {
+	for _, u := range []*string{&p.Chat, &p.Responses, &p.Decisions, &p.Anthropic, &p.Gemini, &p.Decide, &p.MediaURL, &p.Website, &p.KeysURL} {
 		// a scheme already there stays (WithScheme), whatever its case; one
 		// saved twice by an older editor is one again
 		*u = strings.TrimRight(WithScheme(*u, "https"), "/")
@@ -2711,6 +2851,7 @@ func normalize(p Provider) Provider {
 	// a 404, whatever was typed); and the Anthropic base is the root
 	// /v1/messages is asked at (anthropicBase)
 	p.Chat, p.Responses = openAIBase(p.Chat), openAIBase(p.Responses)
+	p.Decisions = decisionsBase(p.Decisions)
 	p.Anthropic = anthropicBase(p.Anthropic)
 	p.Gemini = GeminiBase(p.Gemini)
 	p.Decide = DecideBase(p.Decide)
@@ -2723,7 +2864,7 @@ func normalize(p Provider) Provider {
 	if !p.IsRemoteMagpie() {
 		p.customAddresses() // against its base URL as written above
 	}
-	p.Models = cleanList(p.Models)
+	p.Models, p.ByHand = cleanList(p.Models), cleanList(p.ByHand)
 	if p.ID == "devin" {
 		// picked from the built-in's list before its API was served
 		// (ce8d0e065), which had Adaptive and Fusion: Devin's chat API
@@ -2802,7 +2943,7 @@ func normalize(p Provider) Provider {
 		p.MaxAccounts = &v
 	}
 	p.AccountConcurrency = normalAccountConcurrency(p.AccountConcurrency)
-	p.AccountWeights = normalAccountWeights(p.AccountWeights)
+	p.AccountWeights, p.AccountWeightTenths = normalAccountWeights(p.AccountWeights, p.AccountWeightTenths)
 	p.QueueLimit, p.QueueWait = min(max(p.QueueLimit, 0), MaxQueueLimit), min(max(p.QueueWait, 0), MaxQueueWait)
 	p.MaxRPM = min(max(p.MaxRPM, 0), MaxRPMLimit)
 	p.MaxSessions = min(max(p.MaxSessions, 0), MaxSessionsLimit)
@@ -2813,6 +2954,8 @@ func normalize(p Provider) Provider {
 		p.RestCap = min(max(p.RestCap, 0), MaxQuotaRest)
 	}
 	p.LimitRestCap = min(max(p.LimitRestCap, 0), MaxQuotaRest)
+	p.RateRestOff = p.RestsOnlySpent()
+	p.BalanceEvery = min(max(p.BalanceEvery, 0), MaxBalanceEvery)
 	if _, err := ParseResetAt(p.QuotaResetAt); err != nil {
 		p.QuotaResetAt = ""
 	}

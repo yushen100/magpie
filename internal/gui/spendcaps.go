@@ -18,7 +18,8 @@ import (
 // key or the provider at them by the same count.
 type spendCap struct {
 	// ID names it for settings.TrayUsages: traySpend, then the provider and
-	// "budget|<period>" or "key|<key's fingerprint>".
+	// "budget|<period>", "budget|<period>|tokens" or "key|<key's
+	// fingerprint>".
 	ID       string `json:"id"`
 	Provider string `json:"provider"`
 	Name     string `json:"name"` // the provider's
@@ -26,12 +27,16 @@ type spendCap struct {
 	// Key is the key's name, or the key masked; "" on a budget.
 	Key string `json:"key,omitempty"`
 	provider.SpendCap
-	Spent float64    `json:"spent"`
+	Spent float64 `json:"spent"`
+	// Used is, for a budget of tokens, the tokens it counts used
+	Used  int64      `json:"used,omitempty"`
 	Reset *time.Time `json:"reset,omitempty"` // none for a cap in all
 	Held  bool       `json:"held,omitempty"`
-	// Unknown: magpie's usage can't be read, so what a budget has spent
-	// isn't known (the gateway holds the provider then).
-	Unknown bool `json:"unknown,omitempty"`
+	// Unknown: magpie's usage can't be read, nor was it since the period
+	// began, so what was spent isn't known (the gateway holds the key or
+	// the provider then).
+	Unknown    bool                 `json:"unknown,omitempty"`
+	UnreadFile *provider.UnreadFile `json:"unreadFile,omitempty"` // which file that is of
 }
 
 // traySpend starts the id of a spend cap's or a budget's card (spendCap),
@@ -66,12 +71,19 @@ func spendCaps(now time.Time, want func(id string) bool) []spendCap {
 		for _, b := range p.BudgetsOn() {
 			c := base
 			c.ID = traySpend + p.ID + "|budget|" + b.Period
+			if b.IsTokens() {
+				c.ID += "|tokens"
+			}
 			if want != nil && !want(c.ID) {
 				continue
 			}
 			start, reset := b.Window(now)
-			spent, _, ok := usage.ProviderSpent(p.ID, start)
-			c.SpendCap, c.Spent, c.Held, c.Unknown = b, spent, !ok || spent >= b.USD, !ok
+			use, err := usage.ProviderUsed(p.ID, start, reset)
+			c.SpendCap, c.Spent, c.Held, c.Unknown, c.UnreadFile = b, use.USD, err != nil || use.USD >= b.USD, err != nil, usage.UnreadFileOf(err)
+			if b.IsTokens() {
+				c.Spent, c.Used = 0, use.Tokens(b.CacheReads)
+				c.Held = err != nil || c.Used >= b.Tokens
+			}
 			if !reset.IsZero() {
 				c.Reset = &reset
 			}
@@ -92,8 +104,8 @@ func spendCaps(now time.Time, want func(id string) bool) []spendCap {
 				c.Key = k.Masked
 			}
 			start, reset := sc.Window(now)
-			c.SpendCap, c.Spent = sc, usage.KeySpent(k.ID, start)
-			c.Held = c.Spent >= sc.USD
+			spent, err := usage.KeySpent(k.ID, start, reset)
+			c.SpendCap, c.Spent, c.Held, c.Unknown, c.UnreadFile = sc, spent, err != nil || spent >= sc.USD, err != nil, usage.UnreadFileOf(err)
 			if !reset.IsZero() {
 				c.Reset = &reset
 			}
@@ -107,6 +119,9 @@ func spendCaps(now time.Time, want func(id string) bool) []spendCap {
 // pill says them: one typed in yuan tells what was spent in yuan at the
 // rate it was set at. share is the part of it spent, 0 to 1 or past it.
 func (c spendCap) figures() (spent, limit, left string, share float64) {
+	if c.IsTokens() {
+		return provider.TokensText(c.Used), provider.TokensText(c.Tokens), provider.TokensText(max(c.Tokens-c.Used, 0)), float64(c.Used) / float64(c.Tokens)
+	}
 	amount, cur := c.Amount()
 	used := c.Spent
 	if cur == "cny" {
@@ -144,9 +159,18 @@ var spendLines = map[bool]map[string]string{
 	true:  {provider.SpendDay: "{spent} of {cap} today · {left} left", provider.SpendWeek: "{spent} of {cap} this week · {left} left", provider.SpendMonth: "{spent} of {cap} this month · {left} left"},
 }
 
-// spendUnknownLines are a budget's words when its spend can't be read.
+// spendUnknownLines are the words when what was spent can't be read.
 var spendUnknownLines = map[string]string{
-	provider.SpendDay: "{cap} a day · spend unknown", provider.SpendWeek: "{cap} a week · spend unknown", provider.SpendMonth: "{cap} a month · spend unknown",
+	provider.SpendDay: "{cap} a day · spend unknown", provider.SpendWeek: "{cap} a week · spend unknown", provider.SpendMonth: "{cap} a month · spend unknown", provider.SpendTotal: "{cap} in all · spend unknown",
+}
+
+// tokenLines and tokenUnknownLines are a budget of tokens' words
+// (budget.js's), by period.
+var tokenLines = map[string]string{
+	provider.SpendDay: "{spent} of {cap} tokens today · {left} left", provider.SpendWeek: "{spent} of {cap} tokens this week · {left} left", provider.SpendMonth: "{spent} of {cap} tokens this month · {left} left",
+}
+var tokenUnknownLines = map[string]string{
+	provider.SpendDay: "{cap} tokens a day · use unknown", provider.SpendWeek: "{cap} tokens a week · use unknown", provider.SpendMonth: "{cap} tokens a month · use unknown",
 }
 
 // trayCard is the menu bar's card of it: the provider's logo, named in
@@ -166,6 +190,12 @@ func (c spendCap) trayCard(lang string) provider.SubscriptionQuota {
 	}
 	if c.Unknown {
 		line = spendUnknownLines[c.Period]
+	}
+	if c.IsTokens() {
+		line = tokenLines[c.Period]
+		if c.Unknown {
+			line = tokenUnknownLines[c.Period]
+		}
 	}
 	text := strings.NewReplacer("{spent}", spent, "{cap}", limit, "{left}", left).Replace(pageWord(lang, line))
 	w := provider.QuotaWindow{Name: text, Used: math.Max(0, math.Min(100, share*100)), ResetsAt: c.Reset}

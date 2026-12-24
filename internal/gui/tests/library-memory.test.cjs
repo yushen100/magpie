@@ -16,6 +16,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { boxes, cutOff } = require("./one-step.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const HOME = "/Users/mem";
@@ -163,6 +164,70 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
     }
   });
 
+  // the nightly tidy runs with reading off (memdistill's Keep): turning
+  // reading off leaves its switch on and in sight, with the model it asks
+  test(`${engine}: turning off Learn from conversations leaves the nightly tidy on, and shows it`, async (t) => {
+    const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 980, height: 860 }, reducedMotion: "reduce" });
+    await page.addInitScript(() => localStorage.setItem("magpie.libTab", "memory"));
+    const sent = [], dist = { ...distill(), on: true, dream: true };
+    await page.route("**/*", server("en", memories(), sent, dist, semantic()));
+    await page.goto("http://magpie.test/");
+    await page.locator('button[data-view="library"]').click();
+    const learn = page.locator(`${view} .lib-memdistill`), tidy = page.locator(`${view} .lib-memdream`);
+    await learn.locator('button.lib-switch[aria-checked="true"]').click();
+    await learn.locator('button.lib-switch[aria-checked="false"]').waitFor();
+    assert.ok(await tidy.locator('button.lib-switch[aria-checked="true"]').isVisible(), "the tidy's switch is hidden or off");
+    assert.match(await tidy.locator(".lib-distmodel").textContent(), /Automatic · Small/);
+    assert.ok(await tidy.locator(".lib-dreamnow").isVisible());
+    assert.equal(sent.filter((x) => x.path === "/api/memory/dream").length, 0, "the tidy was switched too");
+    if (process.env.SHOTS) await page.locator(`${view} .lib-memcard`).screenshot({ path: path.join(process.env.SHOTS, `tidy-alone-${engine}.png`) });
+  });
+
+  // a model that thought until its reply limit was gone said nothing a
+  // reader could act on: the row says what may help, whole, in its place
+  test(`${engine}: a tidy the model ran out of room for says what may help`, async (t) => {
+    const says = {
+      en: "Couldn't tidy: the model ran out of room or time before it answered. Another model or a lower thinking level may help.",
+      zh: "未能整理：模型还没给出结果，输出长度或时间就用完了。换个模型，或调低思考强度，可能会好。",
+      "zh-TW": "未能整理：模型還沒給出結果，輸出長度或時間就用完了。換個模型，或調低思考強度，可能會好。",
+      ja: "整理できませんでした：モデルが答えを出す前に、出力の上限か時間を使い切りました。別のモデルか、低めの思考レベルを試してください。",
+      de: "Aufräumen fehlgeschlagen: Dem Modell gingen vor der Antwort Platz oder Zeit aus. Ein anderes Modell oder ein niedrigeres Thinking-Level kann helfen.",
+      ko: "정리하지 못했어요: 모델이 답하기 전에 출력 한도나 시간을 다 썼어요. 다른 모델이나 더 낮은 thinking 수준이 도움이 될 수 있어요.",
+    };
+    const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
+    t.after(() => browser.close());
+    for (const lang of Object.keys(says)) for (const width of [980, 420]) {
+      await t.test(`${lang} ${width}`, async () => {
+        const page = await browser.newPage({ viewport: { width, height: 860 }, reducedMotion: "reduce" });
+        await page.addInitScript(() => localStorage.setItem("magpie.libTab", "memory"));
+        const dist = { ...distill(), dream: true, dreamError: "dt/small: dt/small spent its whole reply limit and said nothing", dreamSpent: true };
+        await page.route("**/*", server(lang, memories(), [], dist, semantic()));
+        await page.goto("http://magpie.test/");
+        await page.locator('button[data-view="library"]').click();
+        const line = page.locator(`${view} .lib-memdream .sub`);
+        await line.waitFor();
+        assert.equal(await line.count(), 1);
+        assert.equal((await line.textContent()).trim(), says[lang]);
+        // found and measured in one step, as cutOff does (#7735)
+        assert.ok(await page.evaluate((sel) => {
+          const e = document.querySelector(sel);
+          return e.classList.contains("err") && e.clientWidth > 0 && e.scrollWidth <= e.clientWidth + 1 && e.scrollHeight <= e.clientHeight + 1;
+        }, `${view} .lib-memdream .sub`), "the line is cut off");
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), "the page scrolls sideways");
+        if (process.env.SHOTS) await page.locator(`${view} .lib-memcard`).screenshot({ path: path.join(process.env.SHOTS, `tidy-${engine}-${lang}-${width}.png`) });
+        // any other failure is told as it was
+        Object.assign(dist, { dreamError: "dt/small: 429: slow down", dreamSpent: false });
+        await page.reload();
+        await page.locator('button[data-view="library"]').click();
+        await line.waitFor();
+        assert.match(await line.textContent(), /429: slow down/);
+        await page.close();
+      });
+    }
+  });
+
   test(engine + ": the Library's Memory tab lists, searches, adds, edits, keeps and deletes memories", async (t) => {
     assert(["chromium", "webkit"].includes(engine), "BROWSER must be chromium or webkit");
     const browser = await (engine === "webkit" ? webkit.launch() : chromium.launch({ channel: "chromium" }));
@@ -197,11 +262,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         // the page is in the reader's language and fits the window
         if (lang !== "en") assert.doesNotMatch(await page.locator(`${view} .lib-intro`).textContent(), /What your agents know/);
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), "the page scrolls sideways");
-        const body = await page.locator(`${view} .lib-body`).boundingBox();
-        for (const b of await page.locator(`${view} .lib-membar > *`).all()) {
-          const r = await b.boundingBox();
-          assert.ok(r.x + r.width <= body.x + body.width + 1, "a control of the bar is cut off");
-        }
+        assert.deepEqual(await cutOff(page, `${view} .lib-body`, `${view} .lib-membar > *`), [], "a control of the bar is cut off");
 
         // conversations aren't read until switched on, and the row is named in the reader's language
         const drow = page.locator(`${view} .lib-memdistill`);
@@ -218,13 +279,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.deepEqual(sent.findLast((x) => x.path === "/api/memory/dream").body, { on: true });
         assert.match(await trow.locator(".lib-distmodel").textContent(), /Small/);
         assert.equal(await drow.locator(".lib-distmodel").count(), 0);
-        {
-          const card = await page.locator(`${view} .lib-memcard`).boundingBox();
-          for (const b of await trow.locator(".lib-acts > *").all()) {
-            const r = await b.boundingBox();
-            assert.ok(r.x + r.width <= card.x + card.width + 1, "a control of the tidy row is cut off");
-          }
-        }
+        assert.deepEqual(await cutOff(page, `${view} .lib-memcard`, `${view} .lib-memdream .lib-acts > *`), [], "a control of the tidy row is cut off");
 
         // in use: the pinned one first, then the newer one; the one guessed waits
         assert.equal(await rows.count(), 2);
@@ -258,13 +313,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         assert.deepEqual(sent.findLast((x) => x.path === "/api/memory/semantic").body, { on: true });
         await srow.locator(".sub", { hasText: /1\D+3/ }).waitFor({ timeout: 8000 });
         await page.waitForFunction(() => !/\d/.test(document.querySelector("#view-library .lib-memsem .sub")?.textContent || "9"), null, { timeout: 8000 });
-        {
-          const card = await page.locator(`${view} .lib-memcard`).boundingBox();
-          for (const b of await srow.locator(".lib-acts > *").all()) {
-            const r = await b.boundingBox();
-            assert.ok(r.x + r.width <= card.x + card.width + 1, "a control of the meaning row is cut off");
-          }
-        }
+        assert.deepEqual(await cutOff(page, `${view} .lib-memcard`, `${view} .lib-memsem .lib-acts > *`), [], "a control of the meaning row is cut off");
         // a search finds what holds none of its words, best first, the
         // pinned one too
         await page.locator(`${view} input.lib-memq`).fill("package manager");
@@ -377,21 +426,13 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         const rangeShown = await drow.locator(".lib-distrange").textContent();
         assert.match(rangeShown, /7/);
         assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1), "the row scrolls sideways");
-        const card = await page.locator(`${view} .lib-memcard`).boundingBox();
-        for (const b of await drow.locator(".lib-acts > *").all()) {
-          const r = await b.boundingBox();
-          assert.ok(r.x + r.width <= card.x + card.width + 1, "a control of the row is cut off");
-        }
+        assert.deepEqual(await cutOff(page, `${view} .lib-memcard`, `${view} .lib-memdistill .lib-acts > *`), [], "a control of the row is cut off");
         // the run ends: Read now is back, and what it proposed waits under To review
         await drow.locator(".lib-distnow").waitFor({ timeout: 8000 });
         assert.match(await drow.locator(".lib-distnow").textContent(), new RegExp(w.now));
         // every control of a row shares one centre line, the switch too
-        for (const row of [drow, trow]) {
-          const mids = [];
-          for (const c of await row.locator(".lib-acts > *").all()) {
-            const r = await c.boundingBox();
-            mids.push(r.y + r.height / 2);
-          }
+        for (const row of [".lib-memdistill", ".lib-memdream"]) {
+          const mids = (await boxes(page, `${view} ${row} .lib-acts > *`))[0].map((r) => r.cy);
           // a narrow row wraps: a gap over half a control's height starts a line
           mids.sort((a, b) => a - b);
           assert.ok(mids.length > 1, "a row with one control");
@@ -426,11 +467,14 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
           assert.equal(await drow.locator(".lib-disteffort .effort-ic").count(), 1);
           await drow.locator(".lib-disteffort").click();
           assert.equal(await page.locator(".proto-menu .pm-item").count(), 4);
-          // opened, only the chevron turns; the bars stay upright (xMopf7RF on X)
-          await page.waitForTimeout(300);
-          assert.ok(await drow.locator(".lib-disteffort.open").count(), "the picker is not marked open");
-          assert.equal(await drow.locator(".lib-disteffort .effort-ic svg").evaluate((e) => getComputedStyle(e).transform), "none", "the effort bars turn with the chevron");
-          assert.notEqual(await drow.locator(".lib-disteffort > svg").evaluate((e) => getComputedStyle(e).transform), "none", "the chevron stays put");
+          // opened, only the chevron turns, all the way round; the bars stay
+          // upright (xMopf7RF on X)
+          const turned = await page.waitForFunction((row) => {
+            const by = (sel) => { const e = document.querySelector(row + sel); return e && getComputedStyle(e).transform; };
+            const chevron = by(" .lib-disteffort.open > svg");
+            return chevron && chevron !== "none" && new DOMMatrix(chevron).a < -0.99 && { bars: by(" .lib-disteffort .effort-ic svg") };
+          }, `${view} .lib-memdistill`);
+          assert.equal((await turned.jsonValue()).bars, "none", "the effort bars turn with the chevron");
           await page.locator(".proto-menu .pm-item").nth(3).click();
           await page.waitForFunction(() => document.querySelector("#view-library .lib-disteffort")?.textContent.trim() !== "" && !document.querySelector(".proto-menu"));
           assert.deepEqual(sent.findLast((x) => x.path === "/api/memory/distill").body, { on: true, model: "dt/m1", effort: "high" });

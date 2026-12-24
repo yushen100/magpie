@@ -11,7 +11,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -156,6 +155,11 @@ type RuleStep struct {
 // Classified is what the classifier was asked as a turn began, and said.
 type Classified struct {
 	By string `json:"by"` // the classifier model: the one that answered, or the last asked
+	// Via: how By was asked, "systemone" (a decision model, at its
+	// provider's decision API) or "chat" (a chat model asked in words):
+	// the Routing page's picker sets the two apart, and the trace says
+	// which one decided the turn (#10832)
+	Via string `json:"via,omitempty"`
 	// Tried: the group's classifiers asked before By that couldn't say,
 	// in order, each with why (Group.Classifiers): the next is asked when
 	// one fails (qinzhidaoa on X)
@@ -467,13 +471,34 @@ func firstWords(req *Request) string {
 // still this group's own routing. It returns nil for a group that decides
 // nothing.
 func ruleFor(key string, g provider.Group, ms []provider.Member, req *Request, agent string, ask classifier, pick string) *RuleHit {
+	return ruleIn(key, g, ms, req, agent, ask, pick, false)
+}
+
+// holdsImage is whether a part is an image to a rule for images, or holds
+// one: the user's own, one attached as a file (a Chat file part or an
+// input_file with an image's data), and one a tool gave back (a screenshot,
+// a picture an agent read from the disk): the model is asked to look at each
+// alike (#10133).
+func holdsImage(p Part) bool {
+	return p.Kind == Image || p.Kind == File && strings.HasPrefix(strings.ToLower(p.MediaType), "image/") ||
+		slices.ContainsFunc(p.Images, holdsImage)
+}
+
+// ruleIn is ruleFor for a group in a group. movedIn says the group above
+// saw the turn begin: a turn it moves into this group part way through
+// (a step up from auto-flash into pro, Pluviophile on Discord) is one this
+// group has decided nothing of yet, and it decides now, by its own rules,
+// classifier and effort, as at a turn's start; the turn's later requests
+// keep that. Without it, a group with nothing decided for the turn waits
+// for the next one: magpie didn't see this one begin.
+func ruleIn(key string, g provider.Group, ms []provider.Member, req *Request, agent string, ask classifier, pick string, movedIn bool) *RuleHit {
 	if !g.Ruled() || req == nil {
 		return nil
 	}
 	turn, within, began := turnBegun(req)
 	now := ruleClock()
 	size := estimate(req)
-	q := provider.RuleRequest{Tokens: size, Thinking: req.Thinking, Effort: req.Effort, Off: req.ThinkOff, Agent: agent, At: now, Subagent: req.subagent}
+	q := provider.RuleRequest{Tokens: size, Thinking: req.Thinking, Effort: req.Effort, Off: req.ThinkOff, Agent: agent, At: now, Subagent: req.subagent, Refused: req.refused}
 	if provider.RulesRead(g.Rules, "message") {
 		_, q.Message = lastSaid(req, len(req.Messages)) // the user's own words, as the turn began
 	}
@@ -483,12 +508,7 @@ func ruleFor(key string, g provider.Group, ms []provider.Member, req *Request, a
 	if provider.RulesRead(g.Rules, "last") {
 		q.Last = lastUserTexts(req)
 	}
-	for _, m := range req.Messages {
-		if slices.ContainsFunc(m.Parts, func(p Part) bool { return p.Kind == Image }) {
-			q.Images = true
-			break
-		}
-	}
+	q.Images = slices.ContainsFunc(req.Messages, func(m Message) bool { return slices.ContainsFunc(m.Parts, holdsImage) })
 	turnRules.Lock()
 	tr, had := ruleOf(key) // the file's, after a restart
 	if had && now.Sub(tr.at) > stickKeep {
@@ -498,6 +518,9 @@ func ruleFor(key string, g provider.Group, ms []provider.Member, req *Request, a
 		// the turn a compaction came in the middle of goes on as it
 		// was decided
 		tr, had, within = was, true, true
+	}
+	if within && movedIn && (!had || tr.turn != turn && turn > 0) {
+		within = false // moved in part way through: decided now
 	}
 	turnRules.Unlock()
 	if had && tr.input > q.Tokens {
@@ -710,6 +733,7 @@ func ruleFor(key string, g provider.Group, ms []provider.Member, req *Request, a
 				}
 			}
 			prev.Then = 0
+			c.Via = classifierVia(c.By)
 			classifiedFor(g.ID, list, err)
 			v.Intent = intentOf(v, g) // the group's own sure of an intent (#5101)
 			c.Intent, c.Said, c.Cached, c.Ms = v.Intent, v.Said, cached, int(time.Since(t0).Milliseconds())
@@ -1402,7 +1426,7 @@ func keepsEffort(tr turnRule, pick string, tokens int, now time.Time) bool {
 // their own key (at, the group's, and the group's way down), asking ask
 // of the message as the group's own rules do. It gives what each decided
 // and their keys.
-func (s *Server) nestedRules(at string, req *Request, agent string, ask classifier, ms []provider.Member, cands []candidate, pl planned, aff *Affinity, picked string) ([]NestedRule, []string, []candidate, planned) {
+func (s *Server) nestedRules(at string, req *Request, agent string, ask classifier, ms []provider.Member, cands []candidate, pl planned, aff *Affinity, picked string, seen bool) ([]NestedRule, []string, []candidate, planned) {
 	var out []NestedRule
 	var keys []string
 	for depth := 0; ; depth++ { // as deep as the one going first is
@@ -1425,7 +1449,8 @@ func (s *Server) nestedRules(at string, req *Request, agent string, ask classifi
 		// the outermost pick stands (#4358): a group in the group asked
 		// once one above it has picked only pays for an answer the turn
 		// would throw away
-		h := ruleFor(at, sub, subMs, req, agent, ask, picked)
+		h := ruleIn(at, sub, subMs, req, agent, ask, picked, seen)
+		seen = h != nil && !h.Waits // what moves the turn further down saw it begin
 		keys = append(keys, at)
 		out = append(out, NestedRule{Group: sub.ID, Name: sub.Name, Rule: h})
 		if h != nil && h.Pick != "" && picked == "" {
@@ -1671,6 +1696,10 @@ func ruleOver(hit *RuleHit, ms []provider.Member, cs []candidate, pl planned, af
 				if p > 0 {
 					hit.Instead = ids[p]
 				}
+			} else {
+				// one outside the rule has the turn, and none of the
+				// rule's could take it back: as the turn's first said
+				hit.Unready = true
 			}
 			return cs, pl
 		}
@@ -1815,20 +1844,6 @@ func anyImageInput(a, b *bool) *bool {
 		return a
 	}
 	return nil
-}
-
-// pausedError tells an agent that every model of the group it asked for
-// is paused now, by which rules and when.
-func pausedError(asked string, paused []provider.Paused) string {
-	var bits []string
-	for _, p := range paused {
-		by := fmt.Sprintf("rule %d", p.Rule)
-		if p.Group != "" {
-			by = fmt.Sprintf("rule %d of %s", p.Rule, p.Group)
-		}
-		bits = append(bits, fmt.Sprintf("%s (%s: %s)", p.Member, by, strings.Join(p.When, " · ")))
-	}
-	return fmt.Sprintf("every model of %s is paused now by its rules: %s; change the rules on Magpie's Routing page, or ask again when they end", asked, strings.Join(bits, ", "))
 }
 
 // classifierHeld is the accounts g holds its classifier's calls to: its

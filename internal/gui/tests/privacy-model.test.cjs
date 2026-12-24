@@ -149,13 +149,15 @@ const lostRuns = {
 
 // what the row shows: its words and its New mark, whether they rest out of
 // sight for the hover card (hint) or are cut, that it is inside the list,
-// and that it is the page's first setting
+// and that it is the first setting under masking's one switch (the page's
+// first row, hgk0x on X)
 const look = (page) => page.evaluate(() => {
   const r = document.querySelector("#privacyModelRow"), list = r.closest(".list").getBoundingClientRect();
   const sub = r.querySelector(".sub"), b = r.getBoundingClientRect(), v = r.querySelector(".val").getBoundingClientRect();
   return {
     name: r.querySelector(".name").firstChild.textContent, badge: r.querySelector(".name .badge.new")?.textContent, sub: sub.textContent,
-    first: r === document.querySelector("#setPage-privacy .list.prefs > .row"),
+    first: document.querySelector("#setPage-privacy .list.prefs > .row")?.id === "maskMasterRow"
+      && r === document.querySelector("#setPage-privacy .list.prefs:not(#maskMasterList) > .row"),
     on: r.querySelector(".segs .opt.on")?.textContent, buttons: [...r.querySelectorAll("button.text")].map((x) => x.textContent),
     hint: getComputedStyle(sub).getPropertyValue("--hint").trim() === "1",
     cut: sub.scrollWidth > sub.clientWidth + 1 || sub.scrollHeight > sub.clientHeight + 1,
@@ -177,7 +179,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         let m = await look(page);
         assert.equal(m.name, w.name);
         assert.equal(m.badge, w.badge);
-        assert(m.first, "the model is the first setting under the card");
+        assert(m.first, "the model is the first setting under masking's switch");
         assert(m.sub.includes("1.6 GB"), `says what it downloads: ${m.sub}`);
         if (lang !== "en") assert(!/no rule can find|Turning it on/.test(m.sub), `translated: ${m.sub}`);
         assert(m.hint && m.inside && !m.wide, `off, the explanation rests out of sight, for the hover card: ${JSON.stringify(m)}`);
@@ -279,7 +281,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       ["maskRulesRow", "Rules", "Turn on Mask secrets or Mask personal data first", 0],
       ["redactImagesRow", "Text in images", "Turn on Mask secrets or Mask personal data first", 0],
     ]);
-    assert.equal(await page.locator('#privacyMoreList > :is([data-part="pm"], [data-part="ocr"], [data-part="img"])').count(), 0, "no masking row under Advanced while nothing is masked");
+    assert.equal(await page.locator('#privacyMoreList > :is([data-part="pm"], [data-part="ocr"], [data-part="img"], [data-part="groups"])').count(), 0, "no masking row under Advanced while nothing is masked");
     assert(await page.evaluate(() => document.querySelector("#findList").compareDocumentPosition(document.querySelector("#redactList")) & Node.DOCUMENT_POSITION_FOLLOWING), "How it's found comes before What to mask");
     assert.equal(await page.locator("#privacyModelRow.pm-wait").count(), 1);
     await browser.close();
