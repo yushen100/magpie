@@ -1627,17 +1627,19 @@ func nextWithRoom(ls []Login, spent string, room func(user string) (known, spent
 }
 
 // loginRoom weighs an account against the share the gateway counts it spent
-// at (loginSwitching, the same SpentShareOf its routing). It reads the
-// allowances the gateway routes by, so the account reported as in use and
-// the one the gateway sends to agree on which is out (#209), and the menu
-// bar's "account in use" card follows the gateway rather than the sign-in
-// that lags behind it.
+// at (loginSwitching, the same SpentShareOf its routing). It goes by what
+// each account was last read, or told by a reply, to have left, which is
+// what the gateway routes by, so the account reported as in use and the one
+// the gateway sends to agree on which is out (#209), and the menu bar's
+// "account in use" card follows the gateway rather than the sign-in that
+// lags behind it. It asks no vendor: asked for the menu bar's number, it
+// had every account read each time to show the one in use.
 func loginRoom(agent string) func(user string) (known, spent bool) {
-	al := Allowances(agent)
 	share, _ := loginSwitching(agent)
 	now := time.Now()
+	told := toldAllowances(agent, now)
 	return func(user string) (bool, bool) {
-		a, ok := al[user]
+		a, ok := told(user)
 		if !ok {
 			return false, false // not read yet: unknown, never taken for spent
 		}
@@ -2029,15 +2031,23 @@ func ForgetLogin(agent, user string) error {
 // which is being removed: "" when it isn't signed in to user, or has no
 // other saved that it can be signed in to (switchable). The first other in
 // the order that is on, else one whose sign-in still holds, else any other.
+// Codex on a ChatGPT Free account is given no image generation tool
+// whatever the model (codex-rs core/src/tools/spec_plan.rs), so of those
+// that would do, one known to be Free comes after the others.
 func nextOnForget(agent, user string) string {
 	ls := Logins(agent)
 	if !slices.ContainsFunc(ls, func(l Login) bool { return l.Active && strings.EqualFold(l.User, user) }) {
 		return ""
 	}
 	ls = slices.DeleteFunc(ls, func(l Login) bool { return !switchable(l) })
+	paid := func(l Login) bool { return agent != "codex" || !chatGPTFree(l.Plan) }
+	on := func(l Login) bool { return l.On && !l.Paused && l.Lapsed == "" }
+	holds := func(l Login) bool { return l.Lapsed == "" }
 	for _, fit := range []func(Login) bool{
-		func(l Login) bool { return l.On && !l.Paused && l.Lapsed == "" },
-		func(l Login) bool { return l.Lapsed == "" },
+		func(l Login) bool { return on(l) && paid(l) },
+		on,
+		func(l Login) bool { return holds(l) && paid(l) },
+		holds,
 		func(Login) bool { return true },
 	} {
 		for _, l := range ls {

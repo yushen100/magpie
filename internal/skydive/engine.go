@@ -149,6 +149,11 @@ type Host interface {
 	Inspect(f Frame, beside []Thumb) ([]byte, time.Time, error)
 	StartMic() error
 	StopMic()
+	// Speak reads text out, in a voice of its language; the engine is told
+	// by Played how loud it is and by Spoken, with n, that it is over. Hush
+	// stops it, and of one that was stopped nothing more is told.
+	Speak(n int, text string) error
+	Hush()
 	StartTap() error
 	StopTap()
 	// Over says one of windows is at x, y, and Under that it is the one a
@@ -191,8 +196,11 @@ type Config struct {
 	Folder       string   `json:"folder"`
 	SeeComposer  bool     `json:"seeComposer"`
 	Composer     []uint32 `json:"composer"` // its windows
+	Shades       []uint32 `json:"shades"`   // the ones drawn under them, which let the pointer through
 	Drawing      []string `json:"drawing"`
 	Trace        bool     `json:"trace"`
+	// Speech is what the user speaks, for a model that takes words.
+	Speech turn.Speech `json:"speech,omitzero"`
 }
 
 // Order is what the engine is told, one JSON line each.
@@ -204,6 +212,7 @@ type Order struct {
 	Speed  Speed    `json:"speed,omitempty"`
 	ID     uint32   `json:"id,omitempty"`
 	IDs    []uint32 `json:"ids,omitempty"`
+	Shades []uint32 `json:"shades,omitempty"`
 	Status int      `json:"status,omitempty"`
 	Body   string   `json:"body,omitempty"`
 	Reason string   `json:"reason,omitempty"`
@@ -264,6 +273,8 @@ type Engine struct {
 	// turned on, so none is left on by a session that ended meanwhile; sound
 	// is the same for the microphone. Both are taken before mu.
 	life, sound sync.Mutex
+	// reader is held while a reading begins or is stopped, before mu too.
+	reader sync.Mutex
 	// turn is held while the picture goes to another display, words while
 	// the user's are sent, one after another. Both are taken before those.
 	turn, words sync.Mutex
@@ -287,6 +298,9 @@ type Engine struct {
 	loud      float64       // what the window was told of the microphone last,
 	loudAt    time.Duration // and when
 	peak      float64       // the loudest since
+	aloud     aloud         // what it says, read to the user
+	readings  int           // how many there were
+	deaf      bool          // nobody there writes down what the user says
 	drawn     bool          // drawings are on the screen
 	typing    bool          // the composer has the keyboard
 	through   bool          // and lets the pointer through
@@ -429,7 +443,7 @@ func (e *Engine) Do(o Order) {
 	case "display":
 		e.setDisplay(o.ID)
 	case "composer":
-		e.composer(o.IDs, o.On)
+		e.composer(o.IDs, o.Shades, o.On)
 	case "end":
 		e.end(o.Reason, nil)
 	case "letgo": // after an engine that ended with something held
@@ -508,7 +522,7 @@ func (e *Engine) hidden() []uint32 {
 	if e.cfg.SeeComposer {
 		return nil
 	}
-	return e.cfg.Composer
+	return slices.Concat(e.cfg.Composer, e.cfg.Shades)
 }
 
 // contextText is what the model is told beside the picture.
@@ -663,8 +677,8 @@ func (e *Engine) openSession(cfg Config, ahead *unasked) {
 	e.atTurn, e.told, e.aside = false, time.Time{}, ""
 	if e.stills = turn.ByStills(cfg.Model); e.stills {
 		e.bitrate = 0
-		e.cfg.Voice = false // it hears nothing
 	}
+	e.aloud, e.deaf = aloud{}, false
 	e.wanted = e.stills || e.cfg.Voice
 	e.tally.again(e.clock())
 	e.queue = make(chan Update, 256)
@@ -742,12 +756,21 @@ func (e *Engine) connect(ctx context.Context, cfg Config, answer chan Order, ask
 	if err != nil {
 		return err
 	}
-	offer := Offer{Model: cfg.Model, Context: contextText(cfg, s, e.clock()), Drawing: cfg.Drawing, SDP: sdp,
+	offer := Offer{Model: cfg.Model, Context: contextText(cfg, s, e.clock()), Drawing: cfg.Drawing, SDP: sdp, Speech: cfg.Speech,
 		Inspect: !stills && slices.ContainsFunc(e.Host.Displays(), func(d Display) bool { return d.Pixels > 0 })}
 	if offer.Drawing == nil && !stills {
 		offer.Drawing = DrawingNames()
 	}
-	e.Tell(Note{Note: "offer", Body: string(offer.Body())})
+	body := string(offer.Body())
+	// told with mu held, so that the session's end is told after it: one
+	// offered after its end is opened by the gateway for nobody
+	e.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		e.mu.Unlock()
+		return err
+	}
+	e.Tell(Note{Note: "offer", Body: body})
+	e.mu.Unlock()
 	var o Order
 	select {
 	case o = <-answer:
@@ -765,6 +788,9 @@ func (e *Engine) connect(ctx context.Context, cfg Config, answer chan Order, ask
 	}
 	if err := link.Answer(a.Transport.SDP); err != nil {
 		return err
+	}
+	if stills && !turn.Hears(a.Transport.SDP) {
+		e.unheard()
 	}
 	go e.run(ctx)
 	go func() {
@@ -1111,8 +1137,13 @@ func (e *Engine) over(seen time.Time) {
 }
 
 func (e *Engine) Sound(b []byte, at time.Time) {
-	if l := e.linked(); l != nil {
-		l.Audio(b, at)
+	e.mu.Lock()
+	l, goes := e.link, e.aloud.sound(heardSound{b, at, e.awake()})
+	e.mu.Unlock()
+	if l != nil {
+		for _, s := range goes {
+			l.Audio(s.b, s.at)
+		}
 	}
 }
 
@@ -1162,7 +1193,7 @@ func (e *Engine) message(b []byte) {
 	e.mu.Lock()
 	trace, ahead := e.cfg.Trace, e.ahead != nil
 	e.mu.Unlock()
-	if trace {
+	if trace && ev.Type != turn.HeardEvent { // the user's own words
 		e.Tell(Note{Note: "trace", Event: ev.Type, Body: string(b)})
 	}
 	e.tally.event(ev.Type)
@@ -1225,6 +1256,10 @@ func (e *Engine) message(b []byte) {
 		go e.still(r)
 	case turn.FinishedEvent:
 		e.finished(turn.ParseFinished(b))
+	case turn.HeardEvent:
+		e.heard(ev.Text)
+	case turn.UnheardEvent:
+		e.Tell(Note{Note: "error", Reason: "unheard", Error: ev.Message})
 	case "computer.safety.started":
 		e.Tell(Note{Note: "safety", State: "started"})
 	case "computer.safety.finished":
@@ -1378,6 +1413,24 @@ func (e *Engine) finished(say string) {
 		e.state, e.reason = Ready, ""
 	}
 	e.tellState()
+	e.readAloud(say)
+}
+
+// heard is what the user said, as it was understood: the window shows them,
+// and the model is at it already.
+func (e *Engine) heard(text string) {
+	e.mu.Lock()
+	if e.gone == nil || !e.stills || e.hold != "" || text == "" {
+		e.mu.Unlock()
+		return
+	}
+	e.label, e.atTurn, e.told = "“"+text+"”", true, e.clock()
+	if e.state == Working {
+		e.tellState()
+	}
+	e.mu.Unlock()
+	e.hush() // it is of the last
+	e.working()
 }
 
 // atOnce is how many results go in one event. The server confirms each event
@@ -1900,6 +1953,7 @@ func (e *Engine) text(s, hold string) {
 	}
 	open := e.open && hold == ""
 	e.mu.Unlock()
+	e.hush()
 	if open {
 		e.working()
 		e.say(false)
@@ -1979,7 +2033,7 @@ func (e *Engine) resume(told bool) {
 
 func (e *Engine) setVoice(on bool) {
 	e.mu.Lock()
-	if e.gone == nil || on && e.stills {
+	if e.gone == nil {
 		e.mu.Unlock()
 		return
 	}
@@ -2028,7 +2082,10 @@ func (e *Engine) listen() {
 	}
 	e.asking = true
 	go func() {
-		may := e.Host.Permission(Microphone, true) == Granted
+		e.mu.Lock()
+		deaf := e.deaf
+		e.mu.Unlock()
+		may := !deaf && e.Host.Permission(Microphone, true) == Granted
 		e.mu.Lock()
 		e.asking = false
 		on := e.listens()
@@ -2036,6 +2093,8 @@ func (e *Engine) listen() {
 		var err error
 		switch {
 		case !on: // muted, paused or ended meanwhile
+		case deaf:
+			err = errUnheard
 		case may:
 			err = e.openMic()
 		default:
@@ -2074,7 +2133,26 @@ func (e *Engine) openMic() error {
 	return nil
 }
 
+// errUnheard is a voice that would reach nobody: no model is there to write
+// it down for one that only reads.
+var errUnheard = &CommandError{Code: "unheard"}
+
+// unheard is the session having nobody who hears.
+func (e *Engine) unheard() {
+	e.mu.Lock()
+	e.deaf = true
+	on := e.voice
+	e.mu.Unlock()
+	if on {
+		e.stillMic()
+		e.micFailed(errUnheard)
+	}
+}
+
+// stillMic closes the microphone, and nothing is read to a user who doesn't
+// talk.
 func (e *Engine) stillMic() {
+	e.hush()
 	e.sound.Lock()
 	defer e.sound.Unlock()
 	e.mu.Lock()
@@ -2223,14 +2301,11 @@ func (e *Engine) look(to uint32, told string) {
 
 // composer says which windows are the client's own and whether one has the
 // keyboard.
-func (e *Engine) composer(ids []uint32, typing bool) {
+func (e *Engine) composer(ids, shades []uint32, typing bool) {
 	e.mu.Lock()
-	same := len(ids) == len(e.cfg.Composer)
-	for i := range ids {
-		same = same && ids[i] == e.cfg.Composer[i]
-	}
+	same := slices.Equal(ids, e.cfg.Composer) && slices.Equal(shades, e.cfg.Shades)
 	if ids != nil {
-		e.cfg.Composer = ids
+		e.cfg.Composer, e.cfg.Shades = ids, shades
 	}
 	if e.typing && !typing {
 		e.keyed = time.Time{} // they wrote it, and the keyboard is elsewhere

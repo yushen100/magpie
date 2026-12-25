@@ -101,8 +101,8 @@ function withOneHour() {
 // evidence lists (chen on Discord, 12-23)
 const atPeak = {
   en: ["1 call was made in peak hours, when m-cheap (Cheap) cost twice the list price; it is weighed against the group's priciest member at that hour.", "2 calls were made in peak hours, when m-cheap (Cheap) and m-dear (Dear) cost twice the list price; each is weighed against the group's priciest member at that hour."],
-  zh: ["1 次调用在高峰时段，m-cheap (Cheap) 此时按标价的两倍计费；与该时刻组内最贵的成员比较。", "2 次调用在高峰时段，m-cheap (Cheap)和m-dear (Dear) 此时按标价的两倍计费；与该时刻组内最贵的成员比较。"],
-  "zh-TW": ["1 次呼叫在尖峰時段，m-cheap (Cheap) 此時按標價的兩倍計費；與該時刻組內最貴的成員比較。", "2 次呼叫在尖峰時段，m-cheap (Cheap)和m-dear (Dear) 此時按標價的兩倍計費；與該時刻組內最貴的成員比較。"],
+  zh: ["1 次调用在高峰时段，m-cheap (Cheap) 此时按标价的两倍计费；与该时刻组内最贵的成员比较。", "2 次调用在高峰时段，m-cheap (Cheap) 和 m-dear (Dear) 此时按标价的两倍计费；与该时刻组内最贵的成员比较。"],
+  "zh-TW": ["1 次呼叫在尖峰時段，m-cheap (Cheap) 此時按標價的兩倍計費；與該時刻組內最貴的成員比較。", "2 次呼叫在尖峰時段，m-cheap (Cheap) 和 m-dear (Dear) 此時按標價的兩倍計費；與該時刻組內最貴的成員比較。"],
   ja: ["1 件の呼び出しはピーク時間帯で、m-cheap (Cheap) は定価の 2 倍になります。その時刻にグループ内で最も高いメンバーと比べています。", "2 件の呼び出しはピーク時間帯で、m-cheap (Cheap)、m-dear (Dear) は定価の 2 倍になります。その時刻にグループ内で最も高いメンバーと比べています。"],
   de: ["1 Aufruf fiel in die Spitzenzeit, in der für m-cheap (Cheap) der doppelte Listenpreis gilt; verglichen wird mit dem zu dieser Stunde teuersten Mitglied der Gruppe.", "2 Aufrufe fielen in die Spitzenzeit, in der für m-cheap (Cheap) und m-dear (Dear) der doppelte Listenpreis gilt; verglichen wird jeweils mit dem zu dieser Stunde teuersten Mitglied der Gruppe."],
   ko: ["호출 1건은 혼잡 시간에 이루어졌고, 그때 m-cheap (Cheap) 단가는 목록 단가의 두 배예요. 그 시각에 그룹에서 가장 비싼 멤버와 비교해요.", "호출 2건은 혼잡 시간에 이루어졌고, 그때 m-cheap (Cheap) 및 m-dear (Dear) 단가는 목록 단가의 두 배예요. 그 시각에 그룹에서 가장 비싼 멤버와 비교해요."],
@@ -110,6 +110,31 @@ const atPeak = {
 function withPeak(two) {
   const p = structuredClone(proofs), cheap = { member: "cheap/m-cheap", name: "m-cheap", provider: "Cheap" };
   Object.assign(p.mix, { peakCalls: two ? 2 : 1, peakMembers: two ? [cheap, { member: "dear/m-dear", name: "m-dear", provider: "Dear" }] : [cheap] });
+  return { saved, proofs: p };
+}
+
+// calls weighed at their own price, dearer than the priciest member's, and
+// calls that cost more than on it all the same: each says why (iTialx on
+// X, 12-24). One call and several; the cache alone, and the input too
+const dearer = {
+  en: [["1 call ran at a higher list price than m-dear (Dear)'s, for example on a model no longer in the group or past a long prompt's price step. It is weighed at its own price, so it saved nothing.", "1 call cost $1.83 more than it would have on the group's priciest member, because of its cached input."],
+    ["4 calls ran at a higher list price than m-dear (Dear)'s, for example on a model no longer in the group or past a long prompt's price step. Each is weighed at its own price, so it saved nothing.", "200 calls cost $1.83 more than they would have on the group's priciest member, because of their cached input."], "200 calls cost $1.83 more than they would have on the group's priciest member, because of their input."],
+  zh: [["1 次调用的标价高于 m-dear (Dear)（例如所用模型已不在组内，或长输入按更高一档计费），按它自己的价格算，所以没有省下。", "1 次调用比用组内最贵的成员多花了 $1.83，因为缓存输入更贵。"],
+    ["4 次调用的标价高于 m-dear (Dear)（例如所用模型已不在组内，或长输入按更高一档计费），按它自己的价格算，所以没有省下。", "200 次调用比用组内最贵的成员多花了 $1.83，因为缓存输入更贵。"], "200 次调用比用组内最贵的成员多花了 $1.83，因为输入更贵。"],
+  "zh-TW": [["1 次呼叫的標價高於 m-dear (Dear)（例如所用模型已不在組內，或長輸入按更高一級計費），按它自己的價格算，所以沒有省下。", "1 次呼叫比用組內最貴的成員多花了 $1.83，因為快取輸入更貴。"],
+    ["4 次呼叫的標價高於 m-dear (Dear)（例如所用模型已不在組內，或長輸入按更高一級計費），按它自己的價格算，所以沒有省下。", "200 次呼叫比用組內最貴的成員多花了 $1.83，因為快取輸入更貴。"], "200 次呼叫比用組內最貴的成員多花了 $1.83，因為輸入更貴。"],
+  ja: [["1 件の呼び出しは m-dear (Dear) より定価が高いものでした（グループから外れたモデルや、長い入力で上の価格帯になった場合など）。それ自身の価格で計算するため、節約はありません。", "1 件の呼び出しは、キャッシュ入力の料金のため、グループ内で最も高いメンバーより $1.83 多くかかりました。"],
+    ["4 件の呼び出しは m-dear (Dear) より定価が高いものでした（グループから外れたモデルや、長い入力で上の価格帯になった場合など）。それ自身の価格で計算するため、節約はありません。", "200 件の呼び出しは、キャッシュ入力の料金のため、グループ内で最も高いメンバーより $1.83 多くかかりました。"], "200 件の呼び出しは、入力の料金のため、グループ内で最も高いメンバーより $1.83 多くかかりました。"],
+  de: [["1 Aufruf hatte einen höheren Listenpreis als m-dear (Dear), etwa bei einem Modell, das nicht mehr in der Gruppe ist, oder in einer höheren Preisstufe für lange Eingaben. Er wird mit seinem eigenen Preis gerechnet und hat daher nichts gespart.", "1 Aufruf kostete wegen seiner Eingabe aus dem Cache $1.83 mehr als mit dem teuersten Mitglied der Gruppe."],
+    ["4 Aufrufe hatten einen höheren Listenpreis als m-dear (Dear), etwa bei einem Modell, das nicht mehr in der Gruppe ist, oder in einer höheren Preisstufe für lange Eingaben. Jeder wird mit seinem eigenen Preis gerechnet und hat daher nichts gespart.", "200 Aufrufe kosteten wegen ihrer Eingabe aus dem Cache $1.83 mehr als mit dem teuersten Mitglied der Gruppe."], "200 Aufrufe kosteten wegen ihrer Eingabe $1.83 mehr als mit dem teuersten Mitglied der Gruppe."],
+  ko: [["호출 1건은 m-dear (Dear)보다 목록 단가가 높았어요(예: 그룹에서 빠진 모델이거나, 긴 입력이라 더 높은 단가 구간인 경우). 자체 단가로 계산하므로 절감액이 없어요.", "호출 1건은 캐시 입력 비용 때문에 그룹에서 가장 비싼 멤버보다 $1.83 더 들었어요."],
+    ["호출 4건은 m-dear (Dear)보다 목록 단가가 높았어요(예: 그룹에서 빠진 모델이거나, 긴 입력이라 더 높은 단가 구간인 경우). 자체 단가로 계산하므로 절감액이 없어요.", "호출 200건은 캐시 입력 비용 때문에 그룹에서 가장 비싼 멤버보다 $1.83 더 들었어요."], "호출 200건은 입력 비용 때문에 그룹에서 가장 비싼 멤버보다 $1.83 더 들었어요."],
+};
+function withDearer(more) {
+  const p = structuredClone(proofs);
+  Object.assign(p.mix, more);
+  // less than a cent is no line
+  Object.assign(p.even, { moreCalls: 3, more: 0.004 });
   return { saved, proofs: p };
 }
 
@@ -312,6 +337,29 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
         await hero.locator('.sv-group[data-id="mix"]').click();
         await page.waitForFunction(() => document.querySelectorAll("#view-groups .sv-proof .sv-pnote").length === 2);
         assert.equal(await hero.locator(".sv-proof .sv-pnote").nth(1).textContent(), w);
+        const over = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+        assert(over <= 0, `no sideways scroll (${over}px)`);
+        assert.deepEqual(errors, []);
+      });
+    }
+  }
+
+  for (const [lang, [one, some, input]] of Object.entries(dearer)) {
+    for (const [what, width, more, said] of [
+      ["one call", 1280, { own: 1, moreCalls: 1, more: 1.83 }, one],
+      ["several", 390, { own: 4, moreCalls: 200, more: 1.83 }, some],
+      ["several, for their input too", 1280, { moreCalls: 200, more: 1.83, moreInput: true }, [input]],
+    ]) {
+      test(`${engine} ${lang}: ${what} dearer than the priciest member, the evidence says why`, async (t) => {
+        const { page, errors } = await open(t, engine, { lang, width, name: `-dearer-${said.length}-${width}`, data: withDearer(more) });
+        const hero = page.locator("#view-groups .sv-hero");
+        await hero.locator(".sv-group").first().waitFor({ timeout: boot });
+        await hero.locator('.sv-group[data-id="even"]').click();
+        await hero.locator(".sv-proof .sv-pmembers").waitFor();
+        assert.equal(await hero.locator(".sv-proof .sv-pnote").count(), 0, "a group with none says nothing of it");
+        await hero.locator('.sv-group[data-id="mix"]').click();
+        await page.waitForFunction((n) => document.querySelectorAll("#view-groups .sv-proof .sv-pnote").length === n, said.length + 1);
+        assert.deepEqual((await hero.locator(".sv-proof .sv-pnote").allTextContents()).slice(1), said);
         const over = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
         assert(over <= 0, `no sideways scroll (${over}px)`);
         assert.deepEqual(errors, []);

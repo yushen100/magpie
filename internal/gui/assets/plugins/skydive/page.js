@@ -80,11 +80,10 @@ window.skydivePage = (() => {
   }
 
   // the first two are needed for anything; the microphone is asked for the
-  // first time the user talks, so only a no is shown here, and nothing for a
-  // model that can't hear
+  // first time the user talks, so only a no is shown here
   const missing = () => {
     const g = now?.view?.grants;
-    return g ? [0, 1, 2].filter((i) => i < 2 ? g[i] !== 1 : g[i] === 0 && !now.prefs?.by) : [];
+    return g ? [0, 1, 2].filter((i) => i < 2 ? g[i] !== 1 : g[i] === 0) : [];
   };
   // look asks the engine for the displays and what macOS allows, again and
   // again only while something is missing
@@ -111,6 +110,20 @@ window.skydivePage = (() => {
       b.dataset.at = "need" + i;
       list.append(ui.row(says[i], "", b));
     }
+    return list;
+  }
+
+  // magpie itself still may see the screen or type, from when the engine was
+  // magpie; said once the engine has its own permissions
+  const stale = () => !!now?.old && (!now.on || !!now.view?.grants && !missing().some((i) => i < 2));
+  function gives() {
+    const list = el("div", "list prefs sky-old");
+    const b = ui.button(t("Take it back"), () => {
+      b.disabled = true;
+      ask("giveback").catch((e) => { b.disabled = false; statusTErr(e); });
+    });
+    b.dataset.at = "giveback";
+    list.append(ui.row(t("magpie still has the old permission"), t("Skydive has its own now. With the old one, agents that magpie starts can also see the screen and type."), b));
     return list;
   }
 
@@ -176,7 +189,7 @@ window.skydivePage = (() => {
       onPick: (v) => set({ by: v }),
     });
     m.dataset.at = "by";
-    list.append(ui.row(t("Model"), p.by ? t("It works step by step, and can't hear you") : "", m));
+    list.append(ui.row(t("Model"), p.by ? t("It works step by step. What you say goes to your speech-to-text model first") : "", m));
     if (!p.by) list.append(pick(t("Model speed"), t("The fastest one needs ChatGPT Pro 500"),
       [["default", t("Default")], ["fastest", t("Fastest")]], p.model || "default", (v) => set({ model: v === "default" ? "" : v }, true)));
     list.append(pick(t("Action speed"), t("How quickly it moves the mouse and types"),
@@ -205,6 +218,20 @@ window.skydivePage = (() => {
       list.append(ui.row(t("The display it works on"), "", m));
     }
     return list;
+  }
+
+  // the languages a speech-to-text model is told by name, the user's own
+  // first, each called what the interface calls it
+  const SPOKEN = "ar cs da de el en es fi fr he hi hu id it ja ko nl no pl pt ro ru sv th tr uk vi zh".split(" ");
+  function spoken(p) {
+    const lang = intlLang(), name = new Intl.DisplayNames([lang], { type: "language" });
+    const mine = [lang, ...navigator.languages].map((l) => l.split("-")[0]).filter((l, i, all) => SPOKEN.includes(l) && all.indexOf(l) === i);
+    const rest = [...new Set([...SPOKEN, ...(p.language ? [p.language] : [])])].filter((l) => !mine.includes(l));
+    const opts = [...mine, ...rest.sort((a, b) => name.of(a).localeCompare(name.of(b), lang))].map((v) => ({ v, name: name.of(v) }));
+    const m = ui.menu([{ v: "", name: t("Automatic") }, ...opts], p.language || "", "", (v) => set({ language: v }));
+    m.dataset.at = "language";
+    m.setAttribute("aria-label", t("The language you speak"));
+    return ui.row(t("The language you speak"), "", m);
   }
 
   function seldom() {
@@ -262,7 +289,7 @@ window.skydivePage = (() => {
       save.disabled = false;
     });
     save.dataset.at = "diagnostics";
-    body.append(told,
+    body.append(told, ...(p.by ? [spoken(p)] : []),
       ui.row(t("Where it saves files"), t("Unless you name another folder"), where),
       ui.row(see, t("Off, the window is left out of the picture"), sees),
       ui.row(past, now.wordsOff ? t("Off, as Show request content is off in Settings") : t("What you asked and what it did, kept on this Mac for 30 days"), keeps),
@@ -287,7 +314,7 @@ window.skydivePage = (() => {
     return list;
   }
 
-  const shows = () => JSON.stringify([now.on, now.shortcut, now.shortcutTaken, now.prefs, now.byName, now.readsPictures, now.kept, now.wordsOff, models.length, now.view?.displays, now.accounts, missing(), [...tried], rec]);
+  const shows = () => JSON.stringify([now.on, now.shortcut, now.shortcutTaken, now.prefs, now.byName, now.readsPictures, now.kept, now.wordsOff, models.length, now.view?.displays, now.accounts, missing(), [...tried], rec, now.own, stale()]);
   function draw(again) {
     const box = $("#skyPage");
     if (!box || !now) return;
@@ -307,13 +334,16 @@ window.skydivePage = (() => {
     if (now.on) {
       if (missing().length) {
         parts.push(title(t("macOS has to allow this first")), lacks(),
-          el("p", "usage-note", t("macOS gives this to magpie, so what magpie starts, such as agents, can do it too.")));
+          el("p", "usage-note", now.own ? t("System Settings lists it as \"magpie Skydive\".")
+            : t("macOS gives this to magpie, so what magpie starts, such as agents, can do it too.")));
       }
+      if (stale()) parts.push(gives());
       parts.push(title(t("How it works for you")), choices(), seldom());
     }
+    if (!now.on && stale()) parts.push(gives());
     parts.push(el("p", "usage-note", !now.prefs?.by ? t("With masking on, what you type is masked. The screen and your voice aren't.")
-      : now.readsPictures ? t("With masking on, private text is masked in what you type and in the pictures of the screen.")
-        : t("With masking on, what you type is masked. The pictures of the screen aren't.")));
+      : now.readsPictures ? t("With masking on, private text is masked in what you type and in the pictures of the screen. Your voice isn't.")
+        : t("With masking on, what you type is masked. The pictures of the screen and your voice aren't.")));
     box.replaceChildren(...parts);
     if (had != null) [...box.querySelectorAll("[data-at], [data-seg]")].find((x) => (x.dataset.at || x.dataset.seg) === had)?.focus({ preventScroll: true });
   }

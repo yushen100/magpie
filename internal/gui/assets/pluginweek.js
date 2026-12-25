@@ -41,7 +41,7 @@ export function picks(listings, { usersOf, likesOf, freshOf = () => 0, hotOf, by
 // file when its page is first drawn and draws them only once picks has
 // answered, so they weigh nothing on the core; it hands over the helpers
 // its cards are drawn with.
-export function draw(grid, p, { opens, byline, showSource, logo, kindOf, usersOf, likesOf, freshOf = () => 0, hotOf, count, SHORT, actionFor, detail, summary, sumIn }) {
+export function draw(grid, p, { opens, byline, showSource, logo, kindOf, usersOf, likesOf, freshOf = () => 0, hotOf, count, SHORT, actionFor, waitLine, detail, summary, sumIn }) {
   function hero(l) {
     const box = el("article", "pm-hero");
     opens(box, l);
@@ -49,6 +49,7 @@ export function draw(grid, p, { opens, byline, showSource, logo, kindOf, usersOf
     const who = el("div", "pm-who");
     const nm = el("div", "pm-name");
     nm.append(el("b", "", l.name));
+    window.pluginRisk?.(nm, l);
     who.append(nm, byline(l));
     const lg = logo(l.icon || l.npm?.icon, true, kindOf(l));
     lg.classList.add("hero");
@@ -67,7 +68,9 @@ export function draw(grid, p, { opens, byline, showSource, logo, kindOf, usersOf
     acts.append(actionFor(l.package, l.name, l), more);
     box.append(el("div", "pm-eyebrow", t("Today's pick")), top);
     showSource(box, l);
-    box.append(sumIn(el("p", "pm-hsum", summary(l)), l), stats, acts);
+    const sum = sumIn(el("p", "pm-hsum", summary(l)), l);
+    box.append(sum, stats, acts);
+    waitLine(sum.previousSibling, l.package);
     return box;
   }
   function rankList(title, note, list, line) {
@@ -79,7 +82,11 @@ export function draw(grid, p, { opens, byline, showSource, logo, kindOf, usersOf
       const row = el("div", "pm-rrow");
       opens(row, l);
       const who = el("div", "pm-rwho");
-      who.append(el("b", "", l.name), el("span", "", line(l)));
+      const ln = el("span");
+      window.pluginRisk?.(ln, l);
+      ln.append(ln.firstChild ? " " : "", line(l));
+      who.append(el("b", "", l.name), ln);
+      waitLine(who.firstChild, l.package);
       showSource(who, l);
       row.append(el("span", "pm-rnum", String(i + 1)), logo(l.icon || l.npm?.icon, false, kindOf(l)), who, actionFor(l.package, l.name, l));
       box.append(row);

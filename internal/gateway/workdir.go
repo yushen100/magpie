@@ -26,6 +26,7 @@ package gateway
 // match it.
 
 import (
+	"context"
 	"html"
 	"net/http"
 	"net/url"
@@ -45,6 +46,9 @@ var (
 	// pi 1.1 states its folder as a line, where its <cwd> wraps it
 	piDir  = lazyre.New(`(?m)^\s*(?: - )?Current working directory: (.+)$`)
 	wasDir = lazyre.New(` \(was .*\)$`)
+	// a folder said in words: Kimi's "The current working directory is
+	// `/x`.", a prompt's own "Working directory: /x"
+	dirInWords = lazyre.New("(?i)\\bworking directory(?: is)?:?[ \\t]+(?:`([^`\\n]+)`|((?:/|[a-z]:[\\\\/]|\\\\\\\\)[^\\s`'\"<>]*))")
 )
 
 // dirForm is one form a caller states its folder in. wrap, when set, is
@@ -92,17 +96,55 @@ func workPlace(req *Request) (dir, git string) {
 		return "", ""
 	}
 	var p placeSaid
-	p.look(req.System, callerForms)
+	p.look(req.System, true)
 	p.read(req.Messages)
 	return p.dir, p.git
 }
 
-// placeSaid is the last workPlace said in what was looked at.
-type placeSaid struct{ dir, git string }
+// workPlaceElsewhere is workPlace with the system the agent says it works
+// on (provider.SystemSaid), for an agent on another computer: nothing the
+// request leaves out can be looked up here, so its git status or branch
+// says a repository too where it says nothing plainer.
+func workPlaceElsewhere(req *Request) provider.OpenCodePlace {
+	p := placeSaid{elsewhere: true}
+	p.look(req.System, true)
+	p.read(req.Messages)
+	return provider.OpenCodePlace{Dir: p.dir, Git: p.git, System: p.system}
+}
 
-func (s *placeSaid) look(text string, forms []dirForm) {
-	if d := workDirIn(text, "", forms); d != "" {
+// placeSaid is the last workPlace said in what was looked at, and the last
+// system when the agent is on another computer.
+type placeSaid struct {
+	dir, git  string
+	elsewhere bool
+	system    string
+}
+
+// look looks at text, own when it is the caller's own layer, not a turn's.
+func (s *placeSaid) look(text string, own bool) {
+	forms := turnForms
+	if own {
+		forms = callerForms
+	}
+	d := workDirIn(text, "", forms)
+	if d == "" && s.dir == "" && s.elsewhere && own {
+		// in none of the forms: for an agent here the folder is then its
+		// home, for this one the words are all there is
+		if m := dirInWords.FindStringSubmatch(text); m != nil {
+			d = strings.TrimRight(m[1]+m[2], ".,;:)]")
+		}
+	}
+	if d != "" {
 		s.dir, s.git = d, provider.GitSaid(text)
+	}
+	if !s.elsewhere || !own && d == "" {
+		return
+	}
+	if s.git == "" && provider.BranchSaid(text) {
+		s.git = "yes"
+	}
+	if v := provider.SystemSaid(text); v != "" {
+		s.system = v
 	}
 }
 
@@ -112,13 +154,11 @@ func (s *placeSaid) read(msgs []Message) {
 		if m.Role == "assistant" {
 			continue // the model's words, not the agent's
 		}
-		forms := turnForms
-		if m.Role == "system" {
-			forms = callerForms // the caller's own, said after its instructions
-		}
 		for _, p := range m.Parts {
 			if p.Kind == Text {
-				s.look(p.Text, forms)
+				// a system message is the caller's own, said after its
+				// instructions
+				s.look(p.Text, m.Role == "system")
 			}
 		}
 	}
@@ -130,9 +170,9 @@ func (s *placeSaid) read(msgs []Message) {
 // protocol to, says: a plugin that tells its vendor the user's
 // environment, as ZCode's Start Plan does, says the agent's own and not
 // magpie's (magpie-community/plugins#86). A folder not said leaves both
-// off: unknown. Whether it is a git repository is the agent's word, else
-// looked at on disk.
-func tellWorkPlace(h http.Header, to provider.Protocol, body []byte) {
+// off: unknown. Whether it is a git repository is the agent's word, else,
+// for an agent on this computer, looked at on disk.
+func tellWorkPlace(ctx context.Context, h http.Header, to provider.Protocol, body []byte) {
 	h.Del(provider.WorkDirHeader)
 	h.Del(provider.WorkGitHeader)
 	f := factsOf(to, body)
@@ -140,7 +180,7 @@ func tellWorkPlace(h http.Header, to provider.Protocol, body []byte) {
 	if dir == "" {
 		return
 	}
-	if git == "" {
+	if c, _ := ctx.Value(callerCtx{}).(caller); git == "" && !c.elsewhere {
 		git = provider.GitOnDisk(dir)
 	}
 	h.Set(provider.WorkDirHeader, url.PathEscape(dir))

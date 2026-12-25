@@ -87,6 +87,9 @@ type CLI struct {
 	// (claudecode.HeldBack)
 	Managed  bool   `json:"managed,omitempty"`
 	HeldBack string `json:"heldBack,omitempty"`
+	// OmpOld is the omp too old for something magpie would write for omp,
+	// nil with none (ompOld)
+	OmpOld *OmpOld `json:"ompOld,omitempty"`
 	// Uninstall is the command that takes the CLI away, as a person would
 	// type it: the package manager that installed it (uninstaller); ""
 	// when magpie can't be sure how it was installed
@@ -234,7 +237,16 @@ var cliSpecs = map[string]cliSpec{
 			}
 			return nil
 		}},
-	"pi": {npm: []string{"@earendil-works/pi-coding-agent", "@mariozechner/pi-coding-agent"}, brew: []string{"pi-coding-agent"}},
+	// pi: npm's or Homebrew's, or pi.dev/install.sh's (install.ps1), which
+	// keeps its releases in Pi's own folder and only pi update may change
+	// them (proc.PiManagedVersion)
+	"pi": {npm: []string{"@earendil-works/pi-coding-agent", "@mariozechner/pi-coding-agent"}, brew: []string{"pi-coding-agent"}, latest: piLatest,
+		self: func(bin, real string) []string {
+			if proc.PiManagedVersion(filepath.FromSlash(real)) != "" {
+				return piUpdate(bin)
+			}
+			return nil
+		}},
 	// omp: bun's global, or omp.sh's -Binary install, a binary of its own
 	// in ~/.local/bin (install, PI_INSTALL_DIR aside) or
 	// %LOCALAPPDATA%\omp (install.ps1), which omp update replaces with
@@ -785,6 +797,9 @@ func installedVersion(bin string) string {
 	if err != nil {
 		real = bin
 	}
+	if v := proc.PiManagedVersion(real); v != "" {
+		return parseVersion(v) // a small file; its launcher never changes
+	}
 	st, err := os.Stat(real)
 	if err != nil {
 		return ""
@@ -895,6 +910,21 @@ func anteLatest() string {
 		return manifestVersion(anteReleases + "stable/manifest.json")
 	})
 }
+
+// piReleases is where the Pi of Pi's install script reads its newest
+// version, as the script does; a var so tests can serve one.
+var piReleases = "https://pi.dev/api/latest-version"
+
+// piLatest is the newest version pi update would install.
+func piLatest() string {
+	return latests.get("pi:latest", "", latestFresh, 15*time.Minute, func() (string, error) { return manifestVersion(piReleases) })
+}
+
+// piUpdate updates the Pi of Pi's install script at bin, its launcher (or a
+// link to it): only that tells pi which install it is, and pi update then
+// puts the new release beside the old one. npm install -g would put a
+// second Pi next to it.
+func piUpdate(bin string) []string { return []string{bin, "update"} }
 
 // manifestVersion is the version a release manifest names:
 // {"version":"v0.4.9","binaries":{…}}.
@@ -1081,6 +1111,9 @@ func (a *Agent) CLI() (c CLI, ok bool) {
 		return a.wslCLIInfo()
 	}
 	c.App = a.AppVersion()
+	if a.ID == "omp" {
+		c.OmpOld = a.ompOld(ompInUse())
+	}
 	bin, spec := a.cliBin()
 	if bin == "" {
 		if a.ID == "claude" && a.WSL == "" {
@@ -1190,6 +1223,9 @@ func CLIs(wait time.Duration) (out map[string]CLI, pending bool) {
 				return
 			}
 			lastCLI.Store(a.ID, c)
+			if a.ID == "omp" {
+				ompSeen(ompVersion())
+			}
 			mu.Lock()
 			out[a.ID] = c
 			mu.Unlock()
@@ -1479,7 +1515,7 @@ var runCheck = func(ctx context.Context, bin string, env []string) (string, int,
 	cmd := proc.ProbeContext(ctx, bin, "--version")
 	cmd.Stdin = nil
 	cmd.Env = env
-	out, err := cmd.CombinedOutput()
+	out, err := proc.CombinedOutputOf(cmd)
 	code := -1
 	var ee *exec.ExitError
 	if errors.As(err, &ee) {

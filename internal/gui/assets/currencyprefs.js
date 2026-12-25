@@ -1,4 +1,4 @@
-// Settings › Usage › Allowance reads, Currency, its Totals in row, Day
+// Settings › Usage › Allowance reads and Claude's own, Currency, its Totals in row, Day
 // starts at, and Advanced's Background refresh, Menu bar currency,
 // Allowance card details and In without cache, and Advanced's Time zone
 // through timezone.js. app.js imports
@@ -8,9 +8,14 @@
 window.currencyPrefs = function currencyPrefs(s, keep) {
   // allowances read by magpie itself, or only when the user asks: at login
   // before a proxy app, a read by itself goes out direct (#1518)
-  $("#quotaReadsSegs").replaceChildren(segs([["", t("Automatic")], ["asked", t("When I ask")]], s.quotaReads || "", (v) =>
-    writingPrefs(api("settings/quota-reads", { reads: v })).then((ns) => { prefs = state.settings = ns; renderSettings(); })
-      .catch(settingsErr)));
+  const reads = (key, cur) => segs([["", t("Automatic")], ["asked", t("When I ask")]], cur || "", (v) =>
+    writingPrefs(api("settings/quota-reads", { [key]: v })).then((ns) => { prefs = state.settings = ns; renderSettings(); })
+      .catch(settingsErr));
+  $("#quotaReadsSegs").replaceChildren(reads("reads", s.quotaReads));
+  // and Claude's alone (WhiCCX on X), with a Claude account and the others
+  // read by themselves
+  $("#claudeReadsRow").hidden = s.quotaReads === "asked" || !s.claudeUsers?.length;
+  $("#claudeReadsSegs").replaceChildren(reads("claude", s.claudeReads));
   quotaEveryPref(s);
   const two = CURRENCIES.slice(0, 2).map(([id, name]) => [id, t(name)]);
   const pick = segs(CURRENCIES.map(([id, name]) => [id, t(name)]), s.currency || "usd", (v) => savePrefs({ ...keep, currency: v }));
@@ -62,12 +67,13 @@ function quotaEveryPref(s) {
 }
 
 // what an allowance card shows beside a window's reset time, which always
-// stays, and its row of resets with the Auto-use resets lines
-// (settings.CardHide, Yi_timeL on X, who found the cards cluttered, then
-// asked for the resets off too; app.js's resetsShown):
+// stays, its row of resets with the Auto-use resets lines, and its Use
+// credits line (settings.CardHide, Yi_timeL on X, who found the cards
+// cluttered, then asked for the resets and the credits off too; app.js's
+// resetsShown and creditsRow):
 // every part ticked unless taken off; seldom changed, so under Advanced,
 // open when one is off
-const CARD_PARTS = [["pace", "Pace number"], ["whole", "Whole-window estimate"], ["cost", "Whole-window API price"], ["resets", "Resets"]];
+const CARD_PARTS = [["pace", "Pace number"], ["whole", "Whole-window estimate"], ["cost", "Whole-window API price"], ["resets", "Resets"], ["credits", "Use credits"]];
 function cardDetailsPref(s, keep) {
   const hide = s.cardHide || [], shown = CARD_PARTS.filter(([v]) => !hide.includes(v)).map(([v]) => v);
   const b = el("button", "proto pick" + (hide.length ? " set" : ""));

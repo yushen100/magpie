@@ -3279,12 +3279,12 @@ func codexSubOptions(opens bool) []Option {
 					Icon: e.Provider.Icon, Icons: e.Icons, Group: RoutingGroups, Ref: e.ID, described: e.Note})
 				continue
 			}
-			note := e.Provider.Name + " · via magpie"
+			note := e.Provider.Shown() + " · via magpie"
 			if a := e.Provider.Account; a != nil && a.User != "" {
 				note = e.Provider.AccountShown(a.User) + " · via magpie"
 			}
 			o := Option{Value: e.ID, Label: e.Name, Note: note, Icon: e.Provider.Icon,
-				Group: e.Provider.Name, Ref: e.ID, Context: e.Context, Whole: wholeOf(e.ID, e.Context),
+				Group: e.Provider.Shown(), vendor: e.Provider.Name, Ref: e.ID, Context: e.Context, Whole: wholeOf(e.ID, e.Context),
 				Opens: opens && provider.CodexAccountEntry(e)}
 			if codexOwnSub(e) {
 				o.Icon, o.GroupIcon = ownSubIcons(e.Provider, e.Model)
@@ -3868,7 +3868,7 @@ func CodexSideSet(which string) bool {
 
 // codexChatGPT reports whether Codex is signed in to a ChatGPT account:
 // its built-in provider then runs and asks for the model list at
-// openai_base_url. Signed in with an API key alone, it asks for none.
+// openai_base_url. Signed in with an API key, it asks for none.
 func codexChatGPT(dir string) bool {
 	signedIn, _ := codexChatGPTKnown(dir)
 	return signedIn
@@ -3898,6 +3898,8 @@ func codexChatGPTKnown(dir string) (signedIn, known bool) {
 		return false, true
 	}
 	var a struct {
+		Mode   string  `json:"auth_mode"`
+		Key    *string `json:"OPENAI_API_KEY"`
 		Tokens *struct {
 			Access string `json:"access_token"`
 		} `json:"tokens"`
@@ -3913,6 +3915,14 @@ func codexChatGPTKnown(dir string) (signedIn, known bool) {
 		return false, false
 	}
 	if a.Tokens == nil || a.Tokens.Access == "" {
+		return false, true
+	}
+	// an API key beside a ChatGPT sign-in's tokens left in the file: Codex
+	// uses the key where auth_mode says so, or says nothing (codex-rs
+	// login/src/auth/manager.rs resolved_mode). Taken for a ChatGPT
+	// sign-in, requires_openai_auth had Codex leave its image tool out,
+	// and the base URL alone does with a key too (xiaoxiaofeihh on X).
+	if a.Mode == "apikey" || a.Mode == "" && a.Key != nil {
 		return false, true
 	}
 	// a sign-in OpenAI refused to refresh for good (revoked, or failed for

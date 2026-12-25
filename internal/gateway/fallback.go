@@ -56,6 +56,10 @@ type candidate struct {
 	p     provider.Provider
 	model string
 	rest  string // what rests after a failure: the provider, or one of its keys
+	// media, decides say what the request is when it isn't a chat: one for
+	// an image, a video, speech, a transcription, an embedding or a rerank,
+	// or a decision (weighRouted)
+	media, decides bool
 	// effort is the reasoning the group's member it is of is fixed at
 	// ("provider/model:low"); "" for one that follows the agent or the group
 	effort string
@@ -112,6 +116,10 @@ type candidate struct {
 	// what a member listed after it stands in for (standsInFor)
 	member string
 	place  int
+	// rerouted is when the user last changed, in the group asked for or
+	// in one of its groups this one is reached through, how it routes or
+	// what it lists ahead of this one (provider.Member.ReroutedAt)
+	rerouted time.Time
 	// amounts are the amounts of the pause rules that hold for the member
 	// now, none gone as it was planned (provider.Member.Amounts): checked
 	// again as it is asked (amountTake)
@@ -139,6 +147,9 @@ type candidate struct {
 	everyOne bool
 	// retryDeclined is the upstream reply's hint on this try only.
 	retryDeclined bool
+	// limits is what the limit being rested rests, set by restAfterMarked
+	// on its own copy (unsaidLimit).
+	limits restScope
 }
 
 // Either the user or the upstream can rule out another try (#10269).
@@ -320,9 +331,11 @@ func (c candidate) isOpenRouterFree() bool {
 
 // restID is the candidate's model's own rest key: a free OpenRouter
 // model's, whose rate limit is its free-tier limit, a subscription's, out
-// of a pool of its allowance that counts some models only (pooled), and
-// any key's or account's model its vendor said it doesn't serve it
-// (modelRefused). An account-level rest stays on restKey.
+// of a pool of its allowance that counts some models only (pooled), any
+// key's or account's model its vendor said it doesn't serve it
+// (modelRefused) or named as the one limited (modelNamed), and a custom
+// provider's or a relay's model limited with nothing said of whose limit
+// it is (unsaidLimit). An account-level rest stays on restKey.
 func (c candidate) restID() string {
 	return c.restKey() + "/" + c.model
 }
@@ -519,7 +532,7 @@ func keyCandidate(p provider.Provider, k provider.KeyOn, model string, capped *c
 // model's test takes them from too (#4992); the usage and spend caps are
 // the gateway's own.
 func perKeyEvery(p provider.Provider, model string, from provider.Protocol) (out, aside, left, barred []candidate) {
-	if _, off := provider.ModelDisabled(p.ID, model); off || provider.DisabledUnknown() {
+	if _, off := provider.ModelDisabled(p, model); off || provider.DisabledUnknown() {
 		return nil, nil, nil, nil // the user disabled it (#1867): never planned, a fallback no more than the model asked
 	}
 	if p.Account != nil {
@@ -687,9 +700,22 @@ func (s *Server) plan(p provider.Provider, model string, from provider.Protocol)
 // Discord) less the models paused leaves out of it: its pause rules, as
 // a request to the group would have them; nil pauses none.
 func (s *Server) planPaused(p provider.Provider, model string, from provider.Protocol, paused func(provider.Group, []provider.Member) []provider.Member) ([]candidate, planned) {
-	var pl planned
+	return s.planFor(p, model, from, paused, planned{})
+}
+
+// planMedia is plan for a media request (candidate.media).
+func (s *Server) planMedia(p provider.Provider, model string) ([]candidate, planned) {
+	return s.planFor(p, model, provider.Chat, nil, planned{media: true})
+}
+
+// planFor is planPaused of the request pl says: a media one's, a
+// decision's.
+func (s *Server) planFor(p provider.Provider, model string, from provider.Protocol, paused func(provider.Group, []provider.Member) []provider.Member, pl planned) ([]candidate, planned) {
 	add := func(q provider.Provider, m string, fallback bool) []candidate {
 		cs, aside, left, barred := perKeyBarred(q, m, from)
+		for i := range cs {
+			cs[i].media, cs[i].decides = pl.media, pl.decides
+		}
 		pl.left = append(pl.left, barredOf(barred, q, fallback, from, nil)...)
 		pl.held = append(pl.held, creditsHeld(barred)...)
 		pl.capped = append(pl.capped, capHeldOnly(barred)...)
@@ -869,11 +895,23 @@ func (s *Server) planGroup(g provider.Group, ms []provider.Member, from provider
 // heldByGroup, so it holds to g's own accounts (Group.Accounts) here as
 // planFallbackGroup does (abcd___1 on Discord).
 func planGroupAs(g provider.Group, ms []provider.Member, from provider.Protocol, dry bool) ([]candidate, planned) {
-	pl := planned{routing: g.Routing, grouped: true, dry: dry}
+	return planGroupFor(g, ms, from, planned{dry: dry})
+}
+
+// planMediaGroup is planGroup for a media request: its members are weighed
+// by what such a request tells (candidate.media).
+func (s *Server) planMediaGroup(g provider.Group, ms []provider.Member) ([]candidate, planned) {
+	return planGroupFor(g, ms, provider.Chat, planned{media: true})
+}
+
+// planGroupFor is planGroup of the request pl says: a preview's (dry), a
+// media one's, a decision's.
+func planGroupFor(g provider.Group, ms []provider.Member, from provider.Protocol, pl planned) ([]candidate, planned) {
+	pl.routing, pl.grouped = g.Routing, true
 	var asides []candidate
 	var wAsides []Weighed
 	var hold []provider.Group
-	if dry && len(g.Accounts) > 0 {
+	if pl.dry && len(g.Accounts) > 0 {
 		hold = []provider.Group{g}
 	}
 	out := planLevel(g, g, ms, 0, from, &pl, &asides, &wAsides, hold)
@@ -999,6 +1037,7 @@ func planLevel(root, g provider.Group, ms []provider.Member, depth int, from pro
 	keys := func(m provider.Member) []candidate {
 		cs, aside, left, barred := perKeyBarred(m.Provider, m.Model, from)
 		caps := memberCaps(root, m)
+		rerouted := m.ReroutedAt(&root)
 		// a group the member is reached through that is held to some
 		// accounts (Group.Accounts) holds it to them: one it leaves out
 		// is said on the plan's left, held, as a gateway key's are
@@ -1030,6 +1069,8 @@ func planLevel(root, g provider.Group, ms []provider.Member, depth int, from pro
 				l[i].patience = innerPatience(m)
 				l[i].caps = caps
 				l[i].amounts = m.Amounts
+				l[i].rerouted = rerouted
+				l[i].media, l[i].decides = pl.media, pl.decides
 				if len(m.Path) > 0 {
 					l[i].member = m.Path[0]
 				}
@@ -1084,7 +1125,7 @@ func planLevel(root, g provider.Group, ms []provider.Member, depth int, from pro
 				for j < len(ms) && len(ms[j].Path) > depth+1 && ms[j].Path[depth] == m.Path[depth] {
 					j++
 				}
-				sub := planned{dry: pl.dry}
+				sub := planned{dry: pl.dry, media: pl.media, decides: pl.decides}
 				cs := planLevel(root, m.Via[depth], ms[i:j], depth+1, from, &sub, asides, wAsides, hold)
 				cs, sub.order = sinkOwn(m.Via[depth], cs, sub.order, depth+1)
 				pl.left = append(pl.left, sub.left...)
@@ -1171,7 +1212,7 @@ func planLevel(root, g provider.Group, ms []provider.Member, depth int, from pro
 							pr, ok = seatPriceOf(uc, priceSet, priceAt)
 						}
 						if ok {
-							u.order[j].Price = &SeatPrice{Input: pr.in, Output: pr.out, CacheRead: pr.cache, Peak: pr.peak}
+							u.order[j].Price = pr.tell()
 						}
 					}
 				}
@@ -1997,7 +2038,7 @@ func briefLeftOf(left []candidate) []candidate {
 		if !ok && c.restID() != c.restKey() {
 			r, ok = restOf(c.restID())
 		}
-		if !ok || r.Why != failRate && r.Why != failOther && r.Why != failSlow || r.there || vendorTimed(r) || overloadRested(r) || unservedRested(r) || lacksModel(c, time.Now()) {
+		if !ok || r.Why != failRate && r.Why != failOther && r.Why != failSlow || r.there || r.By == byTurnedAway || vendorTimed(r) || overloadRested(r) || unservedRested(r) || lacksModel(c, time.Now()) {
 			// (nor one its vendor said is overloaded: asked through its
 			// rest, a ChatGPT account answering 529 was asked again on
 			// every request, 希莉綾 on Discord; restOverload; nor one that
@@ -2963,13 +3004,18 @@ func elsewhere(left []candidate, c candidate) []candidate {
 // (provider.CopilotToSHint): it refuses the account's GitHub token before
 // the request is sent, so nothing of the request was read. Nor OpenAI's
 // ruling that a ChatGPT API account isn't eligible to share its plan
-// (siwcNotEligible): the account's, not the request's.
+// (siwcNotEligible): the account's, not the request's. Nor a vendor's
+// own word that it suspended the account (provider.SuspendedBy), or xAI's
+// denying it its chat endpoint (provider.XAIDenied), which name the
+// account alone. Nor one that says the account is not active
+// (accountInactive, #10532): the others may be.
 func riskRefused(c candidate, status int, header http.Header, body []byte) bool {
 	if failureOf(c, status, body) != failRestricted || remoteModelRest(c, failRestricted, header) {
 		return false
 	}
 	status = carriedStatus(status, body)
-	return !googleSuspended(c.p, status, body) && !claudeAccountOff(c.p, status, body) && !bodyHas(wordsOf(body), provider.CopilotToSHint) && !siwcNotEligible(c.p, status, body)
+	return !googleSuspended(c.p, status, body) && !claudeAccountOff(c.p, status, body) && !bodyHas(wordsOf(body), provider.CopilotToSHint) && !siwcNotEligible(c.p, status, body) &&
+		!c.p.TurnedAway(status, body) && !accountInactive(status, body)
 }
 
 // elsewhereWeighed is elsewhere on a list of candidates beside their
@@ -3473,7 +3519,7 @@ func sessionIDRequired(status int, body []byte) bool {
 // An upstream that answered a stream request with a whole reply
 // (didNotStream) isn't one: it fails the same every time it is asked.
 func passing(status int, header http.Header, body []byte, again int) (time.Duration, bool) {
-	if routedThere(header) {
+	if askedInFull(header) {
 		return 0, false
 	}
 	wait := retryPause << again
@@ -3936,6 +3982,13 @@ type holdWriter struct {
 	// sessionRequired says the vendor's own 400 body, before magpie told it
 	// in the agent's shape, was session_id_required (#10934)
 	sessionRequired bool
+	// xai is xAI's refusal of what was asked (xaiRefusal), read from its own
+	// body before magpie told it in the agent's shape, which may keep no
+	// code (writeVendorErrorFrom)
+	xai xaiSaid
+	// given says the held error is magpie's own answer for a conversation
+	// xAI refused before (xaiHeldError), the agent's as it is
+	given bool
 	// echoFrom is the body errBody last read, echoCut it unechoed
 	echoFrom, echoCut []byte
 	// arrivalError keeps an upload timeout's original code and message for
@@ -4016,10 +4069,24 @@ type holdWriter struct {
 	over       *refusalHandover
 	handedOver bool
 
+	// kept is what to do once the reply is the agent's for good
+	// (onceKept)
+	kept []func()
+
 	// retold is how the vendor's error the try wrote is told to the
 	// agent (retell): the held bytes keep magpie's reading of it, which
 	// the rest, the rate hold and the retired model are read from
 	retold []retelling
+}
+
+// onceKept has f called once the reply is the agent's for good: some of it
+// has gone through, and none of it is still read for a refusal to hand to
+// the next candidate. What the try was asked with isn't read again from
+// there on. f runs at the next piece the try writes, by whoever writes it.
+func (h *holdWriter) onceKept(f func()) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.kept = append(h.kept, f)
 }
 
 // onLoop sets what is told of a loop before it ends the reply (reask),
@@ -4108,7 +4175,7 @@ func (h *holdWriter) pass() {
 	}
 	dst := h.w.Header()
 	for k, v := range h.header {
-		if k != resetsHeader && k != refusedHeader && k != zdrHeader && k != shapeToldHeader && k != answeredThereHeader && k != keyLimitThereHeader && k != namedStatusHeader { // magpie's own notes, for restAfter and settle
+		if k != resetsHeader && k != refusedHeader && k != zdrHeader && k != shapeToldHeader && k != answeredThereHeader && k != keyLimitThereHeader && k != namedStatusHeader && k != askedTwiceHeader { // magpie's own notes, for restAfter and settle
 			dst[k] = v
 		}
 	}
@@ -4128,11 +4195,29 @@ func (h *holdWriter) Write(b []byte) (int, error) {
 	if h.handedOver {
 		return 0, errHandedOver
 	}
+	if h.kept != nil && h.passing && (h.over == nil || h.over.spoke) {
+		for _, f := range h.kept {
+			f()
+		}
+		h.kept = nil
+	}
 	if h.status == 0 {
 		h.writeHeader(http.StatusOK)
 	}
+	// what goes by as it comes is mostly words, read once for all below
+	var word streamWord
+	if h.passing && len(h.retold) == 0 {
+		word = streamWordOf(b)
+	}
 	if h.loop != nil && !h.whole && h.status < 400 {
-		if t, ok := h.loop.feed(b); ok {
+		var t loopTrip
+		var ok bool
+		if word.b != nil {
+			t, ok = h.loop.feedWord(word)
+		} else {
+			t, ok = h.loop.feed(b)
+		}
+		if ok {
 			switch {
 			case h.reask != nil && h.reask(t):
 				h.reasked++
@@ -4144,8 +4229,13 @@ func (h *holdWriter) Write(b []byte) (int, error) {
 			}
 		}
 	}
-	h.see(b)
-	h.first.see(b)
+	if word.b != nil {
+		h.seeWord(word)
+		h.first.seeWord(word)
+	} else {
+		h.see(b)
+		h.first.see(b)
+	}
 	h.heard = time.Now()
 	if h.wholeUnsure {
 		head := append(h.held.Bytes()[:h.held.Len():h.held.Len()], b...)
@@ -4170,12 +4260,21 @@ func (h *holdWriter) Write(b []byte) (int, error) {
 		}
 		return len(b), nil
 	}
-	if h.first.first != 0 || h.passing {
+	if word.b != nil {
+		h.refusalAfterWord(word)
+	} else if h.first.first != 0 || h.passing {
 		h.refusalAfter(b)
 	}
 	if h.passing {
 		h.sent(b)
-		if n, err := h.w.Write(retell(h.retold, b)); err != nil {
+		var n int
+		var err error
+		if ww, ok := h.w.(wordWriter); ok && word.b != nil {
+			n, err = ww.writeWord(word)
+		} else {
+			n, err = h.w.Write(retell(h.retold, b))
+		}
+		if err != nil {
 			return n, err
 		}
 		return len(b), nil
@@ -4814,7 +4913,7 @@ func (h *holdWriter) keepAlive() {
 		}
 		dst := h.w.Header()
 		for k, v := range src {
-			if k != resetsHeader && k != refusedHeader && k != zdrHeader && k != shapeToldHeader && k != answeredThereHeader && k != keyLimitThereHeader && k != namedStatusHeader && k != "Content-Length" {
+			if k != resetsHeader && k != refusedHeader && k != zdrHeader && k != shapeToldHeader && k != answeredThereHeader && k != keyLimitThereHeader && k != namedStatusHeader && k != askedTwiceHeader && k != "Content-Length" {
 				dst[k] = slices.Clone(v)
 			}
 		}
@@ -5007,7 +5106,11 @@ func (h *holdWriter) errRaw() []byte {
 // settle reads a reply held, once the try is over, for a refusal with
 // nothing said: a reply held whole, or an error status that is one.
 func (h *holdWriter) settle() {
+	if h.given {
+		return // magpie's own answer for a conversation xAI refused before
+	}
 	defer h.settleLegal()
+	defer h.settleXAI()
 	if h.passing || h.failure != 0 {
 		return
 	}
@@ -5081,7 +5184,7 @@ func (h *holdWriter) settleLegal() {
 // and one at a status they listed to retry (RetryCodes) that is no
 // refusal of the request or the account (userMayRetry, #10287).
 func (h *holdWriter) failed() bool {
-	if h.passing {
+	if h.passing || h.given {
 		return false
 	}
 	if code := h.code(); code >= 400 && h.retryRules().passes(code) {
@@ -6325,6 +6428,13 @@ func policyRefusal(raw []byte) (string, bool) {
 		// group ended at it). Its member's words go on, without its line.
 		msg, _, _ = strings.Cut(msg, magpieSays)
 		return note(m[1])
+	}
+	if m := xaiConvLine.FindStringSubmatch(msg); m != nil {
+		// xAI refused the conversation at another magpie, for its content
+		// or for all it said for either: the same, whichever account of
+		// xAI's it has there
+		msg, _, _ = strings.Cut(msg, magpieSays)
+		return xaiSaid{content: m[1] != "", code: m[2], words: strings.TrimSpace(msg)}.note(), true
 	}
 	return "", false
 }

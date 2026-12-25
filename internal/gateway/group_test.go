@@ -36,6 +36,21 @@ func (k *keyed) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		`"usage":{"prompt_tokens":3000,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":2500}}}`)
 }
 
+// codexBaseIs has provider.CodexBase be base till the test ends. It is put
+// back only once no usage read the test began is out: one just begun reads
+// it, and fresh waits for those after this.
+func codexBaseIs(t *testing.T, base string) {
+	t.Helper()
+	was := provider.CodexBase
+	provider.CodexBase = base
+	t.Cleanup(func() {
+		if n := provider.ReadsOutEnded(time.Minute); n > 0 {
+			t.Errorf("%d usage reads this test began still ran a minute after it ended", n)
+		}
+		provider.CodexBase = was
+	})
+}
+
 func fresh(t *testing.T) {
 	t.Helper()
 	// an allowance or usage read an earlier test left running (a key's
@@ -49,6 +64,12 @@ func fresh(t *testing.T) {
 	// call to "eye" in this test's usage.jsonl (#6487)
 	if !describedAll(describedWithin) {
 		t.Error("an image description an earlier test began was still being made 10s later")
+	}
+	// a page an earlier test left with something on the computer is looked
+	// at in this test's folders (#11444)
+	for _, st := range watchedDesktops() {
+		t.Errorf("an earlier test left its page %s with something going on the computer: end it with endDesktop", st.artID)
+		endDesktop(t, st.artID)
 	}
 	// testenv's folders name what is left in them, and the goroutine
 	// writing it, when one is written after the test (#9282)
@@ -98,6 +119,9 @@ func fresh(t *testing.T) {
 	refusedConvs.Lock()
 	refusedConvs.m = map[string]convRefusals{}
 	refusedConvs.Unlock()
+	xaiRefusals.Lock()
+	xaiRefusals.convs, xaiRefusals.rows = map[string]*xaiConv{}, map[string]*xaiRow{}
+	xaiRefusals.Unlock()
 	sealedWho.Lock()
 	sealedWho.m = map[[sha256.Size]byte]sealing{}
 	sealedWho.Unlock()
@@ -152,12 +176,12 @@ func describedAll(d time.Duration) bool {
 }
 
 // forgetRouting clears what routing keeps for the gateway's life — each
-// provider's turn, each candidate's failures and tokens, each weighted
-// round — so a test run again (-count) starts where it did the first time
-// rather than a turn on, or with a failure already counted.
+// provider's turn, each candidate's failures, tokens and media requests,
+// each weighted round — so a test run again (-count) starts where it did
+// the first time rather than a turn on, or with a failure already counted.
 func forgetRouting() {
 	routed.Lock()
-	routed.used, routed.failures, routed.slow, routed.overloads, routed.answered = map[string]tokenUse{}, map[string]int{}, map[string]slowRun{}, map[string]slowRun{}, map[string]time.Time{}
+	routed.used, routed.calls, routed.failures, routed.slow, routed.overloads, routed.answered = map[string]tokenUse{}, map[string]tokenUse{}, map[string]int{}, map[string]slowRun{}, map[string]slowRun{}, map[string]time.Time{}
 	routed.Unlock()
 	routes.Forget()
 }

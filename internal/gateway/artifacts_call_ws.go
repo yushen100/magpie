@@ -67,7 +67,7 @@ var (
 type realtimeCallTarget struct {
 	Protocol string
 	Provider provider.Provider
-	Model    string
+	Model    string // the provider's own id of it
 	Display  string
 }
 
@@ -216,15 +216,16 @@ func callRealtimeTarget(r *http.Request, requested string) *realtimeCallTarget {
 		if !p.On() || p.DecideOnly() || slices.Contains(barred, p.ID) {
 			return nil
 		}
-		t := &realtimeCallTarget{Provider: p, Model: model, Display: p.ID + "/" + model}
+		own := p.OwnModelID(model)
+		t := &realtimeCallTarget{Provider: p, Model: own, Display: p.ID + "/" + model}
 		var why string
 		switch {
-		case isGeminiLiveModelID(model):
+		case isGeminiLiveModelID(own):
 			t.Protocol = callProtoGeminiLive
 			_, why = geminiLiveURL(p)
-		case isRealtimeVoiceModelID(model):
+		case isRealtimeVoiceModelID(own):
 			t.Protocol = callProtoOpenAIRealtime
-			_, why = realtimeURL(p, model)
+			_, why = realtimeURL(p, own)
 		default:
 			return nil
 		}
@@ -252,7 +253,7 @@ func callRealtimeTarget(r *http.Request, requested string) *realtimeCallTarget {
 	for _, p := range provider.All() {
 		for _, live := range []bool{false, true} {
 			for _, m := range p.Models {
-				if isGeminiLiveModelID(m) != live || p.ModelEnded(m) || callNoTalk.MatchString(m) {
+				if own := p.OwnModelID(m); isGeminiLiveModelID(own) != live || p.ModelEnded(m) || callNoTalk.MatchString(own) {
 					continue
 				}
 				if t := of(p, m); t != nil {
@@ -708,6 +709,13 @@ func (b *callBridge) watch(r *http.Request) error {
 		case <-t.C:
 			if lookupCallSession(b.cs.id, b.cs.artID) != b.cs || !callDeclared(b.cs) || !artifactViewerOK(r) {
 				return errCallOver
+			}
+			if warn, expired, rem := b.cs.closingCheck(time.Now().UTC()); expired {
+				_ = b.sendClient(map[string]any{"type": "error", "code": "time_limit", "message": "call reached its time limit"})
+				endCallSession(b.cs.id, b.cs.artID)
+				return errCallOver
+			} else if warn {
+				_ = b.sendClient(map[string]any{"type": "closing", "reason": "time_limit", "remainingMs": rem})
 			}
 		}
 	}

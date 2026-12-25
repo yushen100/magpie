@@ -488,6 +488,7 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	settings.CarryPerModel(&in, &cur)
 	in.Wallpaper, in.WallpaperShow = cur.Wallpaper, cur.WallpaperShow // set on their own (appearance/wallpaper)
 	in.WallpaperDir, in.WallpaperFile, in.WallpaperOff = cur.WallpaperDir, cur.WallpaperFile, cur.WallpaperOff
+	in.WallpaperOrder = cur.WallpaperOrder // set on appearance/folder
 	in.LAN, in.LANKey = cur.LAN, cur.LANKey
 	in.LANKeyID = cur.LANKeyID
 	// Bark has its own route (bark); the page never sees its key
@@ -547,6 +548,7 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	// used or left is the Usage page's toggle as much as Settings', set on its own
 	in.QuotaLeft = cur.QuotaLeft
 	in.QuotaReads = cur.QuotaReads               // set on its own (quota-reads)
+	in.ClaudeReads = cur.ClaudeReads             // and this (quota-reads)
 	in.QuotaEvery = cur.QuotaEvery               // set on its own (quota-every)
 	in.SearchAll = cur.SearchAll                 // set on its own (search-all)
 	in.SearchFetch = cur.SearchFetch             // and this (search-fetch)

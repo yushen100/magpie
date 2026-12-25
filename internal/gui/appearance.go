@@ -6,13 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"math/big"
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -247,6 +245,26 @@ func wallCSS(s settings.Settings) string {
 	// the Gateway page's model picked for the snippets: glass, not a block of
 	// the accent over the picture (chen on Discord)
 	fmt.Fprintf(&b, "%s .view .row.model.selected{background:var(--wall-hover);box-shadow:var(--wall-hover-ring);backdrop-filter:var(--wall-hover-blur);-webkit-backdrop-filter:var(--wall-hover-blur)}\n", body)
+	// menus, a field's hint, the scroll capsule and the Library's save bar:
+	// frosted glass, not their near-solid ground, black over the picture in
+	// the dark theme (chen on Discord). What they draw in --pill inside is
+	// light ink instead. A dragged row, and what stays at a menu's edge while
+	// its list scrolls by, stay solid: a blur inside a blurred menu blurs
+	// nothing, and the rows read through. A menu with such an edge is less
+	// clear, so the edge is no black box in it. The Linux app blurs nothing at
+	// all, so its menus stay the card's colour (app.css).
+	fmt.Fprintf(&b, "%[1]s{--wall-pop:color-mix(in srgb,var(--wall-card) 64%%,transparent);--wall-ink:color-mix(in srgb,var(--fg) 10%%,transparent);--wall-ink-2:color-mix(in srgb,var(--fg) 17%%,transparent)}\n", body)
+	fmt.Fprintf(&b, "%[1]s:not(.linux) :is(.pop,.set-hint,.view-ends,.lib-savebar){--pop-bg:var(--wall-pop);--pill:var(--wall-ink);--pill-hover:var(--wall-ink-2)}\n%[1]s:not(.linux) .pop.sess-menu{background:var(--pop-bg)}\n%[1]s:not(.linux) .pop:has(.sc-top,.pm-go){--pop-bg:color-mix(in srgb,var(--wall-pop) 45%%,var(--wall-card))}\n", body)
+	fmt.Fprintf(&b, "%[1]s:not(.linux) .pop :is(.sc-top,.pm-item.pm-go){background:var(--wall-card)}\n%[1]s:not(.linux) .pop .pm-item.pm-go:is(:hover,:focus){background:linear-gradient(var(--pill),var(--pill)),var(--wall-card)}\n%[1]s:not(.linux) .pop .am-or.dragging{background:var(--wall-card)}\n", body)
+	// the arrow of the models' menu is its outer half: laid over the menu, two
+	// layers of glass drew the whole square
+	fmt.Fprintf(&b, "%[1]s .pop.am-pop::before{clip-path:polygon(-1px -1px,88%% -1px,-1px 88%%)}\n%[1]s .pop.am-pop.up::before{clip-path:polygon(calc(100%% + 1px) 12%%,calc(100%% + 1px) calc(100%% + 1px),12%% calc(100%% + 1px))}\n", body)
+	// what a page draws while it loads: the same glass, not grey blocks; the
+	// group market's are large enough to need the blur (chen on Discord)
+	fmt.Fprintf(&b, "%[1]s{--wall-skel:color-mix(in srgb,var(--wall-card) 34%%,var(--wall-ink));--wall-skel-hi:color-mix(in srgb,var(--wall-card) 34%%,var(--wall-ink-2))}\n%[1]s .view{--skel:var(--wall-skel);--skel-hi:var(--wall-skel-hi)}\n", body)
+	// the Library's light runs over one ground of theirs, not over two layers
+	fmt.Fprintf(&b, "%[1]s .view .lib-skel .skeleton{background-image:linear-gradient(90deg,transparent 25%%,var(--skel-hi) 45%%,transparent 65%%)}\n", body)
+	fmt.Fprintf(&b, "%[1]s .view .rt-gal-skflow .skeleton{backdrop-filter:var(--wall-hover-blur);-webkit-backdrop-filter:var(--wall-hover-blur)}\n", body)
 	// the Routing stage's idle wires (routing.css .rt-wires path) in the dark
 	// theme: --line is a dark grey drawn for an opaque card, near black over
 	// the picture seen through the cards, so they are drawn in light ink
@@ -256,7 +274,7 @@ func wallCSS(s settings.Settings) string {
 	fmt.Fprintf(&b, "@media (prefers-color-scheme: dark){html:not(.omarchy):root:not([data-theme=\"light\"]) body:not(.panel) .rt-wires{%s}}\n", wire)
 	fmt.Fprintf(&b, "html:not(.omarchy):root[data-theme=\"dark\"] body:not(.panel) .rt-wires{%s}\n", wire)
 	if s.Contrast != settings.ContrastNormal {
-		more := fmt.Sprintf("%[1]s{--wall-veil:%[2]s;--wall-hover:var(--pill);--wall-hover-ring:none;--wall-hover-blur:none}\n%[1]s,%[1]s.linux{--wall-bar:var(--wall-card);--wall-bar-blur:none;--wall-glass:var(--wall-card)}\n%[1]s :is(.view,.sidebar .sv-side){--card:var(--wall-card);--card-2:var(--wall-card-2);--lit-bg:var(--green-soft)}\n%[1]s.side-nav :is(#nav:not(.hl-on) button[data-view].on,#prefs.on,#nav>.nav-top-hl:not([hidden])){background:var(--wall-card);box-shadow:var(--seg-edge);backdrop-filter:none;-webkit-backdrop-filter:none}\n%[1]s #addSheet .tile:hover:not(.on){background:var(--pill);box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none}\n%[1]s .view .row.model.selected{background:var(--sel)}\n", body, wallVeil(min(show, settings.WallpaperShowSelf)))
+		more := fmt.Sprintf("%[1]s{--wall-veil:%[2]s;--wall-hover:var(--pill);--wall-hover-ring:none;--wall-hover-blur:none;--wall-pop:var(--pop-bg);--wall-ink:var(--pill);--wall-ink-2:var(--pill-hover);--wall-skel:var(--pill);--wall-skel-hi:var(--pill-hover)}\n%[1]s,%[1]s.linux{--wall-bar:var(--wall-card);--wall-bar-blur:none;--wall-glass:var(--wall-card)}\n%[1]s :is(.view,.sidebar .sv-side){--card:var(--wall-card);--card-2:var(--wall-card-2);--lit-bg:var(--green-soft)}\n%[1]s.side-nav :is(#nav:not(.hl-on) button[data-view].on,#prefs.on,#nav>.nav-top-hl:not([hidden])){background:var(--wall-card);box-shadow:var(--seg-edge);backdrop-filter:none;-webkit-backdrop-filter:none}\n%[1]s #addSheet .tile:hover:not(.on){background:var(--pill);box-shadow:none;backdrop-filter:none;-webkit-backdrop-filter:none}\n%[1]s .view .row.model.selected{background:var(--sel)}\n", body, wallVeil(min(show, settings.WallpaperShowSelf)))
 		if s.Contrast == "" {
 			more = "@media (prefers-contrast: more){\n" + more + "}\n"
 		}
@@ -645,6 +663,7 @@ func appearanceRoutes(mux *http.ServeMux, w Windows) {
 		}
 		writeJSON(rw, settingsState())
 	})
+	wallpaperDirRoutes(mux, w)
 }
 
 // setWallpaperOff hides or re-enables the saved background image while keeping
@@ -742,57 +761,6 @@ func expandWallpaperDir(raw string) (string, error) {
 	return filepath.Clean(dir), nil
 }
 
-// wallpaperDirImages lists regular PNG, JPEG, GIF and WebP files directly in
-// dir whose size fits maxWallpaper and whose leading bytes sniff as a
-// supported image type. Non-image files are filtered out.
-func wallpaperDirImages(dir string) ([]string, error) {
-	fi, err := os.Stat(dir)
-	if err != nil {
-		return nil, err
-	}
-	if !fi.IsDir() {
-		return nil, errors.New("that path isn't a folder")
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, err
-	}
-	var names []string
-	var hdr [512]byte
-	for _, e := range entries {
-		name := e.Name()
-		if e.IsDir() || strings.HasPrefix(name, ".") {
-			continue
-		}
-		if !wallpaperExts[strings.ToLower(filepath.Ext(name))] {
-			continue
-		}
-		full := filepath.Join(dir, name)
-		st, err := os.Stat(full)
-		if err != nil || !st.Mode().IsRegular() || st.Size() <= 0 || st.Size() > maxWallpaper {
-			continue
-		}
-		f, err := os.Open(full)
-		if err != nil {
-			continue
-		}
-		n, _ := io.ReadFull(f, hdr[:])
-		_ = f.Close()
-		if n <= 0 {
-			continue
-		}
-		if _, err := wallpaperType(hdr[:n]); err != nil {
-			continue
-		}
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	if len(names) == 0 {
-		return nil, errors.New("no PNG, JPEG, GIF or WebP images found in that folder")
-	}
-	return names, nil
-}
-
 // readRandomWallpaper picks a valid image from names in dir at random,
 // avoiding avoid when more than one image is available.
 func readRandomWallpaper(dir string, names []string, avoid string) (string, []byte, error) {
@@ -818,16 +786,8 @@ func readRandomWallpaper(dir string, names []string, avoid string) (string, []by
 		cands[idx] = cands[len(cands)-1]
 		cands = cands[:len(cands)-1]
 
-		f, err := os.Open(filepath.Join(dir, picked))
+		b, err := readWallpaperFile(dir, picked)
 		if err != nil {
-			continue
-		}
-		b, err := io.ReadAll(io.LimitReader(f, maxWallpaper+1))
-		_ = f.Close()
-		if err != nil {
-			continue
-		}
-		if _, err := wallpaperType(b); err != nil {
 			continue
 		}
 		return picked, b, nil
@@ -836,8 +796,8 @@ func readRandomWallpaper(dir string, names []string, avoid string) (string, []by
 }
 
 // setWallpaperDir validates raw as a folder containing supported images,
-// immediately picks one at random as the background, and saves the folder so
-// future opens pick a new image from it.
+// immediately picks one as the background (pickWallpaper), and saves the
+// folder so future opens pick a new image from it.
 func setWallpaperDir(raw string) error {
 	dir, err := expandWallpaperDir(raw)
 	if err != nil {
@@ -853,28 +813,20 @@ func setWallpaperDir(raw string) error {
 	if err != nil {
 		return err
 	}
-	avoid := ""
+	last := ""
 	if s.WallpaperDir == dir {
-		avoid = s.WallpaperFile
+		last = s.WallpaperFile
 	}
-	picked, b, err := readRandomWallpaper(dir, names, avoid)
+	picked, b, err := pickWallpaper(s.WallpaperOrder, dir, names, last)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(settings.Dir(), 0o700); err != nil {
-		return err
-	}
-	if err := edit.WriteAtomic(settings.WallpaperPath(), b); err != nil {
-		return err
-	}
 	s.WallpaperDir = dir
-	s.WallpaperFile = picked
 	s.WallpaperOff = false
-	s.Wallpaper = max(time.Now().UnixMilli(), s.Wallpaper+1)
-	return settings.Save(s)
+	return wearWallpaper(s, picked, b)
 }
 
-// rotateWallpaperDir picks a fresh image from WallpaperDir when configured,
+// rotateWallpaperDir picks the next image from WallpaperDir when configured,
 // leaving any previous cached wallpaper untouched if the folder is missing or
 // currently empty.
 func rotateWallpaperDir() {
@@ -888,17 +840,9 @@ func rotateWallpaperDir() {
 	if err != nil {
 		return
 	}
-	picked, b, err := readRandomWallpaper(s.WallpaperDir, names, s.WallpaperFile)
+	picked, b, err := pickWallpaper(s.WallpaperOrder, s.WallpaperDir, names, s.WallpaperFile)
 	if err != nil {
 		return
 	}
-	if err := os.MkdirAll(settings.Dir(), 0o700); err != nil {
-		return
-	}
-	if err := edit.WriteAtomic(settings.WallpaperPath(), b); err != nil {
-		return
-	}
-	s.WallpaperFile = picked
-	s.Wallpaper = max(time.Now().UnixMilli(), s.Wallpaper+1)
-	_ = settings.Save(s)
+	_ = wearWallpaper(s, picked, b)
 }

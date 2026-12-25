@@ -137,7 +137,7 @@ func (p Provider) listed() []catalog.Model {
 		// a relay's ids of one model at each effort as that model, with
 		// those efforts (effort_variants.go)
 		out := catalog.Decorate(live, known)
-		if p.synthetic() {
+		if p.synthetic() || p.IsCloudflareAI() {
 			catalog.KeepListedLevels(out, live)
 		}
 		// out is Decorate's own, and foldEffortVariants gives it or a
@@ -148,6 +148,11 @@ func (p Provider) listed() []catalog.Model {
 		// an Azure resource serves its deployments alone, named as the
 		// user likes: the catalog only names the ones its list gave
 		return nil
+	}
+	if p.IsCloudflareAI() {
+		// what it serves is its own list's to say; one that was never read
+		// is not known, and the decision models it always has are offered
+		return slices.Clone(cloudflareDecideModels)
 	}
 	if signedIn {
 		if p.ID == "devin" { // with the variants the user picked
@@ -896,15 +901,27 @@ func FetchingNew() bool { return newRunning.Load() > 0 || fetchingNew.Load() }
 // whether an account is left without its list (one that failed, or that
 // failed less than newFetchRetry ago), for a caller with no page to ask
 // again from (the terminal, magpie serve) to try once more later.
-func FetchNew(timeout time.Duration) (missing bool) { return fetchNew(timeout, false) }
+func FetchNew(timeout time.Duration) (missing bool) {
+	return fetchNew(timeout, false)
+}
+
+// FetchNewAtStart is FetchNew as magpie starts, when no page waits for it:
+// a vendor's other accounts are asked one after another (paced).
+func FetchNewAtStart(timeout time.Duration) (missing bool) {
+	return fetchNewWith(paced(context.Background()), timeout+usageSpread, false)
+}
 
 // fetchNew is FetchNew; patient for a page's background ask, which leaves
 // an account that keeps failing longer (newFetchWait).
 func fetchNew(timeout time.Duration, patient bool) (missing bool) {
+	return fetchNewWith(context.Background(), timeout, patient)
+}
+
+func fetchNewWith(ctx context.Context, timeout time.Duration, patient bool) (missing bool) {
 	newRunning.Add(1)
 	defer newRunning.Add(-1)
 	newFetches.Lock()
-	missing = fetchNewHeld(context.Background(), timeout, patient)
+	missing = fetchNewHeld(ctx, timeout, patient)
 	newFetches.Unlock()
 	// the plugins' listing, one every caller shares, is waited for
 	// outside the lock: a page's read after a sign-in isn't held behind
@@ -1089,6 +1106,15 @@ func (p Provider) fetchOne(ctx context.Context) (fetched, error) {
 	if p.IsAzure() && (p.Chat != "" || p.Responses != "") {
 		// its deployments, asked with the key in api-key
 		ms, base, err := p.azureModels(ctx)
+		if err != nil {
+			return fetched{}, err
+		}
+		return fetched{ms, base, nil, nil}, nil
+	}
+	if p.IsCloudflareAI() {
+		// Workers AI's own list, which names every model's task: its
+		// OpenAI-compatible address has none
+		ms, base, err := p.cloudflareModels(ctx)
 		if err != nil {
 			return fetched{}, err
 		}
@@ -3385,6 +3411,9 @@ func (p Provider) listPriceBase(c priceCats, model, own string) (catalog.Price, 
 	if pr, ok := p.copilotListPrice(own); ok {
 		return pr, true, pricedOwn
 	}
+	if pr, ok := p.cloudflareListPrice(own); ok {
+		return pr, true, pricedOwn
+	}
 	if c.cline && p.clineFree(own) || c.kilo && p.kiloFree(own) || p.codexReviewFree(model) {
 		// served at no cost: not at the price of the model it is free of
 		return catalog.Price{}, true, pricedOwn
@@ -5096,6 +5125,11 @@ type Entry struct {
 	// By is the provider a remote magpie's list names as serving the
 	// model there, the first in a chain of magpies (catalog.Model's)
 	By string `json:"-"`
+	// Listed and ByShown are Name and By as that magpie's own lists say
+	// them, with the name its user gave the subscription: for lists alone,
+	// "" when they are the same (catalog.Model's Shown and ByShown)
+	Listed  string `json:"-"`
+	ByShown string `json:"-"`
 	// Local is the logo of the server on one of the user's computers
 	// that runs a remote magpie's model there, as its list said
 	// (catalog.Model's; LocalServer)
@@ -5602,10 +5636,10 @@ func sharedEntry(p *Provider, m catalog.Model, s settings.Settings) Entry {
 	if n, ok := modelNameIn(s.ModelNames, p.ID, m.ID); ok {
 		e.Name, e.Default = n, name
 	} else {
-		e.Plain = m.Plain
+		e.Plain, e.Listed = m.Plain, m.Shown
 	}
 	if p.IsRemoteMagpie() {
-		e.By, e.Local, e.Cards, e.CardsTold = m.By, m.Local, m.Cards, m.CardsTold
+		e.By, e.ByShown, e.Local, e.Cards, e.CardsTold = m.By, m.ByShown, m.Local, m.Cards, m.CardsTold
 	}
 	// a model that thinks still does with the levels the user kept or
 	// none at all; one its source says nothing of thinks as most of the
@@ -5809,7 +5843,7 @@ func resolveInRef(entries []Entry, id string) (p *Provider, model string, own, o
 		// model not listed lands here
 		if p := lookIn(sharedAll(), pid); p != nil {
 			if p.On() && !p.ServesNone() {
-				return p, model, true, true
+				return p, p.askedFor(model), true, true
 			}
 			// it names one of the user's providers, which takes no
 			// request now: that provider's model, served by none. Read

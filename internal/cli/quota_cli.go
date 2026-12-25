@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,6 +13,7 @@ import (
 	"github.com/yetone/magpie/internal/provider"
 	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/termsafe"
+	fmt "github.com/yetone/magpie/internal/termsafe/termfmt"
 )
 
 const quotaUsage = `usage: magpie quota [<provider>…] [--json]
@@ -157,8 +157,9 @@ func quotaCmd(args []string) error {
 		}
 	}
 	// magpie quota is the user asking: read even when allowances are read
-	// only when asked (#1518)
-	ctx, cancel := context.WithTimeout(provider.Asked(context.Background()), 15*time.Second)
+	// only when asked (#1518), and all at once: nothing shows until the last
+	// has answered
+	ctx, cancel := context.WithTimeout(provider.Together(provider.Asked(context.Background())), 15*time.Second)
 	defer cancel()
 	qs := []provider.Quota{}
 	provider.AskClaudeUsage()

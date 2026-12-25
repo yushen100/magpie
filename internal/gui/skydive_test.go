@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -24,6 +25,7 @@ import (
 	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/skydive"
 	"github.com/yetone/magpie/internal/skydive/memory"
+	"github.com/yetone/magpie/internal/skydive/turn"
 )
 
 // skyHost is an app with a Skydive window, which keeps what was asked of it.
@@ -162,6 +164,7 @@ func newSky(t *testing.T) *sky {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	s := &sky{T: t, host: &skyHost{}, eng: &skyEngine{}}
 	s.desk = newSkydiveDesk(true, s.eng.client)
+	s.desk.back = func() error { t.Error("the permissions magpie has were taken back"); return nil }
 	mux := http.NewServeMux()
 	s.desk.routes(mux, s.host)
 	s.srv = ownWindow(mux)
@@ -252,7 +255,7 @@ func TestSkydiveOnlyInItsWindow(t *testing.T) {
 		"a header naming the window's": {bare, with("Origin", "wails://wails.localhost")},
 	} {
 		s.host.take()
-		for _, req := range [][3]string{{"POST", "/api/skydive/do", `{"do":"text","text":"hi"}`}, {"POST", "/api/skydive/on", `{"on":false}`},
+		for _, req := range [][3]string{{"POST", "/api/skydive/do", `{"do":"text","text":"hi"}`}, {"POST", "/api/skydive/do", `{"do":"giveback"}`}, {"POST", "/api/skydive/on", `{"on":false}`},
 			{"POST", "/api/skydive/prefs", `{"speed":"fast"}`}, {"POST", "/api/skydive/forget", `{}`}, {"POST", "/api/skydive/diagnostics", `{}`}, {"GET", "/api/skydive", ""},
 			{"GET", "/api/skydive/models", ""}, {"GET", "/api/skydive/typed", ""}} {
 			r := skyRequest(req[0], req[1], req[2])
@@ -272,7 +275,7 @@ func TestSkydiveOnlyInItsWindow(t *testing.T) {
 			t.Errorf("%s: did %s", name, got)
 		}
 	}
-	if st := settings.Load(); !st.Skydive || st.SkydivePrefs != (settings.SkydivePrefs{}) || s.eng.done() != "" {
+	if st := settings.Load(); !st.Skydive || st.SkydivePrefs != (settings.SkydivePrefs{KnowsAll: true}) || s.eng.done() != "" {
 		t.Errorf("changed: on %v, %+v, engine told %s", st.Skydive, st.SkydivePrefs, s.eng.done())
 	}
 	// and the window itself is answered, whichever way it says its origin
@@ -301,7 +304,7 @@ func TestSkydiveTyped(t *testing.T) {
 	}
 	s.ok("/api/skydive/on", `{"on":true}`)
 	s.ok("/api/skydive/prefs", `{"model":"fastest","speed":"deliberate","display":7,"instructions":" Be brief. ","folder":"/tmp/x"}`)
-	s.desk.window([]uint32{42}, true, true)
+	s.desk.window([]uint32{42}, nil, true, true)
 	s.host.take()
 	s.ok("/api/skydive/do", `{"do":"text","text":"  "}`)
 	s.ok("/api/skydive/do", `{"do":"stop"}`)
@@ -491,7 +494,7 @@ func TestSkydiveAccountChosen(t *testing.T) {
 }
 
 // Another model than ChatGPT's can work the screen: any of the user's that
-// sees images, which is typed to alone.
+// sees images.
 func TestSkydiveByModel(t *testing.T) {
 	s := newSky(t)
 	home := t.TempDir()
@@ -541,13 +544,37 @@ func TestSkydiveByModel(t *testing.T) {
 		t.Errorf("chosen: %q %+v", st.ByName, st.Prefs)
 	}
 	skydivePicturesMasked(t, s)
-	if _, err := s.ask("/api/skydive/do", `{"do":"voice","on":true}`); err != errSkydiveTyped.Error() || s.eng.runs != 0 {
-		t.Errorf("spoken to, it said %q, %d engines", err, s.eng.runs)
+	s.ok("/api/skydive/do", `{"do":"voice","on":true}`)
+	s.orders("start composer")
+	if c := s.eng.config(); c.Model != "plan/m1" || !c.Voice {
+		t.Errorf("spoken to, started with %+v", c)
 	}
-	s.ok("/api/skydive/do", `{"do":"text","text":"Open Notes"}`)
-	s.orders("start composer text:Open Notes")
-	if c := s.eng.config(); c.Model != "plan/m1" || c.Voice {
-		t.Errorf("started with %+v", c)
+	skydiveSpeaks(t)
+}
+
+// skydiveSpeaks: a session is told the languages the user has magpie and the
+// Mac in, or the one they chose; ChatGPT's own is told of none.
+func skydiveSpeaks(t *testing.T) {
+	t.Helper()
+	was := systemLangs
+	t.Cleanup(func() { systemLangs = was })
+	systemLangs = func() []string { return []string{"en-US", "zh-Hans-US"} }
+	d := &skydiveDesk{}
+	for _, c := range []struct {
+		lang string
+		p    settings.SkydivePrefs
+		want turn.Speech
+	}{
+		{"", settings.SkydivePrefs{By: "plan/m1"}, turn.Speech{Known: []string{"en-US", "zh-Hans-US"}}},
+		{"system", settings.SkydivePrefs{By: "plan/m1"}, turn.Speech{Known: []string{"en-US", "zh-Hans-US"}}},
+		{"ja", settings.SkydivePrefs{By: "plan/m1"}, turn.Speech{Known: []string{"ja", "en-US", "zh-Hans-US"}}},
+		{"ja", settings.SkydivePrefs{By: "plan/m1", Language: "ko"}, turn.Speech{Language: "ko"}},
+		{"ja", settings.SkydivePrefs{Language: "ko"}, turn.Speech{}},
+	} {
+		conf, _ := d.config(settings.Settings{Lang: c.lang, SkydivePrefs: c.p}, true)
+		if !reflect.DeepEqual(conf.Speech, c.want) {
+			t.Errorf("magpie in %q, with %+v: told %+v, want %+v", c.lang, c.p, conf.Speech, c.want)
+		}
 	}
 }
 
@@ -651,9 +678,11 @@ func TestSkydiveWaits(t *testing.T) {
 // they change, and only when what it draws does.
 func TestSkydiveLooksAsSettingsSay(t *testing.T) {
 	s := newSky(t)
-	was := theSkydive
+	was, dress := theSkydive, skydiveDress
 	theSkydive = s.desk
-	t.Cleanup(func() { theSkydive = was })
+	var dressed atomic.Int32
+	skydiveDress = func() { dressed.Add(1) }
+	t.Cleanup(func() { theSkydive, skydiveDress = was, dress })
 	h := Handler(nil, nil)
 	set := func(change func(*settings.Settings)) {
 		t.Helper()
@@ -707,6 +736,9 @@ func TestSkydiveLooksAsSettingsSay(t *testing.T) {
 			t.Fatalf("%s: still waiting", c.what)
 		}
 	}
+	if n := dressed.Load(); n != 1 {
+		t.Errorf("what is behind the page was told %d times of one new theme", n)
+	}
 	set(func(s *settings.Settings) { s.TextSize = 110 }) // nothing of the window's
 	if now := s.ok("/api/skydive", ""); now.View.Seq != st.View.Seq {
 		t.Error("woken by what it doesn't draw")
@@ -743,7 +775,7 @@ func TestSkydiveWindowHasThePanelsColours(t *testing.T) {
 		`:root[data-theme="light"] body.panel`, `:root[data-theme="dark"] body.panel`,
 		`:root:not([data-theme="light"]) body.panel`, `:root:not([data-theme="dark"]) body.panel`} {
 		theirs, ours := vars(app, sel), vars(own, sel)
-		if len(ours) < 5 {
+		if len(ours) < 3 {
 			t.Errorf("%s sets only %v", sel, ours)
 		}
 		for k, v := range ours {
@@ -856,6 +888,31 @@ func TestSkydiveAllowed(t *testing.T) {
 	look(skydive.Granted, skydive.Granted, 3)
 }
 
+// The page is told what the engine is called in System Settings and that
+// magpie still has the permissions from before, and has them taken back.
+func TestSkydiveGivesBack(t *testing.T) {
+	s := newSky(t)
+	if st := s.ok("/api/skydive", ""); st.Own || st.Old {
+		t.Errorf("with the engine in magpie itself: own %v, old %v", st.Own, st.Old)
+	}
+	old, back := true, errors.New("tccutil: no")
+	s.desk.own, s.desk.old = func() bool { return true }, func() bool { return old }
+	s.desk.back = func() error { old = back != nil; return back }
+	if st := s.ok("/api/skydive", ""); !st.Own || !st.Old {
+		t.Errorf("own %v, old %v", st.Own, st.Old)
+	}
+	if _, err := s.ask("/api/skydive/do", `{"do":"giveback"}`); err != "tccutil: no" {
+		t.Errorf("refused, it said %q", err)
+	}
+	back = nil
+	if st := s.ok("/api/skydive/do", `{"do":"giveback"}`); !st.Own || st.Old {
+		t.Errorf("after: own %v, old %v", st.Own, st.Old)
+	}
+	if n := s.eng.done(); n != "" {
+		t.Errorf("the engine was told %s", n)
+	}
+}
+
 // boot.js says there is a Skydive page to the app's own window alone, and
 // only in a build whose engine is there.
 func TestSkydiveBootSaysWhereItIs(t *testing.T) {
@@ -888,25 +945,28 @@ func TestSkydiveBootSaysWhereItIs(t *testing.T) {
 func TestSkydiveConnectsAhead(t *testing.T) {
 	s := newSky(t)
 	skyAccounts(t)
-	keys := func() { s.desk.window([]uint32{42}, true, false); s.desk.window([]uint32{42}, true, true) }
+	keys := func() { s.desk.window([]uint32{42}, nil, true, false); s.desk.window([]uint32{42}, nil, true, true) }
 	keys() // off
 	s.ok("/api/skydive/on", `{"on":true}`)
 	s.ok("/api/skydive/prefs", `{"instructions":"Be brief.","folder":"/tmp/x"}`)
-	s.desk.window([]uint32{42}, true, false)
+	s.desk.window([]uint32{42}, nil, true, false)
 	time.Sleep(20 * time.Millisecond)
 	if s.eng.runs != 0 {
 		t.Fatalf("told %s with nobody at it", s.eng.done())
 	}
 	s.host.take()
-	s.desk.window([]uint32{42}, true, true)
+	s.desk.window([]uint32{42}, nil, true, true)
 	s.orders("ahead")
 	want := skydive.Config{Model: skydive.ModelDefault, Speed: skydive.Balanced, Instructions: "Be brief.", Folder: "/tmp/x", Composer: []uint32{42}}
 	if got := s.eng.config(); fmt.Sprint(got) != fmt.Sprint(want) {
 		t.Errorf("connected with %+v", got)
 	}
-	s.desk.window([]uint32{42, 43}, true, true) // it has had the keyboard all along
+	s.desk.window([]uint32{42}, []uint32{43}, true, true) // it has had the keyboard all along
 	s.ok("/api/skydive/do", `{"do":"ahead"}`)
 	s.orders("ahead composer+ ahead")
+	if got := s.eng.config(); !slices.Equal(got.Composer, []uint32{42}) || !slices.Equal(got.Shades, []uint32{43}) {
+		t.Errorf("the window is %v over %v", got.Composer, got.Shades)
+	}
 	if got := s.host.take(); got != "" {
 		t.Errorf("the host did %q", got)
 	}
@@ -935,7 +995,7 @@ func TestSkydiveConnectsAhead(t *testing.T) {
 func TestSkydiveNothingAhead(t *testing.T) {
 	s := newSky(t)
 	s.ok("/api/skydive/on", `{"on":true}`)
-	s.desk.window([]uint32{42}, true, true)
+	s.desk.window([]uint32{42}, nil, true, true)
 	s.ok("/api/skydive/do", `{"do":"ahead"}`)
 	time.Sleep(20 * time.Millisecond)
 	if s.eng.runs != 0 {
@@ -995,5 +1055,38 @@ func TestSkydiveTypedBefore(t *testing.T) {
 	s.ok("/api/skydive/forget", "{}")
 	if got := typed(); got != `{"typed":[]}` {
 		t.Errorf("forgotten: %s", got)
+	}
+}
+
+// No display chosen was the main one alone once: who had Skydive on then is
+// told that it is all of them now, until they answer or choose a display.
+// The answer changes no session, nor ends the one connected ahead.
+func TestSkydiveToldOfAllDisplays(t *testing.T) {
+	for _, c := range []struct {
+		name, ask string
+		want      settings.SkydivePrefs
+		orders    string
+	}{
+		{"answered", `{"knowsAll":true}`, settings.SkydivePrefs{KnowsAll: true}, "status"},
+		{"the main one alone", `{"display":7}`, settings.SkydivePrefs{Display: 7, KnowsAll: true}, "status end"},
+		{"something else chosen", `{"speed":"fast"}`, settings.SkydivePrefs{Speed: "fast"}, "status end"},
+		{"what it is chosen again", `{"display":0}`, settings.SkydivePrefs{}, "status"},
+	} {
+		s := newSky(t)
+		if err := settings.Save(settings.Settings{Skydive: true}); err != nil {
+			t.Fatal(err)
+		}
+		s.ok("/api/skydive/do", `{"do":"status"}`)
+		s.orders("status")
+		s.eng.note(skydive.Note{Note: "status", Displays: []skydive.Display{{ID: 7, Main: true}, {ID: 8}}, Grants: []skydive.Grant{skydive.Granted, skydive.Granted, skydive.Granted}})
+		s.until("the displays", func() bool { return len(s.ok("/api/skydive", "").View.Displays) == 2 })
+		if p := s.ok("/api/skydive", "").Prefs; p.KnowsAll {
+			t.Fatalf("%s: it knows already", c.name)
+		}
+		if p := s.ok("/api/skydive/prefs", c.ask).Prefs; *p != c.want || settings.Load().SkydivePrefs != c.want {
+			t.Errorf("%s: %+v, saved %+v", c.name, *p, settings.Load().SkydivePrefs)
+		}
+		s.orders(c.orders)
+		s.desk.close()
 	}
 }

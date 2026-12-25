@@ -81,6 +81,9 @@ type NPM struct {
 	// package.json's engines.magpie (needsOf): an update or install of it
 	// waits for a magpie that new (tooNew)
 	Needs string `json:"needs,omitempty"`
+	// the ban risk its package.json declares, for the mark on its card
+	// before it is installed
+	BanRisk
 }
 
 // ownIcon is a picture a package.json's magpie.icon gives, as host.js's
@@ -210,6 +213,19 @@ func dropNPM() {
 	if npmSaved {
 		npmCache = nil
 	}
+}
+
+// ForgetInfo lets what npm said go from memory, as dropNPM does once it has
+// gone unused for a while: the app's pages, which ask it, have gone. It says
+// whether there was anything to let go.
+func ForgetInfo() bool {
+	npmMu.Lock()
+	defer npmMu.Unlock()
+	if npmCache == nil || !npmSaved {
+		return false
+	}
+	npmCache = nil
+	return true
 }
 
 // ReloadInfo forgets what npm said, as kept in memory: the next ask reads
@@ -706,6 +722,8 @@ type npmLatest struct {
 		Icon    string          `json:"icon"`
 		Name    string          `json:"name"`
 		Summary json.RawMessage `json:"summary"`
+		// Providers is read apart (banRisk): any shape
+		Providers json.RawMessage `json:"providers"`
 	} `json:"magpie"`
 }
 
@@ -959,6 +977,7 @@ func npmOf(l npmLatest) NPM {
 	info.Publisher = person(l.Author)
 	info.Icon = ownIcon(l.Magpie.Icon)
 	info.Needs = needsOf(engineMagpie(l.Engines))
+	info.BanRisk = banRisk(l.Magpie.Providers)
 	if info.Publisher == "" {
 		info.Publisher = l.NPMUser.Name
 	}
@@ -1596,13 +1615,13 @@ func Upgrade(ctx context.Context, name string) error {
 				settleWaiting()
 			}
 			RestartFor(e.Spec)
-			return err
+			return noAnswer(ctx, e.Spec, err)
 		}
 		if Name(e.Spec) == name && !IsPath(e.Spec) {
 			// the version npm has now, not bun's "latest" (installAt);
 			// npm not answering, bun's as before
 			_, err := add(ctx, name, newestOf(ctx, name))
-			return err
+			return noAnswer(ctx, name, err)
 		}
 	}
 	return fmt.Errorf("no plugin %q", name)

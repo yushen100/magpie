@@ -25,6 +25,7 @@ type box struct {
 	tap          bool
 	over         bool                          // the pointer is over the composer
 	composer     Rect                          // or where that is
+	wide         uint32                        // a window that is wherever the pointer is
 	through      bool                          // it lets the pointer through
 	deaf         bool                          // it never does
 	pressed      int                           // how often the model's pointer got to the composer
@@ -33,6 +34,7 @@ type box struct {
 	letGo        int
 	opening      func(what string) // runs as the capture or the microphone opens
 	asked        func()            // runs as macOS asks for the microphone
+	looked       func()            // runs once, as the displays are asked for
 	asks         int
 	arranged     []Display // the displays, nil for the usual two
 	rate         int       // the bitrate the capture was last started at
@@ -43,6 +45,9 @@ type box struct {
 	frame        Frame
 	beside       []Thumb // with the picture, and with the last one taken closer
 	besideCloser []Thumb
+	reads        bool     // something aloud
+	said         []string // all it was told to
+	mute         error    // it has no voice
 }
 
 // only is the shot of a display that is the only one.
@@ -62,6 +67,12 @@ func (b *box) lock() func() { b.desk.mu.Lock(); return b.desk.mu.Unlock }
 
 func (b *box) Displays() []Display {
 	defer b.lock()()
+	if f := b.looked; f != nil {
+		b.looked = nil
+		b.desk.mu.Unlock()
+		f()
+		b.desk.mu.Lock()
+	}
 	if b.arranged != nil {
 		return slices.Clone(b.arranged)
 	}
@@ -127,13 +138,19 @@ func (b *box) StartMic() error {
 	b.mic = b.micErr == nil
 	return b.micErr
 }
-func (b *box) StopMic()        { defer b.lock()(); b.mic = false }
+func (b *box) StopMic() { defer b.lock()(); b.mic = false }
+func (b *box) Speak(n int, text string) error {
+	defer b.lock()()
+	b.reads, b.said = true, append(b.said, text)
+	return b.mute
+}
+func (b *box) Hush()           { defer b.lock()(); b.reads = false }
 func (b *box) StartTap() error { defer b.lock()(); b.tap = true; return nil }
 func (b *box) StopTap()        { defer b.lock()(); b.tap = false }
 func (b *box) LetGo()          { defer b.lock()(); b.letGo++ }
-func (b *box) Over(x, y float64, _ []uint32) bool {
+func (b *box) Over(x, y float64, ids []uint32) bool {
 	defer b.lock()()
-	return b.over || b.composer.Contains(x, y)
+	return b.over || b.composer.Contains(x, y) || b.wide != 0 && slices.Contains(ids, b.wide)
 }
 func (b *box) Under(x, y float64, ids []uint32) bool {
 	over := b.Over(x, y, ids)
@@ -178,13 +195,20 @@ type wire struct {
 	sent   []map[string]any
 	video  string
 	closed bool
+	audio  string // each packet
 	up     bool   // answered
 	ending func() // runs as it is closed
+	made   func() // runs as its offer is made
 }
 
-func (w *wire) Offer(context.Context) (string, error) { return "v=0 offer", nil }
+func (w *wire) Offer(context.Context) (string, error) {
+	if w.made != nil {
+		w.made()
+	}
+	return "v=0 offer", nil
+}
 func (w *wire) Answer(sdp string) error {
-	if sdp != "v=0 answer" {
+	if !strings.HasPrefix(sdp, "v=0 answer") {
 		return fmt.Errorf("answered with %q", sdp)
 	}
 	w.on.Keyframe() // connected, as far as the engine sees
@@ -210,7 +234,8 @@ func (w *wire) Video(b []byte, _ time.Time) bool {
 	w.video += string(b)
 	return true
 }
-func (w *wire) Audio([]byte, time.Time) {}
+func (w *wire) Audio(b []byte, _ time.Time) { w.mu.Lock(); defer w.mu.Unlock(); w.audio += string(b) }
+func (w *wire) heard() string               { w.mu.Lock(); defer w.mu.Unlock(); return w.audio }
 func (w *wire) Close() {
 	w.mu.Lock()
 	w.closed = true
@@ -717,6 +742,30 @@ func TestComposerIsNoTakeover(t *testing.T) {
 			t.Errorf("%s while a follow-up is typed: %s, %d held", raw, got, p.box.held())
 		}
 	}
+}
+
+// The composer's shadow is left out of the model's picture as it is, but the
+// pointer goes through it: beside the composer the user is in another app.
+func TestComposersShadow(t *testing.T) {
+	p := started(t, Config{Speed: Fast, Composer: []uint32{9}, Shades: []uint32{10}})
+	hides := func(want ...uint32) {
+		t.Helper()
+		defer p.box.lock()()
+		if !slices.Equal(p.box.hidden, want) {
+			t.Errorf("%v left out, not %v", p.box.hidden, want)
+		}
+	}
+	hides(9, 10)
+	p.Do(Order{Do: "composer", IDs: []uint32{9}, Shades: []uint32{11}})
+	hides(9, 11)
+	p.Do(Order{Do: "composer", On: true}) // only that it has the keyboard
+	p.Do(Order{Do: "composer"})
+	hides(9, 11)
+	p.Do(Order{Do: "text", Text: "Open Notes"})
+	p.state(Working)
+	p.box.wide = 11
+	p.Input(UserInput{Kind: UserClicked})
+	p.state(Yielding)
 }
 
 // The composer is over the other apps and not in the model's picture: what the

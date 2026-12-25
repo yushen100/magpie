@@ -782,8 +782,8 @@ func Add(ctx context.Context, spec string) (Entry, error) {
 	if err := RefuseWithdrawn(ctx, spec); err != nil {
 		return Entry{}, err
 	}
-	e, err := add(ctx, spec, "")
-	return e, userLeftOut(typed, err)
+	e, err := add(withTyped(ctx, typed), spec, "")
+	return e, userLeftOut(typed, noAnswer(ctx, spec, err))
 }
 
 // AddExact is Add of a spec that is a package's own (another computer's
@@ -791,7 +791,7 @@ func Add(ctx context.Context, spec string) (Entry, error) {
 // part a magpie before #8194 kept is left out, a password with it.
 func AddExact(ctx context.Context, spec string) (Entry, error) {
 	e, err := add(ctx, WithoutUser(strings.TrimSpace(spec)), "")
-	return e, userLeftOut(spec, err)
+	return e, userLeftOut(spec, noAnswer(ctx, spec, err))
 }
 
 // add is Add, an npm package installed at the version given when there is
@@ -830,6 +830,9 @@ func add(ctx context.Context, spec, version string) (Entry, error) {
 	was := map[string]string{}
 	for _, x := range before.Plugins {
 		was[x.Spec] = Name(x.Spec)
+	}
+	if err := notHere(ctx, Name(spec)); err != nil {
+		return Entry{}, err
 	}
 	if IsPath(spec) {
 		t := Target(spec)
@@ -956,7 +959,8 @@ var indexFiles = []string{"index.ts", "index.tsx", "index.js", "index.mjs", "ind
 // or nil: a package that names no file to import (main, exports), has no
 // index file, and is neither pi's nor a middleware — a command alone
 // (bin), an MCP server like magpie-x-search, is installed fine and then
-// never loads (#1327).
+// never loads (#1327). One whose main is only the command itself, npm's
+// orca, is no plugin either (commandAlone).
 func notPlugin(target string) error {
 	st, err := statAt(target, target)
 	if err != nil || !st.IsDir() || IsPi(target) {
@@ -982,12 +986,10 @@ func notPlugin(target string) error {
 		Main    string          `json:"main"`
 		Exports json.RawMessage `json:"exports"`
 		Bin     json.RawMessage `json:"bin"`
+		Module  string          `json:"module"`
 	}
 	b, err := readAt(target, filepath.Join(target, "package.json"))
 	if err != nil || json.Unmarshal(b, &pkg) != nil {
-		return nil
-	}
-	if hasHostEntry(pkg.Main, pkg.Exports) {
 		return nil
 	}
 	for _, f := range indexFiles {
@@ -999,11 +1001,44 @@ func notPlugin(target string) error {
 	if name == "" {
 		name = filepath.Base(target)
 	}
+	if hasHostEntry(pkg.Main, pkg.Exports) {
+		if len(pkg.Bin) > 0 && string(pkg.Bin) != "null" && len(pkg.Exports) == 0 && pkg.Module == "" && commandAlone(target, b, pkg.Main) {
+			return fmt.Errorf("%s isn't an OpenCode or magpie plugin: it is a command (bin), and the file it names as main exports nothing. If it is an MCP server, add it under Library › MCP servers instead", name)
+		}
+		return nil
+	}
 	why := fmt.Sprintf("%s isn't an OpenCode or magpie plugin: its package names no file to load (no main or exports in package.json, no index file)", name)
 	if len(pkg.Bin) > 0 && string(pkg.Bin) != "null" {
 		why += ", only a command (bin). If it is an MCP server, add it under Library › MCP servers instead"
 	}
 	return errors.New(why)
+}
+
+// exporting is what a file that exports anything has, however it is
+// written or bundled, in any of the module systems. A "this" before a
+// word is a comment's.
+var exporting = lazyre.New(`\b(exports|module|define|globalThis|eval|Function)\b|\bthis(\s*[^\s\w]|\s+(instanceof|in|as)\b|\s*$)|\bexport\s*[*{/]|\bexport\s+(default|const|let|var|function|async|class|enum|abstract|namespace|import)\b`)
+
+// commandAlone is whether the package at target, pkg its package.json, is
+// surely a command and no plugin: its package.json never speaks of
+// OpenCode or magpie, and the file main names, read whole, has nothing
+// that could export a plugin. Anything short of that is left to the host,
+// which stops a plugin that ends the process by itself (refuse in
+// host.js).
+func commandAlone(target string, pkg []byte, main string) bool {
+	p := bytes.ToLower(pkg)
+	for _, w := range []string{"opencode", "oc-plugin", "magpie"} {
+		if bytes.Contains(p, []byte(w)) {
+			return false
+		}
+	}
+	f := filepath.Join(target, filepath.FromSlash(strings.TrimSpace(main)))
+	st, err := statAt(target, f)
+	if err != nil || !st.Mode().IsRegular() || st.Size() > 1<<20 {
+		return false
+	}
+	b, err := readAt(target, f)
+	return err == nil && len(bytes.TrimSpace(b)) > 0 && !exporting.Match(b)
 }
 
 // Update installs npm's newest version (asked now, installAt) of each npm
@@ -1015,54 +1050,88 @@ func notPlugin(target string) error {
 // pinned one already at npm's newest stays as its spec says. One turned
 // off is left at its version and not counted in the progress, as the
 // hourly update leaves it (swang20201 on X); Upgrade still updates it.
+//
+// updatesAtOnce are updated at a time, so one whose registry says nothing
+// has the others go on beside it. When that many hear nothing from a host,
+// it isn't asked for the rest.
 func Update(ctx context.Context) error {
-	var errs []error
 	es := slices.DeleteFunc(Load().Plugins, func(e Entry) bool { return e.Off })
 	defer setUpdating(0, 0)
+	setUpdating(0, len(es))
+	ctx = withQuietHosts(ctx, updatesAtOnce)
+	errs := make([]error, len(es))
+	var wg sync.WaitGroup
+	turns := make(chan struct{}, updatesAtOnce)
+	var ssh sync.Mutex
 	for i, e := range es {
-		setUpdating(i, len(es))
-		if !IsPath(e.Spec) {
-			v := ""
-			if !IsGit(e.Spec) {
-				v = newestOf(ctx, Name(e.Spec))
+		turns <- struct{}{}
+		wg.Go(func() {
+			defer func() {
+				<-turns
+				oneUpdated()
+			}()
+			if IsPath(e.Spec) {
+				return
 			}
-			var err error
-			switch {
-			case v != "" && tooNew(Name(e.Spec), v) != "":
-				// npm's newest needs a newer magpie: the one installed
-				// stays, as the hourly update leaves it
-				log.Printf("the plugin %s stays at %s: %v", Name(e.Spec), Installed(e.Spec), refuseTooNew(Name(e.Spec), v))
-			case v != "" && Pinned(e.Spec):
-				if update.Newer(v, Installed(e.Spec)) {
-					_, err = add(ctx, Name(e.Spec), v)
-				} else {
-					err = reinstall(ctx, e.Spec)
-				}
-			case v != "":
-				err = installAt(ctx, Name(e.Spec), v)
-			default:
-				// a git one, or npm not answering: as its spec says
-				err = reinstall(ctx, e.Spec)
+			if overSSH(e.Spec) {
+				// ssh may ask for a key's passphrase in the terminal, one
+				// question at a time
+				ssh.Lock()
+				defer ssh.Unlock()
 			}
-			if err != nil {
-				errs = append(errs, fmt.Errorf("%s: %w", e.Spec, err))
-				continue
-			}
-		}
-		if err := ensurePi(ctx, Target(e.Spec)); err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", e.Spec, err))
+			errs[i] = noAnswer(ctx, e.Spec, updateOne(ctx, e.Spec))
+		})
+	}
+	wg.Wait()
+	// pi, which is one for all of them, after the plugins, and once when it
+	// can't be had
+	var noPi error
+	for i, e := range es {
+		if errs[i] == nil && noPi == nil {
+			noPi = ensurePi(ctx, Target(e.Spec))
+			errs[i] = noPi
 		}
 	}
-	setUpdating(len(es), len(es))
 	settleWaiting()
 	Restart()
-	return errors.Join(errs...)
+	return joinUpdates(es, errs)
 }
+
+// updatesAtOnce is how many plugins Update has bun fetch at a time.
+const updatesAtOnce = 4
+
+// updateOne is Update for one plugin, its spec not a path. Tests stub it.
+var updateOne = func(ctx context.Context, spec string) error {
+	name, v := Name(spec), ""
+	if !IsGit(spec) {
+		v = newestOf(ctx, name)
+	}
+	switch {
+	case v != "" && tooNew(name, v) != "":
+		// npm's newest needs a newer magpie: the one installed stays, as
+		// the hourly update leaves it
+		log.Printf("the plugin %s stays at %s: %v", name, Installed(spec), refuseTooNew(name, v))
+		return nil
+	case v != "" && Pinned(spec):
+		if !update.Newer(v, Installed(spec)) {
+			return reinstall(ctx, spec)
+		}
+		_, err := add(ctx, name, v)
+		return err
+	case v != "":
+		return installAt(ctx, name, v)
+	}
+	// a git one, or npm not answering: as its spec says
+	return reinstall(ctx, spec)
+}
+
+// overSSH is whether a git spec's repository is reached with ssh.
+func overSSH(spec string) bool { return strings.HasPrefix(spec, "git+ssh://") }
 
 // updating is how far the Update running now has gone, in plugins: done
 // of total, 0 of 0 while none runs. The page's Update all fills its
-// banner's bottom edge with it (chen on Discord: nine plugins updating
-// one after another, and nothing but "Updating…" to go on).
+// banner's bottom edge with it (chen on Discord: nine plugins updating,
+// and nothing but "Updating…" to go on).
 var updating struct {
 	sync.Mutex
 	done, total int
@@ -1071,6 +1140,13 @@ var updating struct {
 func setUpdating(done, total int) {
 	updating.Lock()
 	updating.done, updating.total = done, total
+	updating.Unlock()
+}
+
+// oneUpdated counts one plugin more as done.
+func oneUpdated() {
+	updating.Lock()
+	updating.done++
 	updating.Unlock()
 }
 

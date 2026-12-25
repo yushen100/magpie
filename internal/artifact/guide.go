@@ -23,7 +23,8 @@ Who views it: a page opens on this computer, from magpie, and its viewer is its 
 
 Values from db, a model's answer or a file are never markup: set them with textContent, or escape & < > " ' before they join HTML.
 
-Offline bundled libraries (served from magpie, no internet required): /a/_libs/react.js (React 18), /a/_libs/react-dom.js (ReactDOM 18), /a/_libs/jsx.js (Sucrase JSX/TSX/TypeScript compiler + auto-runner for <script type="text/tsx|text/jsx|text/babel"> + LucideReact proxy), /a/_libs/tailwind.js (Twind Tailwind v3 live utility CSS), /a/_libs/lucide.js (Lucide icons), /a/_libs/recharts.js (Recharts 2.15 + PropTypes), /a/_libs/papaparse.js (PapaParse CSV), /a/_libs/lodash.js (Lodash 4.17), /a/_libs/d3.js (D3 v7), /a/_libs/three.js (Three.js r170), /a/_libs/katex.js + /a/_libs/katex.css (KaTeX math), /a/_libs/chart.js (Chart.js 4.5), /a/_libs/grid.js + /a/_libs/grid.css (Grid.js 5), /a/_libs/mermaid.js (Mermaid 11), /a/_libs/marked.js (Marked 15; raw HTML comes out as text), /a/_libs/fonts.css (Inter/DM Sans/Space Grotesk), plus /a/_libs/importmap.json, /a/_libs/esm-*.mjs (standard ES module shims), and /a/_libs/manifest.json. Supporting .jsx/.tsx/.ts files are transparently compiled to JS on serve, and publish_artifact accepts standalone .jsx/.tsx file_path components directly.
+Offline bundled libraries (served from magpie, no internet required): /a/_libs/react.js (React 18), /a/_libs/react-dom.js (ReactDOM 18), /a/_libs/jsx.js (Sucrase JSX/TSX/TypeScript compiler + auto-runner for <script type="text/tsx|text/jsx|text/babel"> + LucideReact proxy), /a/_libs/tailwind.js (Twind Tailwind v3 live utility CSS), /a/_libs/lucide.js (Lucide icons), /a/_libs/recharts.js (Recharts 2.15 + PropTypes), /a/_libs/papaparse.js (PapaParse CSV), /a/_libs/lodash.js (Lodash 4.17), /a/_libs/d3.js (D3 v7), /a/_libs/three-188.js (Three.js r188), /a/_libs/katex.js + /a/_libs/katex.css (KaTeX math), /a/_libs/chart.js (Chart.js 4.5), /a/_libs/grid.js + /a/_libs/grid.css (Grid.js 5), /a/_libs/mermaid.js (Mermaid 11), /a/_libs/pele.js (Pele 1.13; also draws Mermaid text: pele.render(text).svg), /a/_libs/marked.js (Marked 15; raw HTML comes out as text), /a/_libs/fonts.css (Inter/DM Sans/Space Grotesk), plus /a/_libs/importmap-three-188.json (an import map with every library), /a/_libs/esm-*.mjs (standard ES module shims), and /a/_libs/manifest.json. Supporting .jsx/.tsx/.ts files are transparently compiled to JS on serve, and publish_artifact accepts standalone .jsx/.tsx file_path components directly.
+Three.js: r188 differs from r170 in that MultiplyBlending and SubtractiveBlending need premultipliedAlpha: true on the material, and a LightProbe lights nothing (use a HemisphereLight or scene.environment). A page made with r170 has it at /a/_libs/three.js and /a/_libs/esm-three.mjs, and keeps it until you change that address to three-188.js or esm-three-188.mjs; a .jsx/.tsx component does when it has the comment // /a/_libs/three-188.js.
 `
 
 var guideCaps = []struct{ name, text string }{
@@ -202,16 +203,17 @@ Declare {"reads": {"sources": {"inventory": "<artifact-id-or-url>"}}} (or {"alia
   const qs = await inv.collection("items").where("active", "==", true).orderBy("name").limit(50).get()
   const off = inv.collection("items").onSnapshot((qs) => render(qs.docs), (err) => show(err))
 Read-only: no set/update/delete/add. Codes: invalid_argument, not_granted, unavailable.`},
-	{"embed", `embed: embed pinned components or other local artifacts inside the page via <artifact-embed src="..."> or embed.render(el, target).
+	{"embed", `embed: embed pinned components or other local artifacts inside the page via <artifact-embed src="...">, embed.render(el, target), or embed.picture(el, linkOrId).
 Declare {"embed": {}} (or {"embed": {"frames": true, "pins": [{"uuid": "...", "path": "_dep/0/"}]}}).
   const embed = await claude.use("embed")
   await embed.list()                          // pinned components
-  const h = await embed.render(el, {slug: "<id-or-url>"})   // {status, onStatus, onMessage, update, remove, chip, zooms}
+  const h = await embed.render(el, {slug: "<id-or-url>"})   // {status, onStatus, onMessage, onKey, takes, chip, zooms, update, remove}
+  const pic = await embed.picture(el, "<id-or-url>")        // lazy inert preview snapshot ({remove})
   // Declarative custom element: <artifact-embed src="<id-or-url>"></artifact-embed> (dispatches "claude:embed" with detail.state: loading|ready|error|unresolved)`},
 	{"ui", `ui: native viewer controls and custom elements (<claude-share>, <claude-comment>, <claude-people>, <claude-header>, <claude-composer>) bridged to the viewer shell.
 Declare {"ui": {}} (add {"composer": true} for <claude-composer>).
   const ui = await claude.use("ui")
-  const ctl = await ui.comment({at: btn, change: (s) => ...})   // {set({open, menu, list}), release()}
+  const ctl = await ui.comment({at: btn, change: (s) => ...})   // {set({open, menu, list, avoid}), release()}
   await ui.share({at: btn, change: (s) => ...})
   await ui.people({at: btn, change: (s) => ...})
   await ui.composer({in: host, grows: "up", change: (s) => ...})`},
