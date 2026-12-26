@@ -11,6 +11,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"hash/fnv"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -307,6 +309,13 @@ var compactedLeads = []string{
 // of them (a tool's results may follow). The user's words are read only
 // after a summary found.
 func compactedAt(req *Request) (found, alone bool) {
+	text, alone := summaryAt(req)
+	return text != "", alone
+}
+
+// summaryAt is the text of the last compaction's summary req holds, ""
+// for none, and whether the user said nothing after it (compactedAt).
+func summaryAt(req *Request) (text string, alone bool) {
 	for i := len(req.Messages) - 1; i >= 0; i-- {
 		m := req.Messages[i]
 		if m.Role != "user" {
@@ -314,12 +323,34 @@ func compactedAt(req *Request) (found, alone bool) {
 		}
 		for j := len(m.Parts) - 1; j >= 0; j-- {
 			if p := m.Parts[j]; p.Kind == Text && slices.ContainsFunc(compactedLeads, func(lead string) bool { return strings.HasPrefix(strings.TrimSpace(p.Text), lead) }) {
-				return true, !saidAfter(req, i, j)
+				return p.Text, !saidAfter(req, i, j)
 			}
 		}
 	}
-	return false, false
+	return "", false
 }
+
+// summedOf is which compaction req goes on from: a digest of the opening
+// of its last summary, never 0 or notSummed, and 0 for none.
+func summedOf(req *Request) uint64 {
+	text, _ := summaryAt(req)
+	if text == "" {
+		return 0
+	}
+	h := fnv.New64a()
+	text = strings.TrimSpace(text)
+	io.WriteString(h, text[:min(len(text), summedMost)])
+	return max(h.Sum64(), notSummed+1)
+}
+
+const (
+	// notSummed is summedOf of a conversation answered with no summary in
+	// it, where 0 is one not known (a stick kept before this was).
+	notSummed = 1
+	// summedMost is how much of a summary summedOf reads: an agent may put
+	// more after it in the same text later on.
+	summedMost = 8 << 10
+)
 
 // saidAfter is whether the user said anything, or sent an image or a
 // file, after part j of message i.
@@ -1481,19 +1512,21 @@ func keepsEffort(tr turnRule, pick string, tokens int, now time.Time) bool {
 // members as the group's do, keeping what they decided for the turn by
 // their own key (at, the group's, and the group's way down), asking ask
 // of the message as the group's own rules do. It gives what each decided
-// and their keys.
-func (s *Server) nestedRules(at string, req *Request, agent string, ask classifier, ms []provider.Member, cands []candidate, pl planned, aff *Affinity, picked string, seen bool) ([]NestedRule, []string, []candidate, planned) {
+// and their keys. A group's Stays goes before its rules, as the group's
+// own does (stays). req is nil where no group has any rules.
+func (s *Server) nestedRules(stays *nestedStays, at string, req *Request, agent string, ask classifier, ms []provider.Member, cands []candidate, pl planned, aff *Affinity, picked string, seen bool) ([]NestedRule, []string, []candidate, planned) {
 	var out []NestedRule
 	var keys []string
 	for depth := 0; ; depth++ { // as deep as the one going first is
-		i := slices.IndexFunc(ms, func(m provider.Member) bool { return ofMember(cands[0], m) })
+		i := slices.IndexFunc(ms, func(m provider.Member) bool { return len(cands) > 0 && ofMember(cands[0], m) })
 		if i < 0 || len(ms[i].Via) <= depth {
 			break
 		}
 		lead := ms[i]
 		sub := lead.Via[depth]
 		at += ">" + sub.ID
-		if !sub.Ruled() {
+		cands, pl = stays.keep(sub, reached(ms, lead.Path[:depth+1]), cands, pl, aff)
+		if req == nil || !sub.Ruled() {
 			continue
 		}
 		var subMs []provider.Member
@@ -1515,7 +1548,7 @@ func (s *Server) nestedRules(at string, req *Request, agent string, ask classifi
 		if h == nil || h.Use == "" {
 			continue
 		}
-		cands, pl = ruleOver(h, subMs, cands, pl, aff, lead.Groups()[:depth+1])
+		cands, pl = ruleOver(h, subMs, cands, pl, aff, lead.Via[:depth+1])
 		if led := ruleLed(h, subMs, cands); strings.HasPrefix(led, provider.GroupPrefix) {
 			// further down, the way the group it chose has its models
 			ms = homed(ms, append(slices.Clone(lead.Path[:depth+1]), led))
@@ -1646,13 +1679,14 @@ func ruleOrder(hit *RuleHit, ms []provider.Member) []provider.Member {
 }
 
 // ruleFirst puts first the keys or accounts of the members in ms that
-// aren't resting, a member's before the next's and each's in the order
-// they had; everyone else follows as they were, to fail over to. own is
-// how many of ms are the rule's own members, ahead of the rules after
-// it's. lead is the one in ms whose goes first, -1 when none is ready.
+// aren't resting nor signed out (signed_out.go), a member's before the
+// next's and each's in the order they had; everyone else follows as they
+// were, to fail over to. own is how many of ms are the rule's own members,
+// ahead of the rules after it's. lead is the one in ms whose goes first, -1
+// when none is ready.
 func ruleFirst(ms []provider.Member, cs []candidate, pl planned, own int, home map[int]bool) (out []candidate, _ planned, lead int) {
 	rank := func(i int) int {
-		if pl.order[i].Rest != nil {
+		if pl.order[i].Rest != nil || pl.order[i].SignedOut {
 			return -1
 		}
 		at := slices.IndexFunc(ms, func(m provider.Member) bool { return ofMember(cs[i], m) })
@@ -1711,8 +1745,8 @@ func ruleFirst(ms []provider.Member, cs []candidate, pl planned, own int, home m
 // going outside it. One kept outside it, which took over when it failed,
 // isn't held there: the turn goes back to the rule's member once one of it
 // is ready again, its rest over.
-func ruleOver(hit *RuleHit, ms []provider.Member, cs []candidate, pl planned, aff *Affinity, via []string) (out []candidate, plan planned) {
-	defer func() { homeCands(out, ruleMembers(hit, ms), plan.order, via) }()
+func ruleOver(hit *RuleHit, ms []provider.Member, cs []candidate, pl planned, aff *Affinity, above []provider.Group) (out []candidate, plan planned) {
+	defer func() { homeCands(out, ruleMembers(hit, ms), plan.order, above) }()
 	if hit.UseEffort != "" {
 		hit.members = ruleMembers(hit, ms)
 	}
@@ -1735,7 +1769,7 @@ func ruleOver(hit *RuleHit, ms []provider.Member, cs []candidate, pl planned, af
 		}
 		best := -1
 		for i := range cs {
-			if p := place(i); p >= 0 && pl.order[i].Rest == nil && (best < 0 || p < best) {
+			if p := place(i); p >= 0 && pl.order[i].Rest == nil && !pl.order[i].SignedOut && (best < 0 || p < best) {
 				best = p
 			}
 		}
@@ -1814,17 +1848,24 @@ func ruleEffort(c candidate, hit *RuleHit, nested []NestedRule, ms []provider.Me
 }
 
 // homeCands sends the keys or accounts of the rule's members as the
-// member the rule names has them: fast, and its first token's wait, where
-// a group ahead of it has the same model too (#2361), with the trace
-// following that place and the full parent path for a nested group's rule.
+// member the rule names has them: fast, its first token's wait and how long
+// it is waited out, where a group ahead of it has the same model too
+// (#2361), with the trace following that place. above are the groups the
+// rule's own group is reached through, itself last, none for the group
+// asked for: a nested group's rule has its members from that group down
+// (Member.Below), so what they set of the two waits is above's when no
+// group further in sets its own (Pluviophile on Discord).
 // A trace row is written only where order has one for the candidate: a
 // plan shorter than cs (none made) leaves the candidates homed, untraced.
-func homeCands(cs []candidate, ms []provider.Member, order []Weighed, via []string) {
+func homeCands(cs []candidate, ms []provider.Member, order []Weighed, above []provider.Group) {
 	for i := range cs {
 		if j := slices.IndexFunc(ms, func(m provider.Member) bool { return ofMember(cs[i], m) }); j >= 0 {
-			cs[i].fast, cs[i].ultra, cs[i].firstToken = ms[j].Fast, ms[j].Ultra, innerFirstToken(ms[j])
+			m := ms[j]
+			m.Via = slices.Concat(above, m.Via)
+			cs[i].fast, cs[i].ultra = m.Fast, m.Ultra
+			cs[i].firstToken, cs[i].patience = innerFirstToken(m), innerPatience(m)
 			if i < len(order) {
-				order[i].Via = append(slices.Clone(via), ms[j].Groups()...)
+				order[i].Via = m.Groups()
 			}
 		}
 	}

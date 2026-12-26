@@ -245,6 +245,9 @@ type heatOld struct {
 type heatSum struct {
 	n          int
 	at, tokens int64
+	// young is how many are of a chunk with a thread made since
+	// (youngThread): a settled key names every thread then
+	young int
 }
 
 // heatBefore is the sum of the recent chunks' rows before cut: a recent
@@ -253,7 +256,8 @@ type heatSum struct {
 // pairing of every chunk counted. A named chunk's sum is kept by its
 // serial and the cut: the heatmap, the page and Codex's effort each asked
 // it of every recent chunk, unpacked whole, on each read, ~120 MB of a
-// start's first 18s's allocations on a year's history (#2278).
+// start's first 18s's allocations on a year's history (#2278). It is the
+// first to open them, so what else asks for a session file's rows asks here.
 func heatBefore(cut time.Time, recent [3][]*rowChunk) heatSum {
 	derivedUsed()
 	priceStubs(recent[0])
@@ -262,7 +266,11 @@ func heatBefore(cut time.Time, recent [3][]*rowChunk) heatSum {
 	turn := heatBefores.turn
 	var s heatSum
 	var open []*rowChunk
-	for _, set := range recent {
+	var locals [2]int // where in open the local chunks start and end
+	for n, set := range recent {
+		if n > 0 {
+			locals[n-1] = len(open)
+		}
 		for _, c := range set {
 			if k := c.serial; k != 0 {
 				if kept, ok := heatBefores.by[k]; ok && kept.cut.Equal(cut) {
@@ -279,7 +287,9 @@ func heatBefore(cut time.Time, recent [3][]*rowChunk) heatSum {
 	rows := lentRows()
 	defer rows.release()
 	made := map[uint64]heatSum{}
-	for _, c := range open {
+	settled := settledBefore(time.Now())
+	from := youngFrom(cut)
+	for n, c := range open {
 		if heatBeforeOpening != nil {
 			heatBeforeOpening(c)
 		}
@@ -294,9 +304,15 @@ func heatBefore(cut time.Time, recent [3][]*rowChunk) heatSum {
 				}
 			}
 		}
+		if c.youngActor(from) {
+			part.young = part.n
+		}
 		s.plus(part)
 		if c.serial != 0 {
 			made[c.serial] = part
+		}
+		if n >= locals[0] && n < locals[1] {
+			askWhileOpen(c, &rows, settled)
 		}
 	}
 	heatBefores.Lock()
@@ -319,6 +335,7 @@ func (s *heatSum) plus(o heatSum) {
 	s.n += o.n
 	s.at += o.at
 	s.tokens += o.tokens
+	s.young += o.young
 }
 
 // heatBeforeOf is a chunk's rows before cut, kept as hintsOf keeps a

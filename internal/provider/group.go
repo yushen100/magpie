@@ -2825,8 +2825,20 @@ func (e Entry) Quiet() bool {
 	return e.Reasonless || !e.Reasoning && len(e.Efforts) == 0 && !levelsUnknown(e)
 }
 
-// NoteLongest is how many characters a group's note keeps.
-const NoteLongest = 200
+// NoteLongest is how many characters a group's note keeps: as many as a
+// share's description, which the note is on the other computers
+// (groupshare.Worded; site/groups.js MAX_DESCRIPTION).
+const NoteLongest = 300
+
+// ReadNote is CleanNote of a note just typed, one too long an error: none
+// is cut with nothing said.
+func ReadNote(s string) (string, error) {
+	n := CleanNote(s)
+	if long := utf8.RuneCountInString(strings.Join(strings.Fields(s), " ")); long > NoteLongest {
+		return n, fmt.Errorf("a note is at most %d characters, this one is %d", NoteLongest, long)
+	}
+	return n, nil
+}
 
 // CleanNote is a group's note as stored: one line, its spaces and line
 // breaks run together, at most NoteLongest characters.
@@ -3024,9 +3036,13 @@ func cleanGroup(g Group, f file, whole bool) (Group, error) {
 	// models named go in the order the caller names them, so one added
 	// to a group as read (models+=, the TUI) goes after those named
 	before := g.Placed
-	if len(before) == 0 && !whole {
+	var placedWas []string
+	if !whole {
 		if i := slices.IndexFunc(f.Groups, func(x Group) bool { return x.ID == g.ID }); i >= 0 {
-			before = f.Groups[i].Placed
+			placedWas = f.Groups[i].Placed
+		}
+		if len(before) == 0 {
+			before = placedWas
 		}
 	}
 	key := func(m string) string {
@@ -3036,12 +3052,26 @@ func cleanGroup(g Group, f file, whole bool) (Group, error) {
 		}
 		return cleanMember(entries, id)
 	}
-	if g.Placed = placedOver(g.Members, mapEach(before, key), mapEach(members, key)); g.Placed != nil {
+	away := func(id string) bool {
+		pid, _, _ := strings.Cut(id, "/")
+		return !slices.Contains(g.Members, id) && g.away(entries, id) &&
+			!slices.ContainsFunc(entries, func(e Entry) bool { return strings.HasPrefix(e.ID, pid+"/") })
+	}
+	places := mapEach(before, key)
+	g.Placed = placedOver(g.Members, places, mapEach(members, key))
+	// a pattern's model whose provider isn't here keeps its place (one its
+	// vendor dropped from the list doesn't): the caller's, or the one
+	// stored when the caller sends only the members here (the Routing
+	// page's editor)
+	if !slices.ContainsFunc(places, away) {
+		places = mapEach(placedWas, key)
+	}
+	if g.Placed = placedAway(g.Placed, g.Members, places, away); g.Placed != nil {
 		own = slices.DeleteFunc(slices.Clone(g.Placed), func(m string) bool { return !slices.Contains(own, m) })
 	}
 	var off []string
 	for _, m := range cleanList(g.Off) {
-		if m = cleanMember(entries, m); slices.Contains(g.Members, m) && !slices.Contains(off, m) {
+		if m = cleanMember(entries, m); g.holds(entries, m) && !slices.Contains(off, m) {
 			off = append(off, m)
 		}
 	}
@@ -3089,7 +3119,7 @@ func cleanGroup(g Group, f file, whole bool) (Group, error) {
 	if g.Accounts, err = cleanGroupAccounts(g.Accounts, was); err != nil {
 		return Group{}, err
 	}
-	if g.Routing != Manual && len(g.Members) > 0 && len(g.Off) == len(g.Members) {
+	if g.Routing != Manual && len(g.Members) > 0 && !slices.ContainsFunc(g.Members, func(m string) bool { return !slices.Contains(g.Off, m) }) {
 		return Group{}, fmt.Errorf("every model in %s is switched off: switch one on, or it has nothing to send to", g.Name)
 	}
 	for i := range g.Rules {
@@ -3115,7 +3145,7 @@ func cleanGroup(g Group, f file, whole bool) (Group, error) {
 	if g.Pick = strings.TrimPrefix(strings.TrimSpace(g.Pick), "magpie/"); g.Pick != "" {
 		g.Pick = cleanMember(entries, g.Pick)
 	}
-	if !slices.Contains(g.Members, g.Pick) {
+	if !g.holds(entries, g.Pick) {
 		g.Pick = "" // taken out of the group: its first, when manual
 	}
 	if g.Routing == Manual && g.Pick == "" && len(g.Members) > 0 {
@@ -3124,10 +3154,16 @@ func cleanGroup(g Group, f file, whole bool) (Group, error) {
 	if g.Review = strings.TrimPrefix(strings.TrimSpace(g.Review), "magpie/"); g.Review != "" {
 		g.Review = cleanMember(entries, g.Review)
 	}
-	if !slices.Contains(g.Members, g.Review) || len(g.Members) < 2 {
+	if !g.holds(entries, g.Review) || len(g.Members) < 2 && len(g.Match) == 0 {
 		g.Review = "" // taken out of the group, or nobody left for it to review
 	}
-	rules, err := cleanRules(g.Rules, g.Members)
+	// a rule may send to a model of its patterns' that is away: requests
+	// pass it over until it is here
+	sends := slices.Clone(g.Members)
+	for _, r := range g.Rules {
+		sends = append(sends, slices.DeleteFunc(r.Uses(), func(u string) bool { return !away(u) })...)
+	}
+	rules, err := cleanRules(g.Rules, sends)
 	if err != nil {
 		return Group{}, err
 	}
@@ -3361,8 +3397,17 @@ func memberGroupsIn(entries []Entry) map[string][]string {
 
 // DeleteGroup removes a group of the user's; one magpie found is hidden,
 // to come back with ShowGroup. A group another has in it, or classifies
-// with, stays until it is taken out of that one.
+// with, stays until it is taken out of that one, and one a job is on until
+// that has another model (GroupInUse). The agents on it are moved by
+// agent.DeleteGroup, which every surface removes a group with.
 func DeleteGroup(id string) error {
+	if err := groupsInUse([]string{id}); err != nil {
+		return err
+	}
+	return deleteGroup(id)
+}
+
+func deleteGroup(id string) error {
 	f, err := read()
 	if err != nil {
 		return err
@@ -3408,6 +3453,18 @@ func DeleteGroup(id string) error {
 // taken as the one that was shared or imported (#7883).
 var GroupsGone func(ids []string)
 
+// GroupRenamed, when set, is told a group of the user's goes by another id
+// now, once that is stored: renamed here (RenameGroup), or on another
+// computer and taken in by a sync. groupshare sets it, so the link the
+// group is shared at goes with it.
+var GroupRenamed func(from, to string)
+
+func groupRenamed(from, to string) {
+	if f := GroupRenamed; f != nil {
+		f(from, to)
+	}
+}
+
 func groupsGone(ids []string) {
 	if f := GroupsGone; f != nil && len(ids) > 0 {
 		f(ids)
@@ -3416,9 +3473,9 @@ func groupsGone(ids []string) {
 
 // DeleteGroups removes several groups at once, as DeleteGroup does each
 // (lc on Discord: they could only be removed one at a time). It is all or
-// none: refused, before any is removed, when one isn't there or a group
-// left holds one as a member or classifier; one held only by another of
-// them goes after it.
+// none: refused, before any is removed, when one isn't there, a group left
+// holds one as a member or classifier, or a job is on one (GroupInUse);
+// one held only by another of them goes after it.
 func DeleteGroups(ids []string) error {
 	in := map[string]bool{}
 	var left []string
@@ -3448,11 +3505,14 @@ func DeleteGroups(ids []string) error {
 			}
 		}
 	}
+	if err := groupsInUse(left); err != nil {
+		return err
+	}
 	for len(left) > 0 {
 		var next []string
 		var last error
 		for _, id := range left {
-			if err := DeleteGroup(id); err != nil {
+			if err := deleteGroup(id); err != nil {
 				next, last = append(next, id), err
 			}
 		}
@@ -3761,6 +3821,7 @@ func RenameGroup(from, to string) error {
 	if err := store(f); err != nil {
 		return err
 	}
+	groupRenamed(from, to)
 	// the lists name it as the catalog does: by its listed name, which
 	// stays the group's, or else its new id
 	return renameGroupPicks(from, refs, ListedRef(to, g.ListedAs))

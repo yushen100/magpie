@@ -36,7 +36,7 @@ var Keys = []string{
 	// the menu bar's allowance cards
 	"trayUsages", "trayUsage", "trayUsageEvery", "trayNoLogos", "trayAnthropicMark", "trayNoBird", "trayNoNumber", "trayPace", "trayNoCost", "trayWindows",
 	// usage and alerts
-	"currency", "totalCurrency", "trayCurrency", "chineseUnits", "inUncached", "cardHide", "dayStart", "timeZone", "usageAlert", "balanceAlert", "resetReminder", "turnDoneAlert", "maskAlert",
+	"currency", "totalCurrency", "trayCurrency", "chineseUnits", "inUncached", "cardHide", "cardColumns", "dayStart", "timeZone", "usageAlert", "balanceAlert", "resetReminder", "checkinAlertOff", "turnDoneAlert", "maskAlert",
 	// network
 	"proxy", "pluginProxy", "updateProxy", "syncProxy", "updateSource",
 	// privacy
@@ -71,6 +71,7 @@ var Choices = map[string][]string{
 	"codexWarmup":     {"off", "week", "all"},
 	"claudeWarmup":    {"off", "week", "all"},
 	"trayUsageEvery":  ints(settings.TrayEvery),
+	"cardColumns":     {"0", "1", "2", "3", "4"},
 	"dayStart":        {"0", "1", "2", "3", "4", "5", "6"},
 	"updateChannel":   {settings.UpdateStable, settings.UpdateDaily},
 	"whatsNew":        {settings.WhatsNewOff, settings.WhatsNewBefore, settings.WhatsNewAfter},
@@ -445,6 +446,10 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	if _, sent := fields["skillCheckOff"]; !sent {
 		in.SkillCheckOff = cur.SkillCheckOff
 	}
+	// nor whether a check-in that keeps failing is told (join_xin on X)
+	if _, sent := fields["checkinAlertOff"]; !sent {
+		in.CheckinAlertOff = cur.CheckinAlertOff
+	}
 	// nor whether a value masked for the first time is told (Must2333)
 	if _, sent := fields["maskAlert"]; !sent {
 		in.MaskAlert = cur.MaskAlert
@@ -457,6 +462,10 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	// nor what the allowance cards leave off (Yi_timeL on X)
 	if _, sent := fields["cardHide"]; !sent {
 		in.CardHide = cur.CardHide
+	}
+	// nor how many of them stand side by side (VIDDsys39 on X)
+	if _, sent := fields["cardColumns"]; !sent {
+		in.CardColumns = cur.CardColumns
 	}
 	in.AgentOrder, in.AgentsHidden, in.AgentsShown, in.AgentsHere = cur.AgentOrder, cur.AgentsHidden, cur.AgentsShown, cur.AgentsHere
 	in.Window, in.WindowMaximised, in.WindowAt = cur.Window, cur.WindowMaximised, cur.WindowAt // the window's own, as it was last resized and moved
@@ -493,12 +502,13 @@ func Merge(body []byte, cur settings.Settings, web bool) (settings.Settings, err
 	in.LANKeyID = cur.LANKeyID
 	// Bark has its own route (bark); the page never sees its key
 	in.BarkServer, in.BarkKey, in.BarkDaily = cur.BarkServer, cur.BarkKey, cur.BarkDaily
-	// and Telegram, Discord, Pushover, DingTalk and ServerChan theirs
+	// and Telegram, Discord, Pushover, DingTalk, ServerChan and ntfy theirs
 	// (alert-channels)
 	in.TelegramToken, in.TelegramChat, in.DiscordWebhook = cur.TelegramToken, cur.TelegramChat, cur.DiscordWebhook
 	in.TelegramAPI = cur.TelegramAPI
 	in.PushoverToken, in.PushoverUser = cur.PushoverToken, cur.PushoverUser
 	in.DingTalkWebhook, in.DingTalkSecret, in.ServerChanKey = cur.DingTalkWebhook, cur.DingTalkSecret, cur.ServerChanKey
+	in.NtfyServer, in.NtfyTopic, in.NtfyToken = cur.NtfyServer, cur.NtfyTopic, cur.NtfyToken
 	// and the update webhook its own (update-hook)
 	in.UpdateHook, in.UpdateHookToken = cur.UpdateHook, cur.UpdateHookToken
 

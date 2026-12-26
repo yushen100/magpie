@@ -553,6 +553,22 @@ func TestCardHideKeptUnlessSent(t *testing.T) {
 	}
 }
 
+// The Usage cards' columns (VIDDsys39 on X): a save that doesn't send
+// cardColumns keeps the number, and one that sends 0 is Automatic again.
+func TestCardColumnsKeptUnlessSent(t *testing.T) {
+	cur := settings.Defaults()
+	cur.CardColumns = 3
+	for body, want := range map[string]int{`{"theme":"dark"}`: 3, `{"theme":"dark","cardColumns":0}`: 0, `{"theme":"dark","cardColumns":2}`: 2} {
+		in, err := Merge([]byte(body), cur, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if in.CardColumns != want {
+			t.Errorf("%s: %d columns, want %d", body, in.CardColumns, want)
+		}
+	}
+}
+
 // Settings › Models › Speech (Hank on Discord) takes a model of its own
 // API, "off" or Automatic, and turns away one magpie can't find, as
 // Images does: a transcription model isn't one to read text aloud with.
@@ -679,6 +695,29 @@ func TestWhatsNewAndTheOldSwitchFollowEachOther(t *testing.T) {
 		if (pair{got.WhatsNew, got.NoWhatsNew}) != c.want {
 			t.Errorf("set %s %s over %+v: whatsNew %q noWhatsNew %v, want %+v", c.key, c.value, c.cur, got.WhatsNew, got.NoWhatsNew, c.want)
 		}
+	}
+}
+
+// The check-in alert turned off (join_xin on X) stays off when a save
+// doesn't send it, and is on until turned off.
+func TestCheckinAlertOffKeptUnlessSent(t *testing.T) {
+	cur := settings.Defaults()
+	if cur.CheckinAlertOff {
+		t.Error("off by default")
+	}
+	cur.CheckinAlertOff = true
+	in, err := Merge([]byte(`{"theme":"dark"}`), cur, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !in.CheckinAlertOff {
+		t.Error("a save that didn't send checkinAlertOff turned the alert back on")
+	}
+	if in, err = Merge([]byte(`{"checkinAlertOff":false}`), cur, false); err != nil {
+		t.Fatal(err)
+	}
+	if in.CheckinAlertOff {
+		t.Error("checkinAlertOff sent false left the alert off")
 	}
 }
 

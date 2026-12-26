@@ -595,6 +595,14 @@ deleting it, with its own mistakes refused before any request, and a
 shared copy resolving every capability null, assets too. Both engines, under the
 sandbox CSP, the store faked.
 
+`checkin-alert.test.cjs` checks Settings › Usage's Failed check-in alert
+(join_xin on X): after the reset reminder, On until turned off and nothing
+else to set; Off saves `checkinAlertOff`, another setting saved later keeps
+it, On saves false, no click moves the page, and the row says when the system
+shows no notification. Every language at 980 and 380 wide, in Chromium and
+WebKit, with the API faked. With `ARTIFACT_DIR` it pictures the group at 980
+and 420.
+
 `mask-alert.test.cjs` checks Insights › Masking's Masking alert (Must2333 on
 X): after the page's list and not in Settings › Usage (nb5p on Discord), Off
 to begin with; On saves `maskAlert`, another setting saved later keeps it,
@@ -794,6 +802,17 @@ at 440px, in English, Chinese, Japanese and German on Chromium and WebKit.
 
 ```sh
 node --test internal/gui/tests/agent-unreachable.test.cjs
+```
+
+`agent-notice-button.test.cjs` checks that what is off with an agent names the
+button that puts it right as the button beside it does (#2867): every notice
+in `NOTICES` that quotes a button, with the drift it comes with, and the short
+line of an agent used past magpie, in the window at 980px and the tray panel at
+440px, in every language on Chromium and WebKit. A new notice that quotes
+something fails it until it is listed.
+
+```sh
+node --test internal/gui/tests/agent-notice-button.test.cjs
 ```
 
 `model-unserved.test.cjs` checks an agent on a model magpie can't serve any
@@ -2021,6 +2040,16 @@ opened again with the heights known, no card in sight may move. All five
 languages, 1100px and 420px, Chromium and WebKit; the API is faked.
 `MAGPIE_ASSETS` selects older assets for the failing comparison.
 
+`usage-columns.test.cjs` checks how many Usage cards stand side by side
+(VIDDsys39 on X): two that fit at 260px do from 560px up, a tall one beside
+a short one too, and Settings › Usage › Advanced › Allowance card columns
+keeps 1 to 4 at 560, 700, 980 and 1400px, each name in sight, a narrow
+card's windows one under another and nothing past a card; two at most in
+magpie web at 390px. The pick is saved, kept by another setting's save and
+redraws the cards. Chinese and German for the cards, six languages for the
+row, Chromium and WebKit; the API is faked. `MAGPIE_ASSETS` selects older
+assets for the failing comparison.
+
 `usage-quota-head-fit.test.cjs` checks Usage's Allowances head at 900px and
 420px on desktop, in all five languages and both engines, with a single
 DeepSeek balance card and with Used/Left present (#8175). The Cards/Table
@@ -3129,15 +3158,24 @@ rule is saved as `time: {from, to, days}`. English and Chinese, Chromium and
 WebKit, with `/api/plugins` faked.
 
 `unlisted-models.test.cjs` checks a provider set to "Only through routing
-groups" (只通过路由分组使用; 悠悠哥 on Discord: hy4 vanished from the pickers).
+groups" (只通过路由组使用; 悠悠哥 on Discord: hy4 vanished from the pickers).
 The model picker's filter, finding such a model, says why it isn't offered:
 hy3, in the group Mine, is reached by picking Mine ("Pick Mine" sets it);
 hy4, in no group, can't be used, and "Make a routing group of it" opens the
 Routing groups page on a new group of it, added with `members: ["hunyuan/hy4"]`.
-The provider's editor names its models in no group under the tick (not once
-unticked), each a click from a group; `?view=groups&newgroup=` opens the
+The provider's editor names its models in no group under the menu (not once
+it is All models), each a click from a group; `?view=groups&newgroup=` opens the
 window on one, and the tray panel asks `window/main` for it. The page doesn't
 move, no left-border accent; English and Chinese, Chromium and WebKit.
+
+`lists-as-menu.test.cjs` picks each of the three ways a provider's models are
+in agents' lists (T_t__biu on X, #2105) from the menu in its editor: All
+models, Hide those in a routing group, Only through routing groups. Each is
+saved as picked and shown when the editor opens on it, for a preset and a
+provider of one's own; a model left to a group names it in its chip's tooltip
+and one in no group doesn't. The menu is the app's own, a pick doesn't move
+the page, and the row fits. Every language, 980 and 420 wide, Chromium and
+WebKit.
 
 `request-archive.test.cjs` turns the request archive on and off from its
 switch at the top right of the Usage page's request list (Jorben on Discord):
@@ -4500,3 +4538,21 @@ for the two TeleAgent plugins and the package's own for one that declares
 a risk; one that declares none has no mark. The Add sheet's tile and the
 first sign-in say the same words. Every language, 980 and 420 wide, both
 engines; `MAGPIE_ASSETS`, `BROWSER`, `LANGS` and `ARTIFACT_DIR` as above.
+
+# Labels on sessions
+
+`session-labels.test.cjs` checks the labels a user puts on sessions
+(cheez_ai on X): put on an opened session or on several selected, from one
+menu that finds a label or makes the one typed, in another case no second
+one; set once the menu closes; shown on the session's row, found by the
+page's search; what the server refuses is said and no chip shows it. Usage ›
+Sessions and Usage › Requests ask the server for a picked label alone, the
+heatmap too, and a late answer of a label no longer picked isn't drawn. With
+no label there is no chip and no filter. Every language, Chromium and
+WebKit, 980 and 420 wide; `BROWSER` and `MAGPIE_ASSETS` as above.
+
+`sync-session-titles.test.cjs` checks the tick that shares session titles by
+sync (cheez_ai on X): there only with the usage ticked, off unless picked,
+with what a title can hold said while it is on, and GitHub's history only for
+a GitHub sync. Saved, it is sent with the usage, and as off when the usage is
+turned off. Every language, Chromium and WebKit, 980 and 420 wide.

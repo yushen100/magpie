@@ -95,6 +95,7 @@ type Route struct {
 	For           *CallFor     `json:"for,omitempty"`           // the request it was made for, as Call's
 	Model         string       `json:"model"`                   // as the agent asked
 	Effort        string       `json:"effort,omitempty"`        // the reasoning the agent asked for; "" for none
+	Persistent    bool         `json:"persistent,omitempty"`    // Effort's "disabled" was asked on Responses: Codex's Persistent (NamedLevels)
 	Tier          string       `json:"tier,omitempty"`          // the service tier the agent asked for (bodyTier); "" for none
 	Provider      string       `json:"provider"`                // the provider the model resolved to
 	Group         *GroupRef    `json:"group,omitempty"`         // the routing group the agent asked for
@@ -427,6 +428,7 @@ type Weighed struct {
 	Expires  *time.Time        `json:"expires,omitempty"`  // free quota by expiry: when a free one's quota is first lost (free, then cheapest: a paid one's too)
 	LateTTFT float64           `json:"lateTtft,omitempty"` // speed first: its ms to the first token lately, 0 if not measured (speed.go)
 	LateTPS  float64           `json:"lateTps,omitempty"`  // speed first: its tokens a second lately, 0 if not told
+	LateUp   float64           `json:"lateUp,omitempty"`   // speed first: its upload's bytes a second lately, where this request's size counted (uploadOf)
 	Price    *SeatPrice        `json:"price,omitempty"`    // cheapest first: what its model costs on it now, nil if not known
 	Context  int               `json:"context,omitempty"`  // small context first: its model's context window there, 0 if not known
 	Turn     bool              `json:"turn,omitempty"`     // in turn: it was this one's turn
@@ -566,6 +568,12 @@ type Weighed struct {
 	// SignedOut: an account its own code marks signed out
 	// (provider.SignedOut), tried after every other candidate (restLast)
 	SignedOut bool `json:"signedOut,omitempty"`
+	// SessionsFull: its provider's Sessions at once, when this request, new
+	// to it, was passed over as it served that many already; SessionsFree is
+	// when the first of them will have been idle long enough to give its
+	// place up, nil while each has a request out (saidSessionsFull)
+	SessionsFull int        `json:"sessionsFull,omitempty"`
+	SessionsFree *time.Time `json:"sessionsFree,omitempty"`
 	// Busy: the load its plugin reported for the model, a percent over
 	// the user's settings.BusyLoad, so it was tried after every ready
 	// candidate that isn't (restLast)
@@ -786,8 +794,9 @@ type planned struct {
 	// dry: planned for a preview (PlanGroup), every pool's state left as
 	// it was
 	dry bool
-	// media, decides: what the request is, as each candidate has it
+	// media, decides, size: what the request is, as each candidate has it
 	media, decides bool
+	size           int
 }
 
 // shown is the account or key w is of as a message names it: an account
@@ -873,7 +882,7 @@ func weighed(c candidate, p provider.Provider, wg weighing, fallback bool, from 
 		w.Expires = &t
 	}
 	if sp, ok := wg.speed[c.restID()]; ok {
-		w.LateTTFT, w.LateTPS = math.Round(sp[0]), math.Round(sp[1]*10)/10
+		w.LateTTFT, w.LateTPS, w.LateUp = math.Round(sp[0]), math.Round(sp[1]*10)/10, math.Round(sp[2])
 	}
 	if pr, ok := wg.price[c.restID()]; ok {
 		w.Price = pr.tell()
@@ -1018,6 +1027,7 @@ func (t *trace) beginFor(req *http.Request, r Route) *Route {
 	if r.Agent == "codex" {
 		r.AgentHost = codexHostOf(req.Header)
 	}
+	r.Persistent = strings.EqualFold(r.Effort, "disabled") && strings.HasSuffix(req.URL.Path, "/responses")
 	rt := t.begin(r)
 	noteRoute(req.Context(), rt)
 	return rt

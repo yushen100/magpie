@@ -133,6 +133,43 @@ clone a working tree or synchronize arbitrary files.
   `held`, which no reader reads, and comes back when what counted it goes
   (`TestReportedCallCountedOnceAcrossComputers`,
   `TestReportedCopiesKeptBeforeSettledOnce`).
+  The labels put on sessions go the same way, in one sealed file a computer,
+  `usage/<computer>.magpie-labels` (`shareLabels`, cheez_ai on X): this
+  computer's whole `session-labels.json` as merged
+  ([package `labels`](gateway-sessions.md#session-labels)), put when it
+  changed, and the others' read when theirs did. Of two changes to one label
+  of a session the later stands, and a tie keeps the label on. A label taken
+  off stays in the file for a year as taken off, so a computer that was off
+  doesn't bring it back; a computer off for longer does. Turning usage off
+  stops both ways: this computer's file stays on the server, as its days
+  do, and the labels brought in are kept here. A labels file that can't be
+  read, here or another computer's, fails the labels alone, never the days or
+  the quota history. An older magpie doesn't list the file, so it neither
+  reads nor removes it (`TestSessionLabelsSharedBetweenComputers`).
+  Session titles go only when picked beside the usage (`Config.SessionTitles`,
+  `session-titles=yes`, off by default; cheez_ai on X): one more sealed file a
+  computer, `usage/<computer>.magpie-titles`
+  ([`titles_share.go`](../../internal/davsync/titles_share.go)), with the
+  titles of the sessions its shared calls are of, at most 160 characters each,
+  and nothing else of them. Every title is masked first by the user's own
+  masking kinds and model (`masking.Titles`), secrets even with masking off,
+  and a kind set to warn is masked in a title too. One holding what a kind
+  blocks isn't sent. A masking error, or a masking model that isn't ready,
+  sends none, and takes back the ones sent before until it works again: the
+  round says so as a usage error and the days go on. The
+  others' titles are brought in whether this computer shares its own or not,
+  kept in `shared/` and shown on their calls in Usage > Requests. Turned off
+  (or with the usage off), the next sync takes the file off the server, and
+  the following ones try again until the server no longer lists it; the
+  other computers drop the titles when they next sync, so one that is
+  switched off keeps them until then. Sync turned off, or moved to another
+  server, leaves the file on the old one. A store that keeps versions, a
+  GitHub repository's history first, still holds the sealed file as it was.
+  The setup text a user copies to another computer leaves the pick out, and
+  an older magpie doesn't list the file (`TestSessionTitlesShared`,
+  `TestSessionTitlesNotMaskedDontGo`, `TestSessionTitlesMaskingFails`,
+  `TestSessionTitlesMaskedAnew`, `TestSessionTitlesTakenOffUntilGone`,
+  `TestSetupTextLeavesTheTitlesOut`).
   A call another magpie passed on here (a Remote magpie provider) is the
   agent's computer's: `usage.OwnDays` leaves this computer's row of it
   (`Via` set) out of the days it puts, and once the passing computer's days
@@ -432,6 +469,23 @@ member shows as not ready on a computer without it. A file backup
 (`backup.Collect`) still carries the provider, with the mark, and a Restore
 keeps the mark a provider here has.
 
+A subscription, signed in with a built-in or served by a plugin, can be kept
+here the same way (chenxiang on Discord, Dunqing in #7229; the mark was
+dropped without a word before, `TestAccountThisDeviceKept`). What it needs
+travels apart from its record, so that stays too
+([`kept_here.go`](../../internal/davsync/kept_here.go)). Its sign-ins are left
+out both ways, as an unticked subscription's are (`signInsOut`). The plugin
+that serves it (`provider.PluginsKeptHere`: by the plugins' listing, or the
+move that put the subscription on it; one the listing says nothing of counts
+while a provider kept here has no plugin known to be its own) isn't removed
+here when another computer removes it, and doesn't go back up
+(`pluginsStaying`, kept in the state as `PluginsStay`); one added from a
+folder likewise (`localsSync.stays`). Once the provider syncs again, its
+npm plugin goes up as a new one would; the folder's stays this computer's.
+Removing the plugin on the computer that keeps the provider still removes it
+from the others (`TestKeptHereKeepsPluginAndSignIns`,
+`TestKeptHereKeepsLocalPlugin`, `TestPluginsKeptHere`).
+
 Sharing turned on at one computer never turns it on or off at another
 (Lullaby on Discord). A backup restored onto a new computer leaves sharing as
 that computer has it, off on a fresh one: sharing opens the gateway to the
@@ -556,7 +610,8 @@ repository and `magpie github upload`, rather than WebDAV's recovery path.
 
 A WebDAV write over a whole backup never goes straight to the real name
 when the server can help it (`dav.put`). The sealed backup goes up as
-`magpie.magpie-backup.<head>.part`, named by its head so no other write
+`magpie.magpie-backup.<head>.tmp` (`.part` in older versions, a name Nextcloud
+refuses with 400, #8863), named by its head so no other write
 shares it, is checked whole there, and is moved over the real file (`MOVE`,
 `Overwrite: T`). A write cut off on the way leaves the last whole backup in
 place, and the writer's next sync removes the temporary file
@@ -568,9 +623,11 @@ straight write; with none, the next sync reads the file in full. When the
 version isn't the one read, the write goes straight with `If-Match`, and a
 412 is another computer's write as before. A first write (no version read)
 goes straight, as there is no backup to keep. A server that answers MOVE as
-not allowed or not done, or that tells no version, is written straight from
-then on; `version.NoMove` keeps that, so later writes go up once
-(`TestCutUploadKeepsTheLastBackup`, `TestNoMoveServerIsWrittenStraight`).
+not allowed or not done, that refuses the temporary file's name
+(`nameRefused`), or that tells no version, is written straight from then on; `version.NoMove` keeps that, so later writes go up once
+(`TestCutUploadKeepsTheLastBackup`, `TestNoMoveServerIsWrittenStraight`,
+`TestNextcloudTakesTheTemporaryName`,
+`TestRefusedTemporaryNameIsWrittenStraight`).
 
 A file cut short under the real name (a server written straight, or one
 written by a magpie before the move) is rebuilt, without a stop, by the
@@ -884,10 +941,13 @@ the log's whole lines, its parts in `usage-archive/` and then usage.jsonl
 ([the log on disk](gateway-sessions.md#the-log-on-disk)), gzipped
 ([`LogBackup`](../../internal/usage/backup_log.go); a line still being
 written is left out, and a part that can't be read fails the backup), their count, and the gzipped quota
-history (`provider.QuotaHistoryData`). `Collect` never adds it, so a sync, a
+history (`provider.QuotaHistoryData`), and the gzipped labels on sessions
+(`labels.Data`; labels that can't be read fail the backup, as they would be
+missing from it unsaid). `Collect` never adds it, so a sync, a
 join and an automatic backup carry no usage: sync shares usage by day files
 (`usage.go`), and an automatic backup would hold the whole log every day.
-Routing history (debug data), `usage-others` (the other computers' days) and
+Routing history (debug data), `usage-others` (the other computers' days),
+`usage-remote` (the days read through a Remote magpie) and
 `repo-folders.json` (which repository each folder here belongs to) are never
 in a backup file.
 
@@ -897,7 +957,8 @@ the Import form's tick turn it off) merges, never replaces:
 this log doesn't have, compared byte for byte as a multiset, so a line here
 is passed over as often as it is here. Restoring the same file twice adds
 nothing; two calls the old log had as the same bytes both arrive; a line
-that isn't a JSON object is passed over. Most of the log is read before the
+that isn't a JSON object is passed over. The labels are merged as sync
+merges them (`labels.Merge`). Most of the log is read before the
 gateway's log lock is taken, the rest under it, and the new lines are
 appended with O_APPEND a few MB at a time after a newline if the log ends
 in an unfinished line. Rows keep `Computer == ""`: they are this computer's
@@ -1334,6 +1395,25 @@ with them (`Parts.AgentFiles`). Back up by itself doesn't carry them.
   disk, and `RequestArchive` synced from a computer with a bucket keeps
   nothing on one without (`TestArchiveNeverOnDiskUnasked`,
   `TestRequestArchiveLocalIsThisComputers`).
+
+Calls are saved one after another, each masked first, so a burst (refusals
+tried again, requests an agent gives up on) waits its turn: up to
+`archiveQueue` (512) calls and `archiveQueueBytes` (1 GiB) of bodies, each
+body's file closed while it waits (`spool.park`). Those files, and the others
+the gateway makes in the temporary folder, hold bodies not masked yet. A
+magpie quit or killed leaves them there, so the next one removes those a day
+old as it starts and each hour (`gatewayTemps` in
+[`temp_sweep.go`](../../internal/gateway/temp_sweep.go), which
+`TestEveryGatewayTempIsSwept` holds to every such file). It was 16 calls, and the
+rest of a burst was dropped with only a line in the log while their rows
+named an archive (cxzlw on Discord). `ArchiveMissing` says of a name whether
+it is waiting, was dropped or failed to save (the last 512 lost are
+remembered, until magpie restarts), and a row's archive that can't be opened
+says that (`archiveMissing` in
+[`internal/gui/archive.go`](../../internal/gui/archive.go)). A failed or
+canceled call is archived as one that went well (`TestArchiveKeepsABurst`,
+`TestArchiveSaysWhyACallIsMissing`,
+`TestArchiveKeepsFailedAndCanceledCalls`).
 
 A library skill turned off on one computer (`OffHere`, see
 [library](library.md)) stays off there alone: the library part never carries

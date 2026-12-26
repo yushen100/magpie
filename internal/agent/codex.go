@@ -316,6 +316,18 @@ func codexIn(at place) *Agent {
 	return a
 }
 
+// what Check says
+var (
+	noticeCodexNoTable = newNotice("Codex's config names magpie as its model_provider but has no [model_providers.magpie], so Codex can't load its config (\"Model provider `magpie` not found\"): magpie writes it back when it next syncs, or connect Codex again.")
+	noticeCodexOwnKey  = newNotice("Codex's profile {profile} sets its own {key} ({value}), which Codex takes over magpie's.")
+	noticeCodexAway    = newNotice("Codex's {key} no longer points at magpie's gateway ({gateway}).")
+	noticeCodexCatalog = newNotice("Codex's model_catalog_json is no longer magpie's list.")
+	noticeCodexList    = newNotice("magpie's model list for Codex ({path}) is gone.")
+	noticeCodexDesk    = newNotice("Codex's config names no model list of magpie's for the Codex app (model_catalog_json, {path}), so the app shows ChatGPT's own models alone.")
+	noticeCodexDirect  = newNotice("Codex's config no longer sends its model through magpie (no openai_base_url or model_provider of magpie's), so Codex asks OpenAI for a model OpenAI doesn't have.")
+	noticeCodexThreads = newNotice("Codex's {key} sends to {url}, not magpie's gateway: a Codex thread started on it goes there when reopened, a magpie model picked in it too.")
+)
+
 // codexOn is Codex on its config at path, with magpie's list for it as its
 // provider at catalogPath and the one for the Codex app beside the ChatGPT
 // sign-in at deskPath: the files, or their text in memory while a change is
@@ -1923,8 +1935,10 @@ func codexOn(at place, path, catalogPath, deskPath string) (a *Agent, threads fu
 		return viaBase() && s[at.key("codex.failover")] == "1"
 	}
 	// modelOptions is what a model field of Codex's offers, keep the value
-	// that field is set to
-	modelOptions := func(withMagpie bool, keep string) []Option {
+	// that field is set to; background, the field is of work Codex does by
+	// itself (its memories), which a model left out of Codex's list may do
+	// too (provider.CodexBackgroundModels, #11568)
+	modelOptions := func(withMagpie bool, keep string, background bool) []Option {
 		var own []Option
 		// each of Codex's own says which way it goes, as Claude Code's do:
 		// to its provider directly, or through magpie while routed by the
@@ -1967,7 +1981,11 @@ func codexOn(at place, path, catalogPath, deskPath string) (a *Agent, threads fu
 			// is set to: it offered every one via magpie while Codex's
 			// /model and the Codex app showed three, and the user took the
 			// ones ticked here for Codex's (n1ght-ow, #9219)
-			if off := provider.CodexNativeHidden(); through && len(off) > 0 {
+			hidden := provider.CodexNativeHidden
+			if background {
+				hidden = provider.CodexNativeOff
+			}
+			if off := hidden(); through && len(off) > 0 {
 				own = slices.DeleteFunc(own, func(o Option) bool { return off[o.Value] && o.Value != keep })
 			}
 			// with magpie Codex's provider (magpie API, or a magpie model
@@ -1997,10 +2015,7 @@ func codexOn(at place, path, catalogPath, deskPath string) (a *Agent, threads fu
 		// (#1603: Codex on CC Switch's custom relay, two accounts, GPT
 		// models direct only). Routed, Codex's own say via magpie already.
 		onSignIn := (p == "" || p == "openai" || isCCSwitchMirror(p)) && chatGPT()
-		if !through && (!onSignIn || codexFailover()) {
-			return withVia(own, "codex", "")
-		}
-		return append(own, codexViaMagpieFor(own)...)
+		return codexWithVia(own, background, !through && (!onSignIn || codexFailover()))
 	}
 	// unroute takes magpie out as the way Codex reaches its models and puts
 	// back what the stash kept from before magpie was wired in (its
@@ -2689,7 +2704,7 @@ func codexOn(at place, path, catalogPath, deskPath string) (a *Agent, threads fu
 		},
 		Check: func() string {
 			if namesMagpie() && noProvider() {
-				return "Codex's config names magpie as its model_provider but has no [model_providers.magpie], so Codex can't load its config (\"Model provider `magpie` not found\"): magpie writes it back when it next syncs, or connect Codex again"
+				return noticeCodexNoTable.String()
 			}
 			if !wired() {
 				return ""
@@ -2702,7 +2717,7 @@ func codexOn(at place, path, catalogPath, deskPath string) (a *Agent, threads fu
 				}
 				for _, k := range []string{"model", "model_provider", "openai_base_url", "model_catalog_json"} {
 					if v, ok := t[k]; ok && v != get(k) {
-						return "Codex's profile " + p + " sets its own " + k + " (" + v + "), which Codex takes over magpie's"
+						return noticeCodexOwnKey.say("profile", p, "key", k, "value", v)
 					}
 				}
 			}
@@ -2713,17 +2728,17 @@ func codexOn(at place, path, catalogPath, deskPath string) (a *Agent, threads fu
 					return err.Error()
 				}
 				if t["base_url"] != at.v1() || !keyHolds(t["experimental_bearer_token"], at.gwKey()) || t["wire_api"] != "responses" {
-					return "Codex's [model_providers.magpie] no longer points at magpie's gateway (" + at.v1() + ")"
+					return noticeCodexAway.say("key", "[model_providers."+magpieID+"]", "gateway", at.v1())
 				}
 				if c := get("model_catalog_json"); !ownCatalog(c) {
-					return "Codex's model_catalog_json is no longer magpie's list"
+					return noticeCodexCatalog.String()
 				}
 				if _, err := os.Stat(catalogPath); err != nil {
-					return "magpie's model list for Codex (" + catalogPath + ") is gone"
+					return noticeCodexList.say("path", catalogPath)
 				}
 			case viaBase():
 				if u := get("openai_base_url"); strings.TrimSuffix(u, "/") != at.codexURL() {
-					return "Codex's openai_base_url is " + gateway.HideLocalKey(u) + ", not magpie's gateway at " + gateway.HideLocalKey(at.codexURL())
+					return whatsOff("Codex", path, "openai_base_url", u, at.codexURL())
 				}
 				// the base URL alone gives the CLI magpie's models; the
 				// Codex app shows them only from the list magpie names for
@@ -2731,14 +2746,14 @@ func codexOn(at place, path, catalogPath, deskPath string) (a *Agent, threads fu
 				// picker had ChatGPT's own models alone (hh0592821 on
 				// Discord)
 				if deskMissing() {
-					return "Codex's config names no model list of magpie's for the Codex app (model_catalog_json, " + deskPath + "), so the app shows ChatGPT's own models alone"
+					return noticeCodexDesk.say("path", deskPath)
 				}
 			default:
-				return "Codex's config no longer sends its model through magpie (no openai_base_url or model_provider of magpie's), so Codex asks OpenAI for a model OpenAI doesn't have"
+				return noticeCodexDirect.String()
 			}
 			for id, u := range ccSwitchTables() {
 				if u != at.v1() {
-					return "Codex's [model_providers." + id + "] sends to " + u + ", not magpie's gateway: a Codex thread started on it goes there when reopened, a magpie model picked in it too"
+					return noticeCodexThreads.say("key", "[model_providers."+id+"]", "url", u)
 				}
 			}
 			return ""
@@ -2779,7 +2794,7 @@ func codexOn(at place, path, catalogPath, deskPath string) (a *Agent, threads fu
 				Key: "model", Label: "model",
 				Get:     func() string { return get("model") },
 				Set:     set,
-				Options: func(map[string]string) []Option { return modelOptions(true, get("model")) },
+				Options: func(map[string]string) []Option { return modelOptions(true, get("model"), false) },
 			},
 			{
 				Key: "effort", Label: "effort",
@@ -2832,7 +2847,7 @@ func codexOn(at place, path, catalogPath, deskPath string) (a *Agent, threads fu
 				},
 				Options: func(map[string]string) []Option {
 					v, _ := subagent()
-					return modelOptions(routed(), v)
+					return modelOptions(routed(), v, false)
 				},
 			},
 			{
@@ -2925,7 +2940,7 @@ func codexOn(at place, path, catalogPath, deskPath string) (a *Agent, threads fu
 				},
 				Options: func(map[string]string) []Option {
 					v, _ := memories()
-					return modelOptions(routed(), v)
+					return modelOptions(routed(), v, true)
 				},
 			},
 			{
@@ -3271,6 +3286,10 @@ func codexSubOptions(opens bool) []Option {
 	}
 	return builtOptions.shared(key, func() []Option {
 		picks := provider.CodexSubagentPicks()
+		if !opens {
+			// a model left out of Codex's list compacts as well (#11568)
+			picks = provider.CodexCompactPicks()
+		}
 		out := make([]Option, 0, len(picks))
 		var groups []Option
 		for _, e := range picks {
@@ -3300,13 +3319,13 @@ func codexOwnSub(e provider.Entry) bool {
 	return e.Group == "" && a != nil && !a.StandIn() && a.Agent == "codex"
 }
 
-// codexViaMagpieFor is viaMagpieFor("codex") keeping the models magpie
+// codexViaMagpieFor is via, magpie's models for Codex, keeping the ones it
 // serves on a ChatGPT account that own, Codex's own list, leaves out: one
 // Codex hides from its picker (gpt-6.1-terra) but the user ticked on the
 // subscription was offered nowhere (ysm119 on Discord), as the hop is all
 // that reaches it. Those come first, in own's group: a "Codex" section
 // of their own beside it read as a second kind of model (ysm119).
-func codexViaMagpieFor(own []Option) []Option {
+func codexViaMagpieFor(own, via []Option) []Option {
 	in := make(map[string]bool, 2*len(own))
 	for _, o := range own {
 		in[o.Value] = true
@@ -3315,7 +3334,6 @@ func codexViaMagpieFor(own []Option) []Option {
 		}
 	}
 	// one slice, hidden ones first: on every poll of Codex's model field
-	via := viaMagpieShared("codex", "")
 	out := make([]Option, 0, len(via))
 	for _, o := range via {
 		if strings.HasPrefix(o.Value, "codex/") && !in[codexOwnOf(o.Value)] {
@@ -3331,6 +3349,31 @@ func codexViaMagpieFor(own []Option) []Option {
 		}
 	}
 	return out
+}
+
+// codexWithVia is own, Codex's own models, and magpie's after them: each
+// of magpie's as it is (every), or as codexViaMagpieFor has them;
+// background, those a background job of Codex's may be put on.
+func codexWithVia(own []Option, background, every bool) []Option {
+	via, key := viaMagpieShared("codex", ""), ""
+	if background {
+		via, key = codexBackgroundVia(), "background"
+	}
+	switch {
+	case !every:
+		return append(own, codexViaMagpieFor(own, via)...)
+	case len(own) == 0:
+		return via
+	}
+	return joinedVia(own, via, [2]string{"codex", key})
+}
+
+// codexBackgroundVia is viaMagpieShared of the models Codex's background
+// work may be put on.
+func codexBackgroundVia() []Option {
+	return builtOptions.shared("codex\x00background", func() []Option {
+		return viaOf("codex", "", provider.CodexBackgroundModels())
+	})
 }
 
 // codexOwnViaMagpie is the catalog id magpie serves one of Codex's own

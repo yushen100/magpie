@@ -60,6 +60,9 @@ type candidate struct {
 	// an image, a video, speech, a transcription, an embedding or a rerank,
 	// or a decision (weighRouted)
 	media, decides bool
+	// size is the request's body as the agent sent it, in bytes, for Speed
+	// first to count its upload (speed.go); 0 for one it doesn't
+	size int
 	// effort is the reasoning the group's member it is of is fixed at
 	// ("provider/model:low"); "" for one that follows the agent or the group
 	effort string
@@ -450,9 +453,9 @@ func perKeyBarred(p provider.Provider, model string, from provider.Protocol) (ou
 // rested one). The ones kept are those not resting first, so an account
 // at the end of its quota hands its seat to the next in the list, and
 // gets it back once it is back; those resting fill seats only when fewer
-// than n are not. The user's order, not routing's, says who is first, so
-// the set stays the same request to request under In turn or By usage.
-// n of 0 keeps them all.
+// than n are not, and those signed out only after them (signed_out.go).
+// The user's order, not routing's, says who is first, so the set stays the
+// same request to request under In turn or By usage. n of 0 keeps them all.
 func keepAtOnce(n int, out, aside []candidate) ([]candidate, []candidate) {
 	if n <= 0 || len(out)+len(aside) <= n {
 		return out, aside
@@ -463,15 +466,21 @@ func keepAtOnce(n int, out, aside []candidate) ([]candidate, []candidate) {
 		byRank[i] = i
 	}
 	slices.SortStableFunc(byRank, func(a, b int) int { return all[a].rank - all[b].rank })
-	resting := make([]bool, len(all))
+	const ready, rests, gone = 0, 1, 2
+	signedOut := provider.SignedOut()
+	state := make([]int, len(all))
 	for i, c := range all {
-		_, resting[i] = restingOf(c)
+		if _, resting := restingOf(c); signedOut(c.p) {
+			state[i] = gone
+		} else if resting {
+			state[i] = rests
+		}
 	}
 	keep := make([]bool, len(all))
 	kept := 0
-	for _, rested := range []bool{false, true} {
+	for _, st := range []int{ready, rests, gone} {
 		for _, i := range byRank {
-			if kept < n && resting[i] == rested && !keep[i] {
+			if kept < n && state[i] == st && !keep[i] {
 				keep[i], kept = true, kept+1
 			}
 		}
@@ -714,7 +723,7 @@ func (s *Server) planFor(p provider.Provider, model string, from provider.Protoc
 	add := func(q provider.Provider, m string, fallback bool) []candidate {
 		cs, aside, left, barred := perKeyBarred(q, m, from)
 		for i := range cs {
-			cs[i].media, cs[i].decides = pl.media, pl.decides
+			cs[i].media, cs[i].decides, cs[i].size = pl.media, pl.decides, pl.size
 		}
 		pl.left = append(pl.left, barredOf(barred, q, fallback, from, nil)...)
 		pl.held = append(pl.held, creditsHeld(barred)...)
@@ -1070,7 +1079,7 @@ func planLevel(root, g provider.Group, ms []provider.Member, depth int, from pro
 				l[i].caps = caps
 				l[i].amounts = m.Amounts
 				l[i].rerouted = rerouted
-				l[i].media, l[i].decides = pl.media, pl.decides
+				l[i].media, l[i].decides, l[i].size = pl.media, pl.decides, pl.size
 				if len(m.Path) > 0 {
 					l[i].member = m.Path[0]
 				}
@@ -1125,7 +1134,7 @@ func planLevel(root, g provider.Group, ms []provider.Member, depth int, from pro
 				for j < len(ms) && len(ms[j].Path) > depth+1 && ms[j].Path[depth] == m.Path[depth] {
 					j++
 				}
-				sub := planned{dry: pl.dry, media: pl.media, decides: pl.decides}
+				sub := planned{dry: pl.dry, media: pl.media, decides: pl.decides, size: pl.size}
 				cs := planLevel(root, m.Via[depth], ms[i:j], depth+1, from, &sub, asides, wAsides, hold)
 				cs, sub.order = sinkOwn(m.Via[depth], cs, sub.order, depth+1)
 				pl.left = append(pl.left, sub.left...)
@@ -1278,14 +1287,13 @@ func sinkOwn(sub provider.Group, cs []candidate, order []Weighed, depth int) ([]
 	return sinkPlanned(cs, order)
 }
 
-// firstAwake is the first of cs that isn't resting, else the first: what
-// a group in a group, or a provider routed its own way, is weighed by.
+// firstAwake is the first of cs that isn't resting nor signed out, else
+// the first: what a group in a group, or a provider routed its own way, is
+// weighed by.
 func firstAwake(cs []candidate) candidate {
 	for _, c := range cs {
-		if _, resting := restOf(c.restKey()); !resting {
-			if _, resting = restOf(c.restID()); !resting {
-				return c
-			}
+		if !resting(c) {
+			return c
 		}
 	}
 	return cs[0]
@@ -1945,11 +1953,12 @@ func busyOf(c candidate, over int, now time.Time) (float64, bool) {
 }
 
 // probeOne keeps, of the candidates resting after a failure, only the one
-// back soonest (the first in order on a tie), at its place; the ready ones
-// all stay (#1799). Before, every request asked each resting member in
-// turn once those ahead of it failed, so a member that was down was asked
-// by every request its rest was meant to spare it from, and in an outage
-// of the whole group each request went to all of them. Now a request asks
+// back soonest (the first in order on a tie; one signed out only when they
+// all are), at its place; the ready ones all stay (#1799). Before, every
+// request asked each resting member in turn once those ahead of it failed,
+// so a member that was down was asked by every request its rest was meant
+// to spare it from, and in an outage of the whole group each request went
+// to all of them. Now a request asks
 // at most one resting member: the one whose rest is nearest its end,
 // whose answer tells whether it is back, as AxonHub's error-aware
 // balancing lets a failed channel's penalty decay rather than send it
@@ -1976,10 +1985,11 @@ func probeLeft(cs []candidate) (asked, left []candidate) {
 		asked, left = probeLeft(cs)
 		return asked, append(left, lack...)
 	}
-	soonest := -1
+	soonest, soonestOut := -1, false
 	var until time.Time
 	rests := 0
 	rest := make([]bool, len(cs))
+	signedOut := provider.SignedOut()
 	now := time.Now()
 	for i, c := range cs {
 		r, ok := restOf(c.restKey())
@@ -1996,8 +2006,8 @@ func probeLeft(cs []candidate) (asked, left []candidate) {
 			// (creditAsked): back as of then, not when its rung ends
 			back = r.asksAt(now)
 		}
-		if soonest < 0 || back.Before(until) {
-			soonest, until = i, back
+		if out := signedOut(c.p); soonest < 0 || soonestOut && !out || soonestOut == out && back.Before(until) {
+			soonest, soonestOut, until = i, out, back
 		}
 	}
 	if rests < 2 {
@@ -2387,6 +2397,9 @@ var restingUntil = struct {
 	// slowAsks is, by restID, each model resting after slow starts
 	// (failSlow) that a request is asking now (takeSlowAsk)
 	slowAsks map[string]bool
+	// backAsks are the asks of what rested after a refusal, its rest over
+	// and nothing answered since, by the rest's key (back_ask.go)
+	backAsks map[string]*backAsk
 }{m: map[string]time.Time{}, note: map[string]Rest{}, lifted: map[string]time.Time{}}
 
 // handOnEvery is how often at most a member resting for a while magpie
@@ -2768,7 +2781,10 @@ func promptRefused(status int, body []byte) bool {
 // 'reasoning' found using 'type' does not match any of the expected tags:
 // 'message', 'tool_result'" (yyhhyyyyyy on X): the same kind as xAI's
 // unknown item type, which DeepSeek's own API, another member, takes.
-var shapeWords = lazyre.New(`(?i)failed to deserialize|unknown (item |content |input )?(type|variant|field|parameter)|does not match any of the expected tags|unknown_parameter|unrecognized (request argument|field|parameter)|extra (inputs|fields) are not permitted|additional properties are not allowed|schema exceeds the maximum (nesting )?depth|schema[^"]{0,60}\bnesting depth\b|function_declarations\[\d+\]\.parameters\b|schema specified other fields alongside any_?of|InferHub\.001001005\.400`)
+// So is OpenRouter's "Invalid Anthropic Messages API request", its own
+// request schema's word, with what it found in metadata.raw (cxzlw on
+// Discord): a group of it, then another vendor, stopped there.
+var shapeWords = lazyre.New(`(?i)failed to deserialize|unknown (item |content |input )?(type|variant|field|parameter)|does not match any of the expected tags|unknown_parameter|unrecognized (request argument|field|parameter)|extra (inputs|fields) are not permitted|additional properties are not allowed|schema exceeds the maximum (nesting )?depth|schema[^"]{0,60}\bnesting depth\b|function_declarations\[\d+\]\.parameters\b|schema specified other fields alongside any_?of|InferHub\.001001005\.400|invalid anthropic messages api request`)
 
 // unsaidWords are Command Code's Provider API turning a request away with
 // nothing but a trace id: {"message":"invalid request error trace_id:
@@ -3893,6 +3909,8 @@ type holdWriter struct {
 	// through as it comes. A refusal isn't a failure of the account, so
 	// nobody rests for it, whatever its timing (#248)
 	refusedAfter bool
+	// errored: the stream's own error went by in the reply (toldError)
+	errored bool
 	// calls: a tool call of some kind has gone by in the reply, so a
 	// refusal after it is not handed over (handsOff): the call the agent
 	// has would sit beside the next member's, broken or doubled
@@ -3966,6 +3984,12 @@ type holdWriter struct {
 	// takes; slow says it took longer, and was let go with nothing sent
 	firstWait time.Duration
 	slow      bool
+	// sending is how long the try's bodies have been going up, up to now
+	// (netTrace.sending), which firstWait doesn't count: the vendor can't
+	// begin its answer before it has the question. firstBy is when the try
+	// is let go all the same, the end of the group's walk; zero for never
+	sending func() time.Duration
+	firstBy time.Time
 	// stuck says the vendor said nothing for translatedQuietLongest
 	// while the agent was kept alive (keepQuiet), and the try was let go:
 	// the agent is told so as an error, never left with silence
@@ -4990,6 +5014,11 @@ func (h *holdWriter) refusalAfter(b []byte) {
 					h.handOffAfter(status, msg)
 					return
 				}
+				if kind == eventRefusalError {
+					h.toldError()
+				}
+			} else if kind == eventError {
+				h.toldError()
 			}
 		}
 	}
@@ -4999,6 +5028,20 @@ func (h *holdWriter) refusalAfter(b []byte) {
 		return
 	}
 	h.after = append([]byte(nil), buf...)
+}
+
+// toldError notes the stream's own error going by. It ends the reply as
+// its last event does (see): an agent hangs up on reading one — pi-ai, so
+// DeepSeek Harness and OpenClaw, throws there — and the call was booked as
+// the agent's cancel, the vendor's error nowhere (cxzlw on Discord:
+// OpenRouter's DeepSeek, its rows all 499). An agent gone before it was
+// told nothing, nor is one whose try is still held: that one is told once
+// the stream is let through (flow), and never when the try fails.
+func (h *holdWriter) toldError() {
+	h.errored = true
+	if h.passing && (h.ctx == nil || h.ctx.Err() == nil) {
+		h.ended = true
+	}
 }
 
 // mayCall says whether a write of the reply carries a tool call of some
@@ -5046,6 +5089,9 @@ func (h *holdWriter) flow() {
 		h.echoFrom = nil
 		h.passOver(held)
 		return
+	}
+	if h.errored {
+		h.toldError() // the error came in the write its first content did
 	}
 	h.sent(h.held.Bytes())
 	h.w.Write(h.held.Bytes())
@@ -5343,8 +5389,27 @@ func (h *holdWriter) keepQueued() func() {
 	}
 }
 
+// firstLeft is how much of firstWait is left, began the try's start and
+// base what sending said then: the time its body takes to go up is added
+// (cxzlw on Discord: dozens of long conversations at once, let go before
+// the vendor had them whole, then sent again to the next), so one
+// still on its way is waited for, and one that stopped moving is let go
+// firstWait after. budget says what is left is the group's walk's.
+func (h *holdWriter) firstLeft(began time.Time, base time.Duration) (left time.Duration, budget bool) {
+	left = h.firstWait - time.Since(began)
+	if h.sending != nil && !h.budgeted {
+		left += h.sending() - base
+	}
+	if !h.firstBy.IsZero() {
+		if by := time.Until(h.firstBy); by < left {
+			return by, true
+		}
+	}
+	return left, false
+}
+
 // watch lets the try go — stop, with slow said — once firstWait passes
-// with no first content and nothing of it sent to the agent: the stream
+// (firstLeft) with no first content and nothing of it sent to the agent: the stream
 // held, or no reply begun at all. And it keeps the agent of a stream alive
 // while the vendor says nothing (keepQuiet), a vendor that says nothing
 // running no scan of its own: watch runs it (onClock), for a held
@@ -5359,10 +5424,16 @@ func (h *holdWriter) watch() func() {
 	go func() {
 		defer close(over)
 		var deadline <-chan time.Time
+		var timer *time.Timer
+		var sent time.Duration
+		start := time.Now()
 		if first {
-			t := time.NewTimer(h.firstWait)
-			defer t.Stop()
-			deadline = t.C
+			if h.sending != nil {
+				sent = h.sending()
+			}
+			timer = time.NewTimer(h.firstWait)
+			defer timer.Stop()
+			deadline = timer.C
 		}
 		tick := time.NewTicker(watchEvery)
 		defer tick.Stop()
@@ -5394,13 +5465,20 @@ func (h *holdWriter) watch() func() {
 				h.onClock()
 				h.mu.Unlock()
 			case <-deadline:
-				deadline = nil
 				if !first {
+					deadline = nil
 					continue
 				}
+				left, budget := h.firstLeft(start, sent)
+				if left > 0 {
+					timer.Reset(left)
+					continue
+				}
+				deadline = nil
 				h.mu.Lock()
 				if !h.started() {
 					h.slow = true
+					h.budgeted = h.budgeted || budget
 				}
 				h.mu.Unlock()
 				if h.slow {
@@ -5945,6 +6023,7 @@ func eventOf(name string, data []byte) (kind, status int, msg string) {
 		if len(v.Response.Error) > 0 && string(v.Response.Error) != "null" {
 			raw = v.Response.Error
 		}
+		raw = withErrorType(raw, data)
 		if len(raw) == 0 || string(raw) == "null" {
 			// Responses' own error event: its code and message on it
 			if note, ok := policyRefusal(data); ok {
@@ -6384,6 +6463,9 @@ func policyRefusal(raw []byte) (string, bool) {
 	if c == "" {
 		c = typ
 	}
+	// OpenRouter's canonical type says a refusal its type and code don't:
+	// invalid_request_error on Messages, the number 403 on Chat
+	c = cmp.Or(typedRefusal(raw), c)
 	note := func(reason string) (string, bool) {
 		if msg = strings.TrimSpace(msg); msg != "" {
 			// long enough for the vendor's own advice after its words:
@@ -6542,7 +6624,11 @@ func refusedCode(data string) string {
 		if len(raw) == 0 || string(raw) == "null" {
 			continue
 		}
+		raw = withErrorType(raw, []byte(data))
 		if _, ok := policyRefusal(raw); ok {
+			if name := typedRefusal(raw); name != "" {
+				return name
+			}
 			if c := errorCode(raw); c != "" && c != "error" {
 				return c
 			}
@@ -6710,7 +6796,7 @@ func errorReply(body []byte) (status int, msg string, ok bool) {
 	} else if json.Unmarshal(v.Error, &e) != nil || e.Message == nil && e.Type == nil && e.Code == nil && e.Status == nil {
 		return 0, "", false
 	}
-	if said := namedStatusOf(v.Error); said != 0 {
+	if said := namedStatusOf(withErrorType(v.Error, b)); said != 0 {
 		// the error names its own status (#4855)
 		return said, provider.APIError(b, "the upstream reported an error"), true
 	}
@@ -6727,7 +6813,7 @@ func namedStatus(body []byte) int {
 	}
 	if b := bytes.TrimSpace(body); len(b) > 0 && b[0] == '{' {
 		if json.Unmarshal(b, &v) == nil && carries(v.Error) {
-			return namedStatusOf(v.Error)
+			return namedStatusOf(withErrorType(v.Error, b))
 		}
 		return 0
 	}
@@ -6753,7 +6839,8 @@ func namedEventStatus(data string) int {
 	if json.Unmarshal([]byte(data), &v) != nil {
 		return 0
 	}
-	return cmp.Or(namedStatusOf(v.Response.Error), namedStatusOf(v.Error))
+	d := []byte(data)
+	return cmp.Or(namedStatusOf(withErrorType(v.Response.Error, d)), namedStatusOf(withErrorType(v.Error, d)))
 }
 
 // namedStatusOf is the status an error object names for itself (#4855):
@@ -6761,7 +6848,8 @@ func namedEventStatus(data string) int {
 // say what went wrong in the frame, and the status it names there is the
 // routing signal. A number 400–599 on a member of its own, status first,
 // then code as Gemini's relays carry it (a string code is not a status);
-// else the status its message names in words (textStatus). 0 when it
+// else the one its canonical type stands for (typedStatus); else the
+// status its message names in words (textStatus). 0 when it
 // names none, when its words say the request is too long (its overflow is
 // read from the words, wherever it is said), and for magpie's own words,
 // which a magpie relayed to says too (magpieSaid).
@@ -6801,7 +6889,54 @@ func namedStatusOf(errRaw []byte) int {
 			return n
 		}
 	}
-	return textStatus(msg)
+	return cmp.Or(typedStatus(errRaw), textStatus(msg))
+}
+
+// typedStatus is the status an error's canonical type stands for
+// (provider.TypedError), 0 when it names none, or names an overflow, which
+// is read from the words wherever it is said, its type's among them.
+func typedStatus(raw []byte) int {
+	name, status := provider.TypedError(raw)
+	if name == "context_length_exceeded" {
+		return 0
+	}
+	return status
+}
+
+// typedRefusal is an error's canonical type when it says a content policy
+// refused the request, "" otherwise.
+func typedRefusal(raw []byte) string {
+	switch name, _ := provider.TypedError(raw); name {
+	case "content_policy_violation", "refusal":
+		return name
+	}
+	return ""
+}
+
+// withErrorType is an error object with the canonical type that what it
+// came in, a body or a stream's event, names beside it, as a Responses
+// object does. errRaw as it is when it names its own, or none is named.
+func withErrorType(errRaw json.RawMessage, from []byte) json.RawMessage {
+	if len(errRaw) == 0 || errRaw[0] != '{' {
+		return errRaw
+	}
+	name, _ := provider.TypedError(from)
+	if name == "" {
+		return errRaw
+	}
+	if own, _ := provider.TypedError(errRaw); own != "" {
+		return errRaw
+	}
+	var e map[string]json.RawMessage
+	if json.Unmarshal(errRaw, &e) != nil {
+		return errRaw
+	}
+	e["error_type"], _ = json.Marshal(name)
+	b, err := json.Marshal(e)
+	if err != nil {
+		return errRaw
+	}
+	return b
 }
 
 // httpSaid is a status an error's words name as one, "(HTTP 503)" or

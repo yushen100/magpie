@@ -4,7 +4,7 @@
 // publicly, and, for a group imported from a link, the author's newer
 // version when there is one.
 //
-// What goes out is provider.PublicGroup: no key, account, folder or name
+// What goes out is provider.PublicShare: no key, account, folder or name
 // of a provider the user added; the user sees it before it goes. The user
 // shares, never an agent, and nothing is sent by itself but the ids of the
 // shared groups imported here (Report, with the usage stats).
@@ -25,6 +25,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -57,6 +58,10 @@ var Site = func() string {
 // ErrOff is sharing with no site to share on (a test that named none).
 var ErrOff = errors.New("sharing is off here")
 
+// bodyMost is the largest shared group the site takes (site/groups.js,
+// MAX_BODY).
+const bodyMost = 64 << 10
+
 // ErrGone is a shared group usemagpie.ai doesn't have: taken down by its
 // author, or on a report.
 var ErrGone = errors.New("this shared group was taken down on usemagpie.ai")
@@ -80,6 +85,15 @@ type Mine struct {
 	// was given the token and can't say (Manage)
 	Version int       `json:"version"`
 	At      time.Time `json:"at"`
+	// Auto: a newer version another computer shares is taken unasked
+	// (TakeNewer)
+	Auto bool `json:"auto,omitempty"`
+	// Sum is the content (sumOf) the group here had as Version, by which
+	// one changed here since is told: "" when it can't be
+	Sum string `json:"sum,omitempty"`
+	// Here is what the group here goes by for Title and Description; nil
+	// when an older magpie shared it (here)
+	Here *Here `json:"here,omitempty"`
 }
 
 // From is the shared group a group here was imported from.
@@ -91,6 +105,8 @@ type From struct {
 	// Seen is the newest version the user was told of and passed over:
 	// not offered again
 	Seen int `json:"seen,omitempty"`
+	// Here is Mine.Here of the group made of it
+	Here *Here `json:"here,omitempty"`
 }
 
 // Retired is a link a group shared before it was removed: kept, with its
@@ -106,6 +122,9 @@ type record struct {
 	Mine    map[string]Mine `json:"mine,omitempty"`
 	From    map[string]From `json:"from,omitempty"`
 	Retired []Retired       `json:"retired,omitempty"`
+	// Patterns is what each group here has for a pattern of its share whose
+	// provider isn't here (provider.WithPatterns), by group and pattern
+	Patterns map[string]map[string]string `json:"patterns,omitempty"`
 	// Ever: a group was imported from a link here once, so the daily
 	// report goes on, saying none is used when those were removed
 	Ever bool `json:"ever,omitempty"`
@@ -132,7 +151,82 @@ func change(f func(r *record)) error {
 
 func path() string { return filepath.Join(settings.Dir(), "shared-groups.json") }
 
-func init() { provider.GroupsGone = forget }
+func init() { provider.GroupsGone, provider.GroupRenamed = forget, renamed }
+
+// renamed has what is kept of group from be kept of to, the id it goes by
+// now: the link it is shared at stays its link, its followers with it.
+func renamed(from, to string) { move(map[string]string{from: to}) }
+
+func move(ids map[string]string) {
+	mu.Lock()
+	defer mu.Unlock()
+	r, err := read()
+	changed := false
+	for from, to := range ids {
+		if m, ok := r.Mine[from]; ok {
+			if was, ok := r.Mine[to]; ok { // of a group that had the id before
+				r.Retired = append(r.Retired, Retired{Mine: was, Group: to, Gone: time.Now().UTC()})
+			}
+			r.Mine[to], changed = m, true
+			delete(r.Mine, from)
+		}
+		if f, ok := r.From[from]; ok {
+			r.From[to], changed = f, true
+			delete(r.From, from)
+		}
+		if p, ok := r.Patterns[from]; ok {
+			r.Patterns[to], changed = p, true
+			delete(r.Patterns, from)
+		}
+	}
+	if err == nil && changed {
+		err = write(r)
+	}
+	if err != nil {
+		log.Printf("groups: %v: renamed groups %v lost their shared links", err, ids)
+	}
+}
+
+// current is shared-groups.json and the ids of the user's groups here. A
+// group renamed by a magpie that left its record behind gets it back: a
+// record of a group that isn't here is of the one that went by its id
+// before (Group.Former), when nothing else is kept of that one.
+func current() (record, map[string]bool, error) {
+	mu.Lock()
+	r, err := read()
+	mu.Unlock()
+	if err != nil || len(r.Mine)+len(r.From) == 0 {
+		return r, nil, err
+	}
+	here, former := map[string]bool{}, map[string]string{}
+	for _, g := range provider.Groups() {
+		if g.Auto || g.Hidden {
+			continue
+		}
+		here[g.ID] = true
+		_, mine := r.Mine[g.ID]
+		_, from := r.From[g.ID]
+		for _, was := range g.Former {
+			if !mine && !from {
+				former[was] = g.ID
+			}
+		}
+	}
+	back := map[string]string{}
+	for _, gid := range slices.Concat(slices.Collect(maps.Keys(r.Mine)), slices.Collect(maps.Keys(r.From))) {
+		if to := former[gid]; to != "" && !here[gid] {
+			back[gid] = to
+		}
+	}
+	if len(back) == 0 {
+		return r, here, nil
+	}
+	move(back)
+	mu.Lock()
+	defer mu.Unlock()
+	r, err = read()
+	return r, here, err
+}
 
 // forget is what a removed group leaves behind: where it was imported
 // from is dropped, and the link it was shared at is set aside (Retired),
@@ -151,6 +245,10 @@ func forget(ids []string) {
 	for _, gid := range ids {
 		if _, ok := r.From[gid]; ok {
 			delete(r.From, gid)
+			changed = true
+		}
+		if _, ok := r.Patterns[gid]; ok {
+			delete(r.Patterns, gid)
 			changed = true
 		}
 		if m, ok := r.Mine[gid]; ok {
@@ -201,10 +299,7 @@ func write(r record) error {
 // Shared is each group the user shared, by its id here, with no token:
 // what the GUI shows. Groups no longer here are left out.
 func Shared() map[string]Mine {
-	mu.Lock()
-	r, _ := read()
-	mu.Unlock()
-	here := groupIDs()
+	r, here, _ := current()
 	out := map[string]Mine{}
 	for gid, m := range r.Mine {
 		if here[gid] {
@@ -217,10 +312,7 @@ func Shared() map[string]Mine {
 
 // Sources are the shared groups the groups here came from, by id here.
 func Sources() map[string]From {
-	mu.Lock()
-	r, _ := read()
-	mu.Unlock()
-	here := groupIDs()
+	r, here, _ := current()
 	out := map[string]From{}
 	for gid, f := range r.From {
 		if here[gid] {
@@ -240,7 +332,7 @@ func groupIDs() map[string]bool {
 	return out
 }
 
-// Publish shares group gid on usemagpie.ai as provider.PublicGroup has
+// Publish shares group gid on usemagpie.ai as provider.PublicShare has
 // it, with meta: at a new link, or, shared already, at its link, as its
 // next version. When another computer put a newer version up there since
 // the one the group here came from, nothing goes up: NewerError.
@@ -259,15 +351,14 @@ func PublishOver(ctx context.Context, gid string, meta Meta, over int) (Mine, er
 	if meta.Title = strings.TrimSpace(meta.Title); meta.Title == "" {
 		return Mine{}, errors.New("a shared group needs a title")
 	}
-	s, err := provider.PublicGroup(gid)
+	s, err := provider.PublicShare(gid)
 	if err != nil {
 		return Mine{}, err
 	}
+	g, _ := groupOf(gid)
 	talkMu.Lock()
 	defer talkMu.Unlock()
-	mu.Lock()
-	r, err := read()
-	mu.Unlock()
+	r, _, err := current()
 	if err != nil {
 		return Mine{}, err
 	}
@@ -284,6 +375,13 @@ func PublishOver(ctx context.Context, gid string, meta Meta, over int) (Mine, er
 		}
 	}
 	body, _ := json.Marshal(send)
+	if len(body) > bodyMost && len(s.Models) > 0 {
+		// the names of what its patterns match never keep a group from
+		// being shared: they go as a number
+		s.Models, s.Unnamed = nil, s.Unnamed+len(s.Models)
+		send["group"] = s
+		body, _ = json.Marshal(send)
+	}
 	var got struct {
 		ID      string `json:"id"`
 		URL     string `json:"url"`
@@ -301,9 +399,11 @@ func PublishOver(ctx context.Context, gid string, meta Meta, over int) (Mine, er
 	var no *siteError
 	if had && status == http.StatusConflict && errors.As(err, &no) && no.Version > 0 {
 		// an update of this computer's whose answer was lost on its way
-		// is there already, and is no other computer's
+		// is there already, and is no other computer's; compared as sent,
+		// so names an older magpie left there (provider.Publicly) are
+		// never taken for already gone
 		p, _, ferr := fetch(ctx, old.ID, old.Token)
-		if ferr != nil || p.Version != no.Version || metaOf(p) != meta || !sameGroup(s, p.Group) {
+		if ferr != nil || p.Version != no.Version || metaOf(p) != meta || p.Group.Group.Name != s.Group.Name || !sameGroup(s, p.Group) {
 			return Mine{}, &NewerError{URL: old.URL, Version: no.Version}
 		}
 		got.Version, err = p.Version, nil
@@ -311,7 +411,8 @@ func PublishOver(ctx context.Context, gid string, meta Meta, over int) (Mine, er
 	if err != nil {
 		return Mine{}, err
 	}
-	m := Mine{Meta: meta, ID: got.ID, URL: got.URL, Token: got.Token, Version: got.Version, At: time.Now().UTC()}
+	m := Mine{Meta: meta, ID: got.ID, URL: got.URL, Token: got.Token, Version: got.Version, At: time.Now().UTC(), Auto: old.Auto, Sum: sumOf(s)}
+	m.Here = sent(g, meta, old, had)
 	if had {
 		m.ID, m.URL, m.Token = old.ID, old.URL, old.Token
 	}
@@ -337,9 +438,7 @@ func PublishOver(ctx context.Context, gid string, meta Meta, over int) (Mine, er
 func Unpublish(ctx context.Context, gid string) error {
 	talkMu.Lock()
 	defer talkMu.Unlock()
-	mu.Lock()
-	r, err := read()
-	mu.Unlock()
+	r, _, err := current()
 	if err != nil {
 		return err
 	}
@@ -408,6 +507,17 @@ type Page struct {
 	Likes       int                  `json:"likes,omitempty"`
 }
 
+// Shared is the page's group read as one pasted from a chat is
+// (provider.ReadShared): the site's word for it is no more than its
+// author's, so it is imported from this and never from Group.
+func (p Page) Shared() (provider.SharedGroup, error) {
+	b, err := json.Marshal(p.Group)
+	if err != nil {
+		return provider.SharedGroup{}, err
+	}
+	return provider.ReadShared(string(b))
+}
+
 // Fetch is shared group id.
 func Fetch(ctx context.Context, id string) (Page, error) {
 	p, _, err := fetch(ctx, id, "")
@@ -455,8 +565,16 @@ type Card struct {
 	Rules       int      `json:"rules,omitempty"`
 	Uses        int      `json:"uses,omitempty"`
 	Likes       int      `json:"likes,omitempty"`
-	// Here is how many of its members this magpie has (provider.MembersHere)
+	// Match are its patterns
+	Match []string `json:"match,omitempty"`
+	// Models are the models its patterns matched for its author, and
+	// Unnamed how many more (provider.SharedGroup)
+	Models  []string `json:"models,omitempty"`
+	Unnamed int      `json:"unnamed,omitempty"`
+	// Here is how many of the Of models it names this magpie can serve
+	// (provider.SharedHere)
 	Here int `json:"here"`
+	Of   int `json:"of"`
 	// Mine: one the user shared; Imported: the id of the group here
 	// imported from it
 	Mine     bool   `json:"mine,omitempty"`
@@ -480,6 +598,11 @@ func sortOf(sort string) string {
 	return "top"
 }
 
+// countFor is how long a page of the gallery is counted for: what others
+// put there doesn't hold up the page, and a group past it shows no count,
+// as one that names no model.
+var countFor = 5 * time.Second
+
 // List is a page of the gallery: sort "top" (most used), "hot" (most
 // popular this week), "liked" (most liked) or "new", any other top; q
 // what the user searches for.
@@ -500,9 +623,17 @@ func List(ctx context.Context, sort, q string, page int) (Gallery, error) {
 		return g, err
 	}
 	mine, from, liked := Shared(), Sources(), Liked()
+	at, count := time.Now(), provider.SharedCounter()
 	for i := range g.Groups {
 		c := &g.Groups[i]
-		c.Here = provider.MembersHere(c.Members)
+		// two of the sharer's own providers are both "custom/*"
+		var match []string
+		for _, p := range c.Match {
+			if !slices.Contains(match, p) {
+				match = append(match, p)
+			}
+		}
+		c.Match = match
 		c.Liked = slices.Contains(liked, c.ID)
 		for _, m := range mine {
 			c.Mine = c.Mine || m.ID == c.ID
@@ -511,6 +642,9 @@ func List(ctx context.Context, sort, q string, page int) (Gallery, error) {
 			if f.ID == c.ID {
 				c.Imported = gid
 			}
+		}
+		if time.Since(at) < countFor {
+			c.Here, c.Of = count(provider.SharedGroup{Group: provider.Group{Members: c.Members, Match: c.Match}, Models: c.Models, Unnamed: c.Unnamed})
 		}
 	}
 	if g.Groups == nil {
@@ -522,22 +656,51 @@ func List(ctx context.Context, sort, q string, page int) (Gallery, error) {
 // Imported records that group gid here was imported from page, for
 // Updates to tell the user of the author's newer versions; one that is
 // shared there by this computer (Mine) took a version another computer
-// put up, and its next update is of that one.
-func Imported(gid string, page Page) error {
+// put up, and its next update is of that one. own is the words of it that
+// stayed the user's (Worded).
+func Imported(gid string, page Page, own Own) error {
 	updates.Lock()
 	updates.at = time.Time{}
 	updates.Unlock()
+	sum, here := sumHere(gid, page), words(gid, own)
 	return change(func(r *record) {
 		if m, ok := r.Mine[gid]; ok && m.ID == page.ID {
-			m.Meta, m.Version, m.At = metaOf(page), page.Version, time.Now().UTC()
+			m.Meta, m.Version, m.At, m.Sum = metaOf(page), page.Version, time.Now().UTC(), sum
+			m.Here = here
 			r.Mine[gid] = m
 			return
 		}
 		if r.From == nil {
 			r.From = map[string]From{}
 		}
-		r.From[gid] = From{ID: page.ID, Version: page.Version, Title: page.Title, At: time.Now().UTC()}
+		r.From[gid] = From{ID: page.ID, Version: page.Version, Title: page.Title, At: time.Now().UTC(), Here: here}
 		r.Ever = true
+	})
+}
+
+// Patterns is what the user took group gid's shared patterns as, when it
+// was imported (KeepPatterns).
+func Patterns(gid string) map[string]string {
+	mu.Lock()
+	defer mu.Unlock()
+	r, _ := read()
+	return r.Patterns[gid]
+}
+
+// KeepPatterns keeps what group gid, just imported, has for the patterns
+// of its share (provider.Imported.Patterns), so its next version has the
+// same and not the share's again.
+func KeepPatterns(gid string, use map[string]string) error {
+	if len(use) == 0 && len(Patterns(gid)) == 0 {
+		return nil
+	}
+	return change(func(r *record) {
+		if r.Patterns == nil {
+			r.Patterns = map[string]map[string]string{}
+		}
+		if r.Patterns[gid] = use; len(use) == 0 {
+			delete(r.Patterns, gid)
+		}
 	})
 }
 
@@ -556,61 +719,91 @@ type Update struct {
 	ID      string `json:"id"`
 	Version int    `json:"version"`
 	Title   string `json:"title,omitempty"`
+	// Own: this computer manages the share (Mine), so the version is one
+	// another computer of the user's shared
+	Own bool `json:"own,omitempty"`
 }
 
-// updates is what Updates asked last, kept an hour: the Routing page asks
-// each time it opens.
+// updates is what Updates asked last, by the shares' ids, kept an hour:
+// the Routing page asks each time it opens.
 var updates struct {
 	sync.Mutex
 	at  time.Time
 	got map[string]Update
 }
 
-// Updates are the groups here whose source has a version newer than the
-// one imported, and than the one the user passed over, by id here.
+// Updates are the groups here whose shared group has a version newer than
+// the one here, by id here: of one imported, than the one the user passed
+// over too.
 func Updates(ctx context.Context) (map[string]Update, error) {
-	from := Sources()
-	updates.Lock()
-	fresh, got := time.Since(updates.at) < time.Hour && updates.got != nil, updates.got
-	updates.Unlock()
-	if fresh {
-		return keep(got, from), nil
+	kept := func() (map[string]Update, bool) {
+		updates.Lock()
+		defer updates.Unlock()
+		return updates.got, time.Since(updates.at) < time.Hour && updates.got != nil
 	}
-	out := map[string]Update{}
-	if Site() == "" || len(from) == 0 {
-		return out, nil
+	if got, fresh := kept(); fresh {
+		return newer(got), nil
+	}
+	// an update of this computer's on its way is no other computer's
+	talkMu.Lock()
+	defer talkMu.Unlock()
+	if got, fresh := kept(); fresh {
+		return newer(got), nil // asked while this one waited
 	}
 	var ids []string
-	for _, f := range from {
-		if !slices.Contains(ids, f.ID) && len(ids) < 50 {
-			ids = append(ids, f.ID)
-		}
+	for _, m := range Shared() {
+		ids = append(ids, m.ID)
+	}
+	for _, f := range Sources() {
+		ids = append(ids, f.ID)
 	}
 	slices.Sort(ids)
-	// asked with no lock held: Imported and PassOver never wait on the
-	// network
-	list, err := versions(ctx, ids)
-	if err != nil {
-		return nil, err
+	ids = slices.Compact(ids)
+	if Site() == "" || len(ids) == 0 {
+		return map[string]Update{}, nil
 	}
-	for gid, f := range from {
+	got := map[string]Update{}
+	// usemagpie.ai reads 50 at a time (site/groups.js), asked with no
+	// other lock held: Imported and PassOver never wait on the network
+	for some := range slices.Chunk(ids, 50) {
+		list, err := versions(ctx, some)
+		if err != nil {
+			return nil, err
+		}
 		for _, u := range list {
-			if u.ID == f.ID {
-				out[gid] = u
-			}
+			got[u.ID] = u
 		}
 	}
 	updates.Lock()
-	updates.at, updates.got = time.Now(), out
+	updates.at, updates.got = time.Now(), got
 	updates.Unlock()
-	return keep(out, from), nil
+	return newer(got), nil
 }
 
-// keep is got, past what each group was imported at and passed over.
-func keep(got map[string]Update, from map[string]From) map[string]Update {
+// seen puts a version asked for on its own (Look) into the answer Updates
+// keeps, so a group's row says what its share sheet just said.
+func seen(u Update) {
+	updates.Lock()
+	defer updates.Unlock()
+	if updates.got != nil {
+		updates.got = maps.Clone(updates.got) // the old one may be being read
+		updates.got[u.ID] = u
+	}
+}
+
+// newer is what got has newer than the groups here: those imported, past
+// what each was imported at and passed over, and those shared from here,
+// past the version each came from.
+func newer(got map[string]Update) map[string]Update {
 	out := map[string]Update{}
-	for gid, u := range got {
-		if f, ok := from[gid]; ok && f.ID == u.ID && u.Version > max(f.Version, f.Seen) {
+	for gid, f := range Sources() {
+		if u, ok := got[f.ID]; ok && u.Version > max(f.Version, f.Seen) {
+			out[gid] = u
+		}
+	}
+	for gid, m := range Shared() {
+		if u, ok := got[m.ID]; ok && u.Version > m.Version {
+			u.Own = true
 			out[gid] = u
 		}
 	}

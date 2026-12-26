@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/yetone/magpie/internal/provider"
 )
@@ -131,7 +133,7 @@ func TestManageFromAnotherComputer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := Imported("mine", p); err != nil {
+	if err := Imported("mine", p, Own{}); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := Sources()["mine"]; ok || Shared()["mine"].Version != 4 {
@@ -200,6 +202,66 @@ func TestLookUnansweredChangesNothing(t *testing.T) {
 	}
 }
 
+// A share an older magpie made names the user's own provider where it says
+// something of a pattern's model. That is no difference from the group a
+// computer has: it is the share's version, its first update goes up, and
+// then the name is gone. Nobody who imported it is told of a newer version
+// for the name.
+func TestOldShareNamesAreNoDifference(t *testing.T) {
+	s := newSite(t)
+	ctx := context.Background()
+	group := func() {
+		home(t)
+		g := provider.Group{ID: "mine", Name: "Mine", Match: []string{"myrelay/*"}, Weights: map[string]int{"myrelay/x": 3}, Off: []string{"myrelay/y"}}
+		if err := provider.SaveGroup(g); err != nil {
+			t.Fatal(err)
+		}
+	}
+	group()
+	m, err := Publish(ctx, "mine", Meta{Title: "My group", Author: "ann", Public: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	token, err := Token("mine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := "PUT /api/groups/" + m.ID
+	if sent := string(s.bodies["POST /api/groups"]); strings.Contains(sent, "myrelay") || !strings.Contains(sent, `"custom/x":3`) {
+		t.Fatalf("shared as %s", sent)
+	}
+	// as an older magpie sent it
+	g := s.groups[m.ID]["group"].(map[string]any)["group"].(map[string]any)
+	g["weights"], g["off"] = map[string]any{"myrelay/x": 3}, []any{"myrelay/y"}
+
+	// one who imported it
+	if err := Imported("mine", Page{ID: m.ID, Version: 1, Title: "My group"}, Own{}); err != nil {
+		t.Fatal(err)
+	}
+	if ups, err := Updates(ctx); err != nil || len(ups) != 0 {
+		t.Errorf("told of %+v (%v)", ups, err)
+	}
+
+	group() // another computer of the user's
+	p, err := Check(ctx, token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gid, sure := Belongs(p); gid != "mine" || !sure {
+		t.Errorf("belongs to %q, sure %v", gid, sure)
+	}
+	got, err := Manage(ctx, token, "mine", nil)
+	if err != nil || got.Version != 1 {
+		t.Fatalf("managed at version %d (%v), want 1", got.Version, err)
+	}
+	if _, err := Publish(ctx, "mine", got.Meta); err != nil {
+		t.Errorf("its first update: %v", err)
+	}
+	if sent := string(s.bodies[put]); strings.Contains(sent, "myrelay") || !strings.Contains(sent, `"custom/x":3`) {
+		t.Errorf("updated as %s", sent)
+	}
+}
+
 // Whose version the other computer's group is, is never assumed: only one
 // added from the share, or the same as it, is at the newest; one imported
 // from it is at the version imported; any other's first update is told of
@@ -216,7 +278,7 @@ func TestManageKnowsWhichVersionTheGroupIs(t *testing.T) {
 		"imported from it a version ago, changed since": {func(t *testing.T, id string) {
 			onAnother(t, "myrelay/y")
 			setGroup(t, "theirs", "myrelay/x")
-			if err := Imported("theirs", Page{ID: id, Version: 1, Title: "My group"}); err != nil {
+			if err := Imported("theirs", Page{ID: id, Version: 1, Title: "My group"}, Own{}); err != nil {
 				t.Fatal(err)
 			}
 		}, "theirs", true, 1},
@@ -429,5 +491,111 @@ func TestUnreadShareSaysNoToken(t *testing.T) {
 	}
 	if len(Shared()) != 0 {
 		t.Error("kept a share whose answer didn't read")
+	}
+}
+
+// A version another computer shared is told of on the group here without
+// its share sheet opened (NG_shiyu on X), until it is taken or replaced;
+// an update of this computer's own never is, nor is one asked about more
+// than once an hour.
+func TestUpdatesTellOfAnotherComputersVersion(t *testing.T) {
+	s := newSite(t)
+	ctx := context.Background()
+	m, _ := shareHere(t)
+	elsewhere := func(version int) {
+		s.mu.Lock()
+		s.groups[m.ID]["version"] = version
+		s.mu.Unlock()
+	}
+	hourPast := func() {
+		updates.Lock()
+		updates.at = time.Time{}
+		updates.Unlock()
+	}
+	told := func(when string, want map[string]Update) {
+		t.Helper()
+		got, err := Updates(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mustJSON(got) != mustJSON(want) {
+			t.Fatalf("%s: Updates = %s, want %s", when, mustJSON(got), mustJSON(want))
+		}
+	}
+	none := map[string]Update{}
+	told("just shared", none)
+	elsewhere(2)
+	told("inside the hour", none)
+	if n := s.count("GET /api/groups"); n != 1 {
+		t.Fatalf("asked %d times inside the hour", n)
+	}
+	// its share sheet, opened meanwhile, asks for itself: the row says so too
+	if st, err := Look(ctx, "mine"); err != nil || st.Newer != 2 {
+		t.Fatalf("Look: %+v %v", st, err)
+	}
+	told("seen in its sheet", map[string]Update{"mine": {ID: m.ID, Version: 2, Title: "My group", Own: true}})
+	hourPast()
+	told("updated on another computer", map[string]Update{"mine": {ID: m.ID, Version: 2, Title: "My group", Own: true}})
+
+	// taken here, from the answer kept too
+	p, err := Fetch(ctx, m.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Imported("mine", p, Own{}); err != nil {
+		t.Fatal(err)
+	}
+	told("taken here", none)
+	// this computer's own update, told of as no other's
+	if _, err := Publish(ctx, "mine", Meta{Title: "My group"}); err != nil {
+		t.Fatal(err)
+	}
+	hourPast()
+	told("updated here", none)
+	// replaced: nothing to tell of without asking again
+	elsewhere(7)
+	hourPast()
+	told("updated on another computer again", map[string]Update{"mine": {ID: m.ID, Version: 7, Title: "My group", Own: true}})
+	if _, err := PublishOver(ctx, "mine", Meta{Title: "My group"}, 7); err != nil {
+		t.Fatal(err)
+	}
+	told("replaced from here", none)
+	// not shared from here any more
+	elsewhere(12)
+	hourPast()
+	if err := Unpublish(ctx, "mine"); err != nil {
+		t.Fatal(err)
+	}
+	told("no longer shared", none)
+}
+
+// More shared groups than usemagpie.ai reads at a time are asked about in
+// turns, and one left out of none.
+func TestUpdatesAskFiftyAtATime(t *testing.T) {
+	s := newSite(t)
+	home(t)
+	r := record{From: map[string]From{}}
+	digits := "abcdefghij"
+	s.groups["zzzzzzzzzzzz"] = map[string]any{"version": 4, "title": "Last"}
+	for i := range 51 {
+		gid := fmt.Sprintf("g%d", i)
+		setGroup(t, gid, "myrelay/x")
+		r.From[gid] = From{ID: "abcdefghij" + string(digits[i/10]) + string(digits[i%10]), Version: 1}
+	}
+	r.From["g50"] = From{ID: "zzzzzzzzzzzz", Version: 1}
+	if err := write(r); err != nil {
+		t.Fatal(err)
+	}
+	most := 0
+	s.seen = func(r *http.Request) { most = max(most, len(strings.Split(r.URL.Query().Get("ids"), ","))) }
+	got, err := Updates(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := s.count("GET /api/groups"); n != 2 || most != 50 {
+		t.Fatalf("asked %d times, of %d at most", n, most)
+	}
+	if len(got) != 1 || got["g50"].Version != 4 || got["g50"].Own {
+		t.Fatalf("Updates = %+v", got)
 	}
 }

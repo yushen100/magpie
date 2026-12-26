@@ -149,6 +149,11 @@ type Config struct {
 	// Usage is whether this computer shares its usage with the others
 	// syncing to the server, and sees theirs (#542)
 	Usage bool `json:"usage,omitempty"`
+	// SessionTitles is whether the titles of the sessions Usage shares the
+	// calls of go too, masked (titles_share.go): a title can quote what the
+	// user wrote. Off unless the user turns it on, and only with Usage. The
+	// choice is this computer's: the setup text doesn't carry it.
+	SessionTitles bool `json:"sessionTitles,omitempty"`
 	// SignIns is whether the subscription accounts and the plugins'
 	// sign-ins go too, with their credentials, inside the file sealed with
 	// Passphrase: off unless the user turns it on
@@ -349,6 +354,9 @@ type state struct {
 	Local  map[string]string `json:"local,omitempty"`
 	Remote map[string]string `json:"remote,omitempty"`
 	Usage  *usageState       `json:"usage,omitempty"`
+	// TitlesLeft is why the titles shared before are still on the server,
+	// after they were turned off (takeTitles)
+	TitlesLeft string `json:"titlesLeft,omitempty"`
 	// Agents is this computer's agents as put, and the others' brought in
 	// (agents.go)
 	Agents *agentsState `json:"agents,omitempty"`
@@ -426,6 +434,9 @@ type state struct {
 	// goes from the other (pluginPlan). Nil when not known (never synced
 	// with them, or a blind write went over), when none is taken for removed.
 	Plugins []string `json:"plugins,omitempty"`
+	// PluginsStay is the plugins another computer removed that stayed here,
+	// as they serve a provider kept on this computer (pluginsStaying).
+	PluginsStay []string `json:"pluginsStay,omitempty"`
 	// Off is the parts the last sync left out (Config.syncs): one synced
 	// again since is joined again, each side's own as on a first sync,
 	// rather than taken as unchanged on both sides while they differ.
@@ -680,6 +691,7 @@ func Configure(c Config) error {
 			}
 			return errors.New("the passphrase is the server's password: the server is sent the password, and could open the file with it. Pick a passphrase of its own")
 		}
+		c.SessionTitles = c.sharesTitles() // turned off with usage, not kept for its next time
 		b, err := json.MarshalIndent(c, "", "  ")
 		if err != nil {
 			return err
@@ -801,10 +813,11 @@ func Off() error {
 			os.Remove(path("sync-state.json"))
 			os.Remove(path(cacheName))
 		} else {
-			st.Error, st.Notice, st.Undo, st.Usage, st.Applied, st.Agents = "", nil, "", nil, nil, nil
+			st.Error, st.Notice, st.Undo, st.Usage, st.TitlesLeft, st.Applied, st.Agents = "", nil, "", nil, "", nil, nil
 			st.Pages = st.Pages.off()
 			saveState(st)
 		}
+		forgetTitles()
 		usage.DropAllShared()          // the others' usage came by sync: it goes with it (#542)
 		library.SetElsewhere(nil, nil) // and so did the others' agents (agents.go)
 		// the pages that came stay: they are this computer's as well
@@ -855,7 +868,9 @@ type View struct {
 	Settings  bool `json:"settings"`
 	Profiles  bool `json:"profiles"`
 	Usage     bool `json:"usage,omitempty"`
-	SignIns   bool `json:"signIns,omitempty"`
+	// SessionTitles is whether its sessions' titles go with Usage
+	SessionTitles bool `json:"sessionTitles,omitempty"`
+	SignIns       bool `json:"signIns,omitempty"`
 	// SignInsExcept are the subscriptions whose sign-ins stay out
 	// (Config.SignInsExcept)
 	SignInsExcept []string `json:"signInsExcept,omitempty"`
@@ -969,6 +984,9 @@ func Status() View {
 		if c.Usage && st.Usage != nil {
 			v.UsageError = st.Usage.Error
 		}
+		if v.UsageError == "" {
+			v.UsageError = st.TitlesLeft
+		}
 		if c.syncs("providers") && st.Locals != nil && !st.Locals.Say.none() {
 			v.Plugins = &st.Locals.Say
 		}
@@ -998,6 +1016,7 @@ func Status() View {
 	}
 	v.Usage, v.SignIns, v.SignInsExcept, v.ProviderSettingsHere = c.Usage, c.SignIns, c.SignInsExcept, c.ProviderSettingsHere
 	v.AgentFiles, v.Pages, v.SignInsPark = c.AgentFiles, c.Pages, c.SignIns && c.SignInsPark
+	v.SessionTitles = c.sharesTitles()
 	if c.Agents {
 		v.Own = ownFields(st)
 	}
@@ -1223,6 +1242,10 @@ func syncRun(ctx context.Context, force bool, expect, take string) (*provider.Si
 	} else {
 		st.Last = time.Now()
 		shareUsage(ctx, c, &st, force)
+		st.TitlesLeft = ""
+		if err := takeTitles(ctx, c); err != nil {
+			st.TitlesLeft = err.Error()
+		}
 		shareAgents(ctx, c, &st, force)
 		shareLocals(ctx, c, &st, force)
 		sharePages(ctx, c, &st, force)
@@ -1336,7 +1359,11 @@ func collect(c Config) (backup.Bundle, error) {
 			return b, fmt.Errorf("the sign-ins couldn't be read: %w", serr)
 		}
 		// the subscriptions left out here never go up
-		b.SignIns, _ = b.SignIns.Except(c.SignInsExcept)
+		out, oerr := c.signInsOut()
+		if oerr != nil {
+			return b, fmt.Errorf("the sign-ins couldn't be read: %w", oerr)
+		}
+		b.SignIns, _ = b.SignIns.Except(out)
 		// and the ones a copy can't carry, kept for this computer alone
 		if perr := withParked(c, &b); perr != nil {
 			return b, fmt.Errorf("the sign-ins couldn't be read: %w", perr)
@@ -1643,6 +1670,7 @@ func take(to *backup.Bundle, from backup.Bundle, part string) {
 			copy.TelegramToken, copy.TelegramChat, copy.TelegramAPI, copy.DiscordWebhook = to.Settings.TelegramToken, to.Settings.TelegramChat, to.Settings.TelegramAPI, to.Settings.DiscordWebhook
 			copy.PushoverToken, copy.PushoverUser = to.Settings.PushoverToken, to.Settings.PushoverUser
 			copy.DingTalkWebhook, copy.DingTalkSecret, copy.ServerChanKey = to.Settings.DingTalkWebhook, to.Settings.DingTalkSecret, to.Settings.ServerChanKey
+			copy.NtfyServer, copy.NtfyTopic, copy.NtfyToken = to.Settings.NtfyServer, to.Settings.NtfyTopic, to.Settings.NtfyToken
 			copy.OTel.Headers = nil
 			if strings.TrimRight(strings.TrimSpace(copy.OTel.Endpoint), "/") == to.Settings.OTel.Endpoint {
 				copy.OTel.Headers = to.Settings.OTel.Headers
@@ -2122,7 +2150,7 @@ func syncOnce(ctx context.Context, c Config, st *state, pv *Plan) error {
 			st.SignIns = local.SignIns.Hashes()
 			st.SignInsKept = local.SignIns.Kept()
 		}
-		st.Plugins = nil
+		st.Plugins, st.PluginsStay = nil, nil
 		if c.syncs("providers") {
 			st.Plugins = pluginNames(local.Plugins)
 		}
@@ -2230,9 +2258,13 @@ func syncOnce(ctx context.Context, c Config, st *state, pv *Plan) error {
 	// plugins removed on one side since the last sync: gone from the other
 	// too, and not brought back by the part that carries them
 	// providers not synced: their plugins neither (they ride that part)
-	var goneHere, goneThere []string
+	var goneHere, goneThere, staying []string
 	if c.syncs("providers") {
 		goneHere, goneThere = pluginPlan(st.Plugins, local.Plugins, remote.Plugins)
+		// but not one that serves a provider kept on this computer
+		if staying, goneThere, err = pluginsStaying(st.PluginsStay, goneThere, local.Plugins, remote.Plugins); err != nil {
+			return err
+		}
 	}
 	if len(goneHere) > 0 && remote.Plugins != nil {
 		kept := without(*remote.Plugins, goneHere)
@@ -2450,7 +2482,7 @@ func syncOnce(ctx context.Context, c Config, st *state, pv *Plan) error {
 			stuck = append(stuck, name)
 		}
 	}
-	if gone := slices.Concat(goneHere, goneThere); len(gone) > 0 && merged.Plugins != nil {
+	if gone := slices.Concat(goneHere, goneThere, staying); len(gone) > 0 && merged.Plugins != nil {
 		kept := without(*merged.Plugins, gone)
 		merged.Plugins = &kept
 	}
@@ -2481,7 +2513,11 @@ func syncOnce(ctx context.Context, c Config, st *state, pv *Plan) error {
 		var plan provider.SignInPlan
 		// the server's of the subscriptions left out here: not put in
 		// here, and going on up as they were, for the others
-		theirs, held := remote.SignIns.Except(c.SignInsExcept)
+		out, err := c.signInsOut()
+		if err != nil {
+			return err
+		}
+		theirs, held := remote.SignIns.Except(out)
 		theirs = theirs.LetGo(letGo(st.SignInsKept, local.SignIns))
 		merged.SignIns, plan, shared = provider.MergeSignIns(local.SignIns, theirs, st.SignIns)
 		merged.SignIns = merged.SignIns.With(held)
@@ -2575,7 +2611,7 @@ func syncOnce(ctx context.Context, c Config, st *state, pv *Plan) error {
 		st.SignInsStay = slices.Clone(signInsStay)
 		st.SignInsKept = local.SignIns.Kept()
 	}
-	st.Plugins = nil
+	st.Plugins, st.PluginsStay = nil, staying
 	if merged.Plugins != nil && c.syncs("providers") {
 		// on both sides now; a removal that failed here stays known, so
 		// the next sync tries it again
