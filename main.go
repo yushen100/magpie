@@ -5,6 +5,10 @@ package main
 import (
 	_ "embed"
 
+	// before the window toolkit asks Windows for a DLL
+	_ "github.com/yetone/magpie/internal/dllguard"
+	// the heap is sampled once in 1 MB from the first inits on
+	_ "github.com/yetone/magpie/internal/heaprate"
 	// the helpers agents start go on one P before the other inits
 	_ "github.com/yetone/magpie/internal/onep"
 

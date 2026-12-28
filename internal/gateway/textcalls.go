@@ -423,6 +423,59 @@ func textCallAt(s string) (at, tail int) {
 	return -1, tail
 }
 
+// plainCallTag is a tag a call written into the text begins or ends with
+// that is a word in angle brackets, and so may be written about too;
+// tokenCallTag is one no prose begins with: a call's own opening
+// (<invoke name=, <function=) or a special token of a chat template left in
+// the text (<|tool_call|>, Kimi's <|tool_calls_section_begin|>, DeepSeek's
+// <｜tool▁calls▁begin｜>, Mistral's [TOOL_CALLS]).
+var (
+	plainCallTag = lazyre.New(`^</?(?:tool_calls?|function_calls?|invoke)\s*>`)
+	tokenCallTag = lazyre.New(`^(?:<invoke\s+name=|<function=|<[|｜]\s*/?tool[_▁]calls?[^\s<>]*>|\[TOOL_CALLS\])`)
+)
+
+// callOpens tells whether line begins with a call written out as text, or
+// with a close left of one. A plain tag with words after it on the line
+// ("<tool_call> tags leak into titles") is prose about the tag, not a call.
+func callOpens(line string) bool {
+	line = strings.TrimSpace(line)
+	if !strings.HasPrefix(line, "<") && !strings.HasPrefix(line, "[") {
+		return false
+	}
+	if m := plainCallTag.FindString(line); m != "" {
+		rest := []rune(line[len(m):])
+		return !(len(rest) > 1 && unicode.IsSpace(rest[0]) && unicode.IsLetter(rest[1]))
+	}
+	if tokenCallTag.MatchString(line) {
+		return true
+	}
+	if n, _ := dsmlMark(line, true); n > 0 {
+		return true
+	}
+	n, _ := nsMark(line, true)
+	return n > 0
+}
+
+// beforeCall is t up to the first line a call written out as text begins
+// (callOpens), "" when it begins with one. A model asked for a short text
+// and offered no tools (a Codex title, description or summary) may write a
+// call all the same, as plain text no parser reads: Qwen3.8 Flash answered
+// a title request <tool_call>…, and the thread was named that (#11715,
+// JJasonSun).
+func beforeCall(t string) string {
+	for at := 0; at < len(t); {
+		end := len(t)
+		if i := strings.IndexByte(t[at:], '\n'); i >= 0 {
+			end = at + i + 1
+		}
+		if callOpens(t[at:end]) {
+			return strings.TrimSpace(t[:at])
+		}
+		at = end
+	}
+	return t
+}
+
 // parseTextCalls reads the calls written in s, which begins with one.
 // ok is false unless every block in it is a call of one of names whose
 // arguments can be read; rest is the text in it that is no call or tag.
@@ -586,11 +639,15 @@ func tagsOnly(s string) bool {
 	return ok && len(calls) == 0 && rest == ""
 }
 
+// spaceMost is how much white space is held back after a call; more than
+// that is handed on.
+const spaceMost = 64 << 10
+
 // spaceBack keeps s, the text about to be handed on, back with what is
 // held or pending when it is only spaces after a call the reply made
 // itself (native).
 func spaceBack(native, holding bool, pending, held, s string) (string, string, string) {
-	if !native || s == "" || strings.TrimSpace(s) != "" {
+	if !native || s == "" || len(pending)+len(s) > spaceMost || strings.TrimSpace(s) != "" {
 		return pending, held, s
 	}
 	if holding {
@@ -993,6 +1050,7 @@ type textCallSee struct {
 	see     func(Event)
 	pending string // the text's end, which may be a mark begun
 	held    string
+	holds   growing // where held is joined
 	holding bool
 	// the reply made a call itself: no call is read out of its text, but
 	// tags left in it (an upstream that made calls of DeepSeek's invokes
@@ -1049,7 +1107,7 @@ func (t *textCallSee) event(ev Event) {
 		s := t.pending + ev.Text
 		t.pending = ""
 		if t.holding {
-			t.held += s
+			t.held = t.holds.add(t.held, "", s)
 			return
 		}
 		at, tail := textCallAt(s)
@@ -1126,6 +1184,7 @@ type textCallTidy struct {
 	buf     []byte
 	pending string
 	held    string
+	holds   growing // where held is joined
 	holding bool
 	native  bool
 	called  map[string]bool // the tools the reply called itself
@@ -1228,7 +1287,7 @@ func (t *textCallTidy) line(line []byte) []byte {
 		s = t.pending + s
 		t.pending = ""
 		if t.holding {
-			t.held += s
+			t.held = t.holds.add(t.held, "", s)
 			s = ""
 		} else if at, tail := textCallAt(s); at >= 0 {
 			t.holding, t.held, s = true, s[at:], s[:at]
