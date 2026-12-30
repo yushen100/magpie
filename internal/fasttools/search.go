@@ -244,29 +244,35 @@ func buildLineMatcher(q query) (lineMatcher, error) {
 	return lineMatcher{re: re, needsLF: true}, nil
 }
 
+// containsFoldASCII says b holds lower, lower-case ASCII, in any case.
+//
+// Each case of its first letter is looked for again only once its last
+// place is passed. Looked for from every place anew, a file of 2 MB with
+// the one case in every byte and the other nowhere took 24 s.
 func containsFoldASCII(b, lower []byte) bool {
 	n := len(lower)
 	if n == 0 {
 		return true
 	}
-	first := lower[0]
-	upper := first
+	if len(b) < n {
+		return false
+	}
+	starts := b[:len(b)-n+1]
+	next := func(c byte, from int) int {
+		if k := bytes.IndexByte(starts[from:], c); k >= 0 {
+			return from + k
+		}
+		return len(starts)
+	}
+	first, upper := lower[0], lower[0]
+	lo, up := next(first, 0), len(starts)
 	if 'a' <= first && first <= 'z' {
 		upper = first - 'a' + 'A'
+		up = next(upper, 0)
 	}
-	for len(b) >= n {
-		lim := b[:len(b)-n+1]
-		i := bytes.IndexByte(lim, first)
-		if upper != first {
-			ulim := lim
-			if i >= 0 {
-				ulim = lim[:i]
-			}
-			if k := bytes.IndexByte(ulim, upper); k >= 0 {
-				i = k
-			}
-		}
-		if i < 0 {
+	for {
+		i := min(lo, up)
+		if i == len(starts) {
 			return false
 		}
 		match := true
@@ -283,9 +289,12 @@ func containsFoldASCII(b, lower []byte) bool {
 		if match {
 			return true
 		}
-		b = b[i+1:]
+		if i == lo {
+			lo = next(first, i+1)
+		} else {
+			up = next(upper, i+1)
+		}
 	}
-	return false
 }
 
 func (m lineMatcher) matchBytes(b []byte) bool {
@@ -471,8 +480,8 @@ var skipDirs = []string{".git", "node_modules", ".hg", ".svn", ".venv", "venv", 
 func listFiles(dir string) ([]string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	cmd := gitCommand(ctx, dir, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
-	if out, err := proc.OutputOf(cmd); err == nil {
+	out, err := gitOutput(ctx, dir, "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+	if err == nil {
 		var files []string
 		for _, f := range bytes.Split(out, []byte{0}) {
 			if len(f) > 0 {
@@ -486,7 +495,7 @@ func listFiles(dir string) ([]string, error) {
 		return slices.Compact(files), nil
 	}
 	var files []string
-	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			if p == dir {
 				return err
@@ -749,6 +758,9 @@ func gitQuery(dir, args string) (string, error) {
 	full = append(full, listed(sub, words[1:])...)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
+	if why := uncpath.GitLedAway(dir); why != "" {
+		return "", fmt.Errorf("the folder's .git leads elsewhere: magpie %s", why)
+	}
 	out, err := proc.CombinedOutputOf(gitCommand(ctx, dir, full...))
 	s := strings.TrimRight(string(out), "\n")
 	if err != nil {
@@ -773,6 +785,15 @@ func gitCommand(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd := proc.CommandContext(ctx, "git", append([]string{"--no-pager", "-c", "safe.bareRepository=explicit", "-C", dir}, args...)...)
 	cmd.Env = gitEnv()
 	return cmd
+}
+
+// gitOutput is what gitCommand prints. git isn't started where the folder's
+// .git leads to a stranger's computer (uncpath.GitLedAway).
+func gitOutput(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	if why := uncpath.GitLedAway(dir); why != "" {
+		return nil, fmt.Errorf("the folder's .git leads elsewhere: magpie %s", why)
+	}
+	return proc.OutputOf(gitCommand(ctx, dir, args...))
 }
 
 // gitEnv is git's environment with nothing that would run a program.

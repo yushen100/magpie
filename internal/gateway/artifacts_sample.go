@@ -570,6 +570,11 @@ func (s *Server) artifactSample(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, artifactSampleBody+1))
 	var c sampleCall
 	if err == nil && len(body) <= artifactSampleBody {
+		if err := tooManyValues(body, valuesMost); err != nil {
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			artifactAPIError(w, http.StatusRequestEntityTooLarge, "prompt_too_large", err.Error())
+			return
+		}
 		err = json.Unmarshal(body, &c)
 	}
 	if err != nil || len(body) > artifactSampleBody {
@@ -917,6 +922,9 @@ func (s *Server) sampleRound(w http.ResponseWriter, r *http.Request, body []byte
 		return true
 	}}
 	keepsSignIn(s.handle(provider.Anthropic))(tap, in)
+	if tap.over != nil {
+		errMsg = tap.over.Error()
+	}
 	if gone || r.Context().Err() != nil {
 		return nil
 	}

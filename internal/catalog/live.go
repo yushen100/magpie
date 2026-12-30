@@ -510,6 +510,9 @@ func Unique(ms []Model) []Model {
 		if m.ChatPDF {
 			k.ChatPDF = true
 		}
+		if m.ChatOffice {
+			k.ChatOffice = true
+		}
 		if k.Ends == "" {
 			k.Ends = m.Ends
 		}
@@ -1263,6 +1266,12 @@ func fetchPage(ctx context.Context, url, key string, anthropic bool, headers map
 	if res.StatusCode != http.StatusOK {
 		return nil, false, "", listRefused(ctx, url, res, b)
 	}
+	return ReadPage(url, b, headers)
+}
+
+// ReadPage reads b, a page of the model list at url asked with headers; on
+// its own for a list with rules beside it (provider.nexusModels).
+func ReadPage(url string, b []byte, headers map[string]string) ([]Model, bool, string, error) {
 	var v struct {
 		Data    []liveModel `json:"data"`
 		Models  []liveModel `json:"models"`
@@ -1539,6 +1548,7 @@ func fetchPage(ctx context.Context, url, key string, anthropic bool, headers map
 			m.Prefers = p[0]
 		}
 		m.ChatPDF = r.ChatPDF
+		m.ChatOffice = r.ChatOffice
 		m.Types = openAITypes(r.Types)
 		for _, s := range []*string{&m.Name, &m.Plain, &m.Shown, &m.By, &m.ByShown} {
 			*s = termsafe.Line(*s)
@@ -1707,6 +1717,9 @@ type liveModel struct {
 	// whether the remote magpie safely accepts inline PDFs as Chat file
 	// parts for this model (Model.ChatPDF)
 	ChatPDF bool `json:"magpie_chat_pdf"`
+	// whether the remote magpie safely accepts inline Office/OpenDocument
+	// files as Chat file parts for this model (Model.ChatOffice)
+	ChatOffice bool `json:"magpie_chat_office"`
 	// the protocol family PipeLLM routes the model by: openai, anthropic
 	// or gemini
 	TypeTarget string `json:"type_target"`

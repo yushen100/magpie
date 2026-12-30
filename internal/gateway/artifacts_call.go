@@ -253,6 +253,10 @@ func (s *Server) artifactCall(w http.ResponseWriter, r *http.Request) {
 		artifactAPIError(w, http.StatusRequestEntityTooLarge, "invalid_argument", "call payload exceeds 10 MiB")
 		return
 	}
+	if err := tooManyValues(body, valuesMost); err != nil {
+		artifactAPIError(w, http.StatusRequestEntityTooLarge, "invalid_argument", err.Error())
+		return
+	}
 	var c struct {
 		Token       string           `json:"t"`
 		Op          string           `json:"op"` // "start" | "turn" | "toolResult" | "config" | "end"
@@ -846,6 +850,9 @@ func (s *Server) runCallModelTurn(r *http.Request, cs *callSession, userText, fr
 	}}
 
 	keepsSignIn(s.handle(provider.Anthropic))(tap, in)
+	if tap.over != nil {
+		errMsg = tap.over.Error()
+	}
 	if errMsg != "" {
 		return "", nil, callVoice{}, sampleRefuse(http.StatusBadGateway, sampleCode(tap.status, errType, errMsg), errMsg)
 	}

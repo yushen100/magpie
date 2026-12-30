@@ -38,7 +38,21 @@ func mediaMembers(ref, kind string) (provider.Group, []provider.Member, bool) {
 	if !bareRef(ref) {
 		return provider.Group{}, nil, false
 	}
-	if g, ms, ok := provider.KindGroup(kind, ref, servesKind(kind)); ok && len(ms) > 1 {
+	if gid, ok := provider.GroupFor(ref); ok {
+		if g, ms, ok := provider.FindGroupAlso(gid, keptByMediaGroup(kind)); ok && !g.Auto && len(ms) > 0 {
+			serves := servesKind(kind)
+			var matched []provider.Member
+			for _, m := range ms {
+				if serves(m.Provider, m.Model) || audioKind(m.Provider, m.Model) == kind {
+					matched = append(matched, m)
+				}
+			}
+			if len(matched) > 0 {
+				return g, matched, true
+			}
+		}
+	}
+	if g, ms, ok := bareKindGroup(ref, kind); ok && len(ms) > 1 {
 		return g, ms, true
 	}
 	return provider.Group{}, nil, false
@@ -246,7 +260,8 @@ func bareRef(ref string) bool {
 // id: its fetched list says so (catalog.LiveServing; Videomakers for
 // videos), its chat list has an id that says so (another magpie's list,
 // which keeps them as it lists them), or, for embeddings and rerank, its
-// preset names it (PlanRetrieval).
+// plugin lists it (PluginRetrievalModels) or its preset names it
+// (PlanRetrieval).
 func servesKind(kind string) func(p provider.Provider, model string) bool {
 	is := func(m catalog.Model, model string) bool { return m.ID == model }
 	if kind == KindDecision {
@@ -276,21 +291,35 @@ func servesKind(kind string) func(p provider.Provider, model string) bool {
 		if kind == catalog.ServesTranscription && !p.ListsOff() && p.TranscribesCodex() && p.OwnModelID(model) == provider.CodexTranscriber {
 			return true
 		}
+		// an embedding or rerank model only its plugin's own list has,
+		// where the chat list leaves it out (#10417)
+		if slices.ContainsFunc(p.PluginRetrievalModels(kind), func(m catalog.Model) bool { return is(m, model) }) {
+			return true
+		}
 		return slices.ContainsFunc(p.PlanRetrieval(kind), func(m catalog.Model) bool { return is(m, model) })
 	}
 }
 
 // RetrievalModels are the embedding or rerank models, kind's, p serves
 // on /v1/embeddings or /v1/rerank by their own ids: those its fetched
-// list says are of that API (catalog.LiveServing), then those its preset
-// names (PlanRetrieval), each id once. They need no pick: the routes take
+// list says are of that API (catalog.LiveServing), those its plugin
+// lists (PluginRetrievalModels), then those its preset names
+// (PlanRetrieval), each id once. They need no pick: the routes take
 // them as listed.
 func RetrievalModels(p provider.Provider, kind string) []catalog.Model {
 	ms := slices.Clone(catalog.LiveServing(p.ID, kind))
-	for _, m := range p.PlanRetrieval(kind) {
+	add := func(m catalog.Model) {
 		if !slices.ContainsFunc(ms, func(x catalog.Model) bool { return x.ID == m.ID }) {
 			ms = append(ms, m)
 		}
+	}
+	// a plugin's chat list leaves out the models that serve only another
+	// API (pluginTalks, #3279), so its own list is read here too (#10417)
+	for _, m := range p.PluginRetrievalModels(kind) {
+		add(m)
+	}
+	for _, m := range p.PlanRetrieval(kind) {
+		add(m)
 	}
 	return ms
 }
@@ -327,13 +356,82 @@ func mediaGroupFirst(ref, kind string) (provider.Provider, string, bool) {
 		return provider.Provider{}, "", false
 	}
 	if _, ms, ok := mediaMembers(ref, kind); ok && len(ms) > 0 {
+		serves := servesKind(kind)
+		for _, m := range ms {
+			if serves(m.Provider, m.Model) || audioKind(m.Provider, m.Model) == kind {
+				return m.Provider, m.Model, true
+			}
+		}
 		return ms[0].Provider, ms[0].Model, true
 	}
 	if provider.IsGroupRef(ref) {
 		return provider.Provider{}, "", false
 	}
-	if _, ms, ok := provider.KindGroup(kind, ref, servesKind(kind)); ok {
+	if _, ms, ok := bareKindGroup(ref, kind); ok {
 		return ms[0].Provider, ms[0].Model, true
 	}
 	return provider.Provider{}, "", false
+}
+
+// The bands bareMediaRank puts a bare media model's candidates in. Those
+// past the hidden one are kept so the refusal says why.
+const (
+	bareMediaRankOpen   = iota // listed, the model ticked and enabled
+	bareMediaRankHidden        // the provider Unlisted, or the model unticked in its editor
+	bareMediaRankOff           // the model disabled in Settings › Models: 403
+	bareMediaRankBarred        // the provider kept from the agent asking (barredFor)
+	bareMediaRankNone          // no candidate
+)
+
+// bareMediaRank orders the providers a bare media model id could mean;
+// within a band they keep provider.All's order. hidden is whether model is
+// unticked in p's editor.
+func bareMediaRank(p provider.Provider, model string, hidden bool) int {
+	if _, off := modelOff(p, model, p.ID+"/"+model); off {
+		return bareMediaRankOff
+	}
+	if p.Unlisted || hidden {
+		return bareMediaRankHidden
+	}
+	return bareMediaRankOpen
+}
+
+// videoRank is bareMediaRank of p's video model.
+func videoRank(p provider.Provider, model string) int {
+	return bareMediaRank(p, model, p.VideomakerHidden(model))
+}
+
+// retrievalRank is bareMediaRank of p's model of another API that is no
+// chat, image or video: embeddings, rerank, audio.
+func retrievalRank(p provider.Provider, model string) int {
+	return bareMediaRank(p, model, p.APIModelHidden(model))
+}
+
+// bareKindGroup is provider.KindGroup for a model's bare name. A group of
+// only unlisted or unticked providers gives way to an open one given the
+// model by hand (resolvedAhead), but for a video: a model by hand is none
+// magpie can film with, so there the group stays.
+func bareKindGroup(ref, kind string) (provider.Group, []provider.Member, bool) {
+	g, ms, ok := provider.KindGroup(kind, ref, servesKind(kind))
+	if ok && len(ms) > 0 && kind != provider.KindVideo {
+		if _, _, ahead := resolvedAhead(ref, retrievalRank(ms[0].Provider, ms[0].Model)); ahead {
+			return provider.Group{}, nil, false
+		}
+	}
+	return g, ms, ok
+}
+
+// resolvedAhead is the provider the bare id of such a model resolves to as
+// a chat model does, when it ranks before best: an open provider given
+// the model by hand, whose list doesn't name it, comes before an unlisted
+// one whose list does.
+func resolvedAhead(id string, best int) (provider.Provider, string, bool) {
+	if best == bareMediaRankOpen {
+		return provider.Provider{}, "", false
+	}
+	p, model, ok := provider.Resolve(id)
+	if !ok || retrievalRank(p, model) >= best {
+		return provider.Provider{}, "", false
+	}
+	return p, model, true
 }

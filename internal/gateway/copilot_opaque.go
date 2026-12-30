@@ -195,6 +195,8 @@ func withCopilotOpaque(p provider.Provider, to provider.Protocol, body []byte) [
 		return body
 	}
 	user, model := p.Account.User, modelOf(body)
+	kept := map[string]string{} // what each call id has, read once
+	var said copies
 	return editMessages(body, []string{"tool_calls"}, func(m map[string]json.RawMessage) bool {
 		var role string
 		decodeJSON(m["role"], &role)
@@ -211,7 +213,12 @@ func withCopilotOpaque(p provider.Provider, to provider.Protocol, body []byte) [
 			return false
 		}
 		for _, c := range calls {
-			if o := keptOpaque(user, model, c.ID); o != "" {
+			o, ok := kept[c.ID]
+			if !ok {
+				o = keptOpaque(user, model, c.ID)
+				kept[c.ID] = o
+			}
+			if o != "" && said.take(c.ID, len(o)) {
 				m["reasoning_opaque"], _ = marshalPlain(o)
 				return true
 			}
@@ -248,6 +255,9 @@ type opaqueChoice struct {
 	opaque string
 	ids    []string
 	kept   map[string]string
+	// the first n of ids are kept with the opaque with
+	n    int
+	with string
 }
 
 func (t *copilotOpaqueTap) Read(p []byte) (int, error) {
@@ -350,7 +360,12 @@ func (t *copilotOpaqueTap) keep(c *opaqueChoice) {
 	if c.opaque == "" {
 		return
 	}
-	for _, id := range c.ids {
+	if c.with != c.opaque {
+		c.with, c.n = c.opaque, 0
+	}
+	ids := c.ids[c.n:]
+	c.n = len(c.ids)
+	for _, id := range ids {
 		if c.kept[id] == c.opaque {
 			continue
 		}

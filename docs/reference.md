@@ -732,6 +732,18 @@ at a URL on the gateway kept for an hour (the same key reads it), a video at
 (provider/model, one of those the tool's schema lists, for `magpie tool`
 `--model`). Left out, the one in Settings is used. One that isn't listed, or
 that a gateway key may not use, is refused with the models that may be used.
+`generate_video`'s `vendor_params` is an object of the model vendor's own
+fields, sent as they are: `{"aspect_ratio": "9:16"}` for a relay's model that
+takes no `size` (`magpie tool generate_video "a kite" --vendor-params
+'{"aspect_ratio": "9:16"}'`). No `size` is sent unless one is given.
+`generate_image` takes the same, for what its other arguments don't cover:
+`{"negative_prompt": "text", "seed": 42}`, or `{"output_format": "gif",
+"frame_count": 9}` for a model that draws GIFs. The images API
+(`/v1/images/generations`, `/v1/images/edits`) sends such fields on too. A
+GPT Image or DALL·E model gets only those OpenAI documents, a model on
+Alibaba Cloud's own API `negative_prompt`, `prompt_extend`, `seed` and
+`watermark`, one on OpenRouter those of its Image API; a ChatGPT account,
+Copilot, Grok, Gemini, ModelScope and a model that draws in chat get none.
 
 Magpie Image Recognition (*Library → MCP → Discover*, or
 `/mcp/magpie/vision` as an HTTP MCP server) has `read_video` beside
@@ -2952,8 +2964,11 @@ each of these groups ordered by the share used.
   plan, or whose model costs nothing there, go first, the one whose free
   quota is lost soonest first: at its next reset, or when its credits
   expire if sooner. For an account that also has weekly or monthly quota,
-  its 5-hour reset doesn't count. A paid one takes requests only when no
-  free one has quota left, the paid as Quota first orders them. An image,
+  its 5-hour reset doesn't count. A model that costs nothing goes by its
+  own free tokens' reset where the account's card tells one (WorkBuddy
+  AI's 24-hour tokens), not by the plan's credits. A paid one takes
+  requests only when no free one has quota left, the paid as Quota first
+  orders them. An image,
   video, speech, transcription, embedding or rerank model counts as free
   only where its provider or you say so: a public list's price of 0 is as
   often one it lacks.
@@ -3992,7 +4007,8 @@ computer too: a request without a key is refused 401 even on loopback, a
 browser page or app the gateway otherwise lets in there (Origin `null`, an
 app's scheme, a `*.localhost` page) included; a read-only key 403
 `gateway_key_read_only`; a key held to a budget, models or accounts 403
-`gateway_key_held`, whether or not it is told quotas. The account is
+`gateway_key_held`, whether or not it is told quotas, and so is a
+short-lived key, held to anything or not. The account is
 always named (400 without `user`). A second ask for the same account
 while one is out is answered 409. Another magpie's Codex card uses this,
 and so can an app reading `/v1/magpie/quotas/cards`, such as a DSH
@@ -4011,8 +4027,8 @@ with `why` `container`, `package` (with `manager` and `command`),
 automatic updates off here, or a build that isn't a release, nothing is
 asked. Like the Codex reset, it takes an enabled gateway key with full
 access, from this computer too, and never answers a browser page: a
-read-only key is refused 403 `gateway_key_read_only` and a held key 403
-`gateway_key_held`.
+read-only key is refused 403 `gateway_key_read_only`, and a held or a
+short-lived key 403 `gateway_key_held`.
 
 A Remote magpie can also be pushed its update from here, for a computer
 whose own link to GitHub is poor: a saved Remote magpie's editor shows
@@ -4874,13 +4890,50 @@ release with `gh release edit` while the release is among the newest 100
 (about a day of releases); the feed's ledger reads them every quarter
 hour. A release is never marked prerelease for this.
 
-From source:
+### A Mac on an older macOS
 
-```sh
-go install github.com/yetone/magpie@latest
+When a release's `magpie.app` needs a newer macOS than the one before it
+did, the last line of its `SHA256SUMS` says so, under the same signature:
+
+```
+# magpie.app needs macOS 13.0 or newer; the last for an older macOS is 0.1.8049
 ```
 
-or build locally:
+magpie on a Mac with an older macOS than that stays on the last version it
+runs, or updates to it: it asks the feed again with `older=1` (`older=2`
+when that one's app is too new as well, and so on) and takes the answer
+only when it is the version the line names. The Version row then says
+*Up to date for macOS 12.7.6 · 0.1.8200 needs macOS 13 or newer*, one
+notification says it once, and `magpie update` says it too. Where the line
+is missing or can't be read, or the Mac's version can't, the release is
+taken as any other. The app itself is looked at once more after the
+download: one whose `Info.plist` asks for a newer macOS isn't put in. Only
+the app is held to this; the terminal's `magpie` isn't.
+
+A magpie from before this would install such a release on any macOS. It is
+known by its `User-Agent`, Go's own (`Go-http-client/…`, where one since
+says `magpie`), and the feed hands it the version the line names, on every
+system, as it doesn't say which it runs on. That version knows the line and
+asks for the newest from there. One that reads its updates from GitHub
+isn't held back.
+
+### From source
+
+With Go and git:
+
+```sh
+git clone --depth 1 https://github.com/yetone/magpie
+cd magpie
+make install          # the desktop app, into $GOBIN or $(go env GOPATH)/bin
+```
+
+Without make, as on Windows, run `go install -tags production .` in the
+clone. `go install github.com/yetone/magpie@latest` doesn't work: Go installs
+no program by its address when its `go.mod` replaces modules, and magpie's
+replaces some with its own copies in `third_party/`. A build from source
+doesn't update itself: `git pull`, then install again.
+
+To build in the clone without installing:
 
 ```sh
 make build            # ./magpie with the desktop app (needs cgo + the platform webview)
@@ -5700,7 +5753,12 @@ page goes with all its versions, sealed with the passphrase:
 
 - A page's data, comments, permissions and shared link stay on their own
   machine, and so does a version with more than 32 MiB of new files. The
-  status names the pages whose newest version is one of those.
+  status names the pages whose newest version is one of those. **Largest page
+  to sync** in the sync's section raises that to 128 MB, 512 MB or 1 GB for
+  the pages of this machine (`magpie webdav page-size 32|128|512|1024`, the
+  same for `s3`, `azure`, `drive` and `github`). Such a version goes in parts
+  of 8 MiB, over several syncs if it has to, and the other machines take it
+  whatever they are set to, from a magpie that knows of parts on.
 - A page deleted on one machine is deleted on the others. Where it has data,
   comments or a shared link, it is archived instead.
 - When two machines change the same page before they sync, both pages are kept:
@@ -5868,9 +5926,10 @@ MAGPIE_OTEL_ENABLED=true MAGPIE_OTEL_ENDPOINT=http://localhost:4318 magpie serve
   exports (the app, or `magpie serve`), so restart it after changing them.
 
 For Langfuse, pick **Collector › Langfuse**, then the host (Cloud EU
-`https://cloud.langfuse.com`, Cloud US `https://us.cloud.langfuse.com`, or
-**Self-hosted** with your own address, which also takes another Langfuse
-Cloud region such as `https://jp.cloud.langfuse.com`) and the project's public
+`https://cloud.langfuse.com`, Cloud US `https://us.cloud.langfuse.com`, Cloud
+Japan `https://jp.cloud.langfuse.com`, or **Self-hosted** with your own
+address, which also takes any other Langfuse Cloud address, such as
+`https://hipaa.cloud.langfuse.com`) and the project's public
 and secret keys (Langfuse › Settings › API Keys). magpie saves them as the
 endpoint `<host>/api/public/otel` and the header
 `Authorization: Basic <base64(public-key:secret-key)>`, kept with the other

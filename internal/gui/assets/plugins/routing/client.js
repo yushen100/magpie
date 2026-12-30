@@ -148,7 +148,7 @@ function routingPage(part) {
   const hubSub = el("small"), chip = el("i");
   hub.append(logo, el("b", "", "magpie"), hubSub, chip);
   const list = el("ol", "rt-accts");
-  const listHold = { key: "", hs: [], t: 0, f: 0, on: false, ways: "", wayAt: 0, go: 0 }; // its room held (holdList)
+  const listHold = { key: "", hs: [], t: 0, f: 0, on: false, ways: "", wayAt: 0, go: 0, low: null }; // its room held (holdList)
   // the magpies fly over the nodes, the wires run under them
   const sky = document.createElementNS(NS, "svg");
   sky.setAttribute("class", "rt-sky");
@@ -2566,7 +2566,7 @@ function routingPage(part) {
   const isOpen = (k, dflt) => keysShut.has(k) ? false : keysOpen.has(k) ? true : dflt;
   function keepOpen(k, open) {
     // the reader's own fold: the list's held room goes (holdList)
-    listHold.hs = [];
+    listHold.hs = []; listHold.low = null;
     list.style.minHeight = "";
     if (open) { keysOpen.add(k); keysShut.delete(k); } else { keysOpen.delete(k); keysShut.add(k); }
     keepFolds();
@@ -3397,22 +3397,9 @@ function routingPage(part) {
     } else if (p && w.kind === "key") i = keyRank(p, w.id);
     return i >= 0 ? i : (p ? 1000 : 0) + (w.rank || 0);
   }
-  // keyRank is where a key is in its provider's list, by an index made
-  // once for the list: a sort of a route's hundreds of keys asked it for
-  // each comparison, and each looked through every key (#3164). An index
-  // the list has moved under (a drag reorders it in place) is made again.
-  const keyRanks = new WeakMap(); // keyList → { n, at: key id → place }
-  function keyRank(p, id) {
-    const ks = p.keyList || [], pre = p.id + "#";
-    if (!id.startsWith(pre)) return -1;
-    const kid = id.slice(pre.length);
-    let x = keyRanks.get(ks), i = x?.n === ks.length ? x.at.get(kid) : undefined;
-    if (!x || x.n !== ks.length || (i !== undefined && ks[i]?.id !== kid)) {
-      keyRanks.set(ks, x = { n: ks.length, at: new Map(ks.map((k, j) => [k.id, j])) });
-      i = x.at.get(kid);
-    }
-    return i ?? -1;
-  }
+  // keyRank is where a key is in its provider's list: asked for by each
+  // comparison of a sort of a route's hundreds of keys (keyPlace, #3164)
+  function keyRank(p, id) { return id.startsWith(p.id + "#") ? keyPlace(p, id.slice(p.id.length + 1)) : -1; }
 
   // seated: a route's accounts and keys each in a place of its own, not in
   // the order routing weighed them this time — the group's members in the
@@ -3472,15 +3459,26 @@ function routingPage(part) {
   // heading of the first group to have it, and the second group's heading
   // went without it (Norethcy on X: groups A and B both had P's model a,
   // and with both in use, B showed no a)
-  const seatRow = (r, x) => wayOf(r) + "\u0004" + seat(x);
+  const rowAt = (way, x) => way + "\u0004" + seat(x);
+  const seatRow = (r, x) => rowAt(wayOf(r), x);
   // tried is the seat a try went to. A try's fixed is the effort it was
   // sent at by force — the member's own, or one its agent asked in the
   // model's id (a Claude Code tier at high) — where its seat's is the
   // member's own only, so a member following the group's effort is found by
   // its key and model (#865)
-  const tried = (r, tr) => r.order.find((x) => seat(x) === seat(tr))
-    || r.order.find((x) => x.id === tr.id && (x.model || "") === (tr.model || ""))
-    || r.order.find((x) => x.id === tr.id);
+  // Looked for once a try: each drawing asked for every kept request's
+  // tries, ten times a second, and went through its hundreds of keys
+  const triedAt = new WeakMap(); // a try → { order, key, w }
+  const tried = (r, tr) => {
+    if (!r.order.length) return undefined;
+    const key = seat(tr), was = triedAt.get(tr);
+    if (was && was.order === r.order && was.key === key) return was.w;
+    const w = r.order.find((x) => seat(x) === key)
+      || r.order.find((x) => x.id === tr.id && (x.model || "") === (tr.model || ""))
+      || r.order.find((x) => x.id === tr.id);
+    triedAt.set(tr, { order: r.order, key, w });
+    return w;
+  };
   // tryseat is the row a try went to, on its route's way (seatRow)
   const tryseat = (r, tr) => seatRow(r, tried(r, tr) || tr);
   // made once for each route's list, which a trace update replaces whole
@@ -3521,7 +3519,10 @@ function routingPage(part) {
   // wayOf is the route a request went by, as the stage heads it: its
   // routing group, or the provider its model is of. A key of its own, no
   // ">" in it, as a group in the group's way down is joined by them.
-  const wayOf = (r) => "\u0002" + (r.group ? "g:" + r.group.id : "p:" + r.provider).replace(/>/g, "\u0003");
+  const wayOf = (r) => {
+    const way = r.group ? "g:" + r.group.id : "p:" + r.provider;
+    return "\u0002" + (way.includes(">") ? way.replace(/>/g, "\u0003") : way);
+  };
   let ways = null; // with more than one route on the stage, or one too tall for it, each one's heading: way → info
   // A route whose rows, open, are LONG or more and run past the foot of
   // the window gets its heading, folded, alone on the stage too
@@ -3994,10 +3995,22 @@ function routingPage(part) {
     if (!shown()) return;
     const rs = staged();
     if (!rs.length) return;
+    // A name is looked for among all its provider's keys, and the requests
+    // on the stage mostly have the same seats: asked once a seat, not once
+    // a request, or fifteen requests over 800 keys take five million steps
+    // a poll
+    const names = new Map();
+    const named = (w) => {
+      const was = names.get(w.id);
+      if (was && was.w.kind === w.kind && was.w.provider === w.provider && was.w.who === w.who && was.w.name === w.name) return was.name;
+      const name = who(w);
+      names.set(w.id, { w, name });
+      return name;
+    };
     const from = () => [cur, pinned, day, rp, purpose.join(), document.documentElement.lang, ...rs,
-      ...rs.flatMap((r) => [...r.order, ...(r.left || [])].map(who))];
-    const now = from(), same = now.length === builtFrom.length && now.every((x, i) => x === builtFrom[i]);
-    if (force === "back" ? !same : force) steady(() => rebuild(rs, true));
+      ...rs.flatMap((r) => [...r.order, ...(r.left || [])].map(named))];
+    const same = () => { const now = from(); return now.length === builtFrom.length && now.every((x, i) => x === builtFrom[i]); };
+    if (force === "back" ? !same() : force) steady(() => rebuild(rs, true));
     else rebuild(rs, false);
     builtFrom = from(); // as built: rebuild takes cur from the routes
   }
@@ -4254,16 +4267,29 @@ function routingPage(part) {
     ways = byWay.size > 1 || [...byWay.keys()].some(tallNow) ? wayInfos(rs) : null;
     const wayAt = new Map();
     for (const [w, ks] of byWay) for (const k of ks) {
-      for (const x of seated(latest.get(k))) { const id = seatRow(latest.get(k), x); if (!has.has(id)) { has.add(id); ids.push(id); wayAt.set(id, w); } }
+      for (const x of seated(latest.get(k))) { const id = rowAt(w, x); if (!has.has(id)) { has.add(id); ids.push(id); wayAt.set(id, w); } }
     }
     // each row is the one seated drew: in order, else left as itself, never
     // the same account left again as held by another group in the group,
     // whose via names that group (abcd___1 on Discord: A组, B组 and C组
     // in one group each had their account under the last group's heading)
-    for (const r of rs) {
-      const mine = new Map(), left = r.left || [];
-      for (const w of [...r.order, ...left.filter((x) => !x.held), ...left.filter((x) => x.held)]) if (!mine.has(seatRow(r, w))) mine.set(seatRow(r, w), w);
-      for (const [id, w] of mine) { wOf.set(id, w); rOf.set(id, r.id); gOf.set(id, r.group?.id || ""); }
+    // The latest request a seat is in says what its row shows, so they are
+    // gone through from the latest on, and one that went the way of a later
+    // one over the same seats has nothing to add: with 800 keys each of 30
+    // kept requests was read through at every update
+    const read = new Set();
+    for (let i = rs.length - 1; i >= 0; i--) {
+      const r = rs[i], left = r.left || [], way = wayOf(r);
+      const same = [way, setOf(r), left.length ? setOf({ order: left }) : ""].join("\u0005");
+      if (read.has(same)) continue;
+      read.add(same);
+      const mine = new Set();
+      for (const w of [...r.order, ...left.filter((x) => !x.held), ...left.filter((x) => x.held)]) {
+        const id = rowAt(way, w);
+        if (mine.has(id)) continue;
+        mine.add(id);
+        if (!wOf.has(id)) { wOf.set(id, w); rOf.set(id, r.id); gOf.set(id, r.group?.id || ""); }
+      }
     }
     // where each was, of those on the stage: a key folded away was nowhere
     const before = new Map([...[...rows].map(([id, row]) => [id, row.li]), ...[...folds].map(([k, f]) => ["\u0001" + k, f.li])]
@@ -4407,8 +4433,8 @@ function routingPage(part) {
     // a route gone from the stage took its rows with it: the list keeps its
     // room, read with the rows just read, before anything is moved (once
     // what it reads is there: storyW is declared further down)
-    const room = [listHold.key, listHold.hs];
-    if (listHold.on) holdList();
+    const room = [listHold.key, listHold.hs, listHold.low];
+    if (listHold.on) holdList(true);
     // each slides from there by its transform's transition (routing.css),
     // which says how far it has come (slid) without the page being laid
     // out to read it. A slide made with li.animate() instead painted the
@@ -4485,7 +4511,7 @@ function routingPage(part) {
     // reads them once the stage's width is known, which a trace
     // answering late, on a loaded machine, lets come first)
     if (again) {
-      listHold.hs = listHold.key === m.room[0] ? m.room[1] : [];
+      [listHold.hs, listHold.low] = listHold.key === m.room[0] ? m.room.slice(1) : [[], null];
       list.style.minHeight = "";
       steady(() => rebuild(m.rs, false));
       render();
@@ -5061,7 +5087,7 @@ function routingPage(part) {
     // its bar, and what the one picked did on a line under that, shown
     // while folded (open, that one's own row says it). A group in the
     // group heading them (no lines of its own) says it all in one.
-    const together = (f, ms, sum) => {
+    const together = (f, ms, sum, most = Infinity) => {
       const has = (m, c) => m.li.classList.contains(c);
       const on = ms.find((m) => has(m, "now")) || ms.find((m) => has(m, "on")), resting = ms.filter((m) => has(m, "rest")).length;
       const held = ms.filter((m) => !has(m, "rest") && has(m, "left")).length; // at a cap, or used up (#2129)
@@ -5069,7 +5095,7 @@ function routingPage(part) {
       // a fold's head says how many it has: "4 available" beside "4
       // accounts" says it again, so it counts them only when some can't
       // take requests
-      if (resting + held < ms.length && (!f.wn || resting + held)) counts.push(t("{n} available", { n: ms.length - resting - held }));
+      if (resting + held < ms.length && (!f.wn || resting + held)) counts.push(t("{n} available", { n: Math.min(ms.length - resting - held, most) }));
       if (resting) counts.push(t("{n} resting", { n: resting }));
       if (held) counts.push(t("{n} held", { n: held }));
       const did = on ? on.pick?.textContent || (f.wn ? "" : on.st.textContent) : "";
@@ -5119,13 +5145,35 @@ function routingPage(part) {
       f.li.classList.toggle("rest", all);
       f.wire.classList.toggle("rest", all);
     }
+    // onUnder: a group's members on under a heading, its own or a group's
+    // in it, as the head counts them. The rows are keys and accounts, so a
+    // member with several has several: one group read "26 on" in the head
+    // and "43 on" on its heading (#11825)
+    const onUnder = (key) => {
+      const own = key.startsWith("\u0002"), way = own ? key.split(">")[0] : "", sub = own ? key.slice(way.length + 1) : key;
+      const g = rs.findLast((x) => !own || wayOf(x) === way)?.group, via = g?.via || [];
+      return (g?.members || []).filter((_, i) => !sub || via[i] === sub || via[i]?.startsWith(sub + ">"));
+    };
+    // asMembers: of ms, as many rows of a model as members are of it: the
+    // one answering first, then those that can, then what holds the rest
+    const asMembers = (ms, on) => {
+      const has = (m, c) => m.li.classList.contains(c), left = new Map();
+      const rank = (m) => has(m, "now") ? 0 : has(m, "on") ? 1 : has(m, "rest") ? 4 : has(m, "left") ? 3 : 2;
+      return [...ms].sort((a, b) => rank(a) - rank(b)).filter((m) => {
+        const k = m.w.provider + "/" + m.w.model;
+        const n = left.get(k) ?? (on.filter((id) => id === k || id.startsWith(k + ":") || id.startsWith(k + "#")).length || 1);
+        left.set(k, n - 1);
+        return n > 0;
+      });
+    };
     // a group in the group lights while one it routes to answers; folded,
     // it tells of them together, as a fold does
     for (const s of subs.values()) {
       const ms = [...rows.values()].filter((row) => row.up === s.key || row.up?.startsWith(s.key + ">"));
       if (!s.open) {
-        setText(s.n, t(ms.length === 1 ? "one on" : "{n} on", { n: ms.length }));
-        const all = together(s, ms);
+        const on = onUnder(s.key), n = on.length || ms.length;
+        setText(s.n, t(n === 1 ? "one on" : "{n} on", { n }));
+        const all = together(s, n < ms.length ? asMembers(ms, on) : ms, null, n);
         s.li.classList.toggle("rest", all);
         continue;
       }
@@ -5185,17 +5233,18 @@ function routingPage(part) {
   // rebuild puts the rows in, where they are read anyway (read in the next
   // frame instead, WebKit painted the list shrunk for a frame first), and
   // in the frame after a render, whose lines change the cards' heights
-  function holdList() {
+  function holdList(now) {
     clearTimeout(listHold.t);
     listHold.f = 0;
     if (!list.isConnected || !list.offsetParent) return;
     if (!cur || rp || day || win || !storyW) {
       if (list.style.minHeight) list.style.minHeight = "";
-      listHold.hs = [];
+      listHold.hs = []; listHold.low = null;
+      if (midUp(0) && now !== true) layout();
       return;
     }
     const key = JSON.stringify([storyW, document.documentElement.lang, openTo]);
-    if (key !== listHold.key) { listHold.key = key; listHold.hs = []; }
+    if (key !== listHold.key) { listHold.key = key; listHold.hs = []; listHold.low = null; }
     const last = list.lastElementChild, own = last ? last.offsetTop + last.offsetHeight : 0;
     const at = performance.now();
     // the routes on the stage, and since when they are these
@@ -5206,12 +5255,40 @@ function routingPage(part) {
     // one now is let go after it, so it need not be kept
     const hs = listHold.hs = quiet ? [] : listHold.hs.filter((h) => h[0] > own && at - h[1] < MODE_HELD);
     hs.push([own, at]);
-    const min = hs[0][0] > own + .5 ? hs[0][0] + "px" : "";
-    if (quiet && parseFloat(list.style.minHeight) > own + .5) letRoomGo(own);
+    // magpie and the agents stand in the middle of that height. Taller than
+    // the window (several routes' open lists gone to a card or two) it left
+    // them off screen, and only blank with their wires running out of it in
+    // sight (#11825): they stand in the middle of what of it the window
+    // shows then, and stay there as long as the room is held, so that a
+    // route back on the stage doesn't send them down again
+    const tall = hs[0][0], mid = Math.max(own, Math.min(tall, viewH ? viewH - listAt : tall));
+    if (mid < tall) listHold.low = { h: Math.min(mid, listHold.low?.h ?? mid), at };
+    else if (listHold.low && at - listHold.low.at >= MODE_HELD) listHold.low = null;
+    const min = tall > own + .5 ? tall + "px" : "", go = quiet && parseFloat(list.style.minHeight) > own + .5;
+    // (while the room slides shut they come along with it)
+    const moved = (go || !listHold.go) && midUp(listHold.low ? tall - listHold.low.h : 0, tall, go);
+    if (go) letRoomGo(own);
     else if (list.style.minHeight !== min && !listHold.go) list.style.minHeight = min;
     // let go when it lapses or the routes stay, even if nothing is drawn
     // until then
-    if (min) listHold.t = setTimeout(holdList, Math.min(hs[0][1] + MODE_HELD, listHold.wayAt + ROOM_QUIET) - at + 50);
+    const till = Math.min(min ? Math.min(hs[0][1] + MODE_HELD, listHold.wayAt + ROOM_QUIET) : Infinity, listHold.low ? listHold.low.at + MODE_HELD : Infinity);
+    if (till < Infinity) listHold.t = setTimeout(holdList, till - at + 50);
+    if (moved && now !== true) layout();
+  }
+  // midUp: magpie and the agents over px higher than the middle of a stage
+  // tall high, by half of it each as they are centred, none out of its top;
+  // says whether one moved. Under each other (a narrow window) they are over
+  // the list, and stay. slide: with the room as it is let go (letRoomGo)
+  function midUp(over, tall, slide) {
+    const under = list.offsetTop >= hub.offsetTop + hub.offsetHeight;
+    const ups = [srcs, hub].map((e) => over > 0 && !under ? Math.max(0, Math.min(over, tall - e.offsetHeight)) / 2 : 0);
+    let moved = false;
+    [srcs, hub].forEach((e, i) => {
+      if (slide) e.style.transition = ROOM_GO.replace("min-height", "top");
+      const top = ups[i] > .5 ? -ups[i] + "px" : "";
+      if (e.style.top !== top) { e.style.top = top; moved = true; }
+    });
+    return moved;
   }
   const ROOM_QUIET = 8e3;
   // letRoomGo: the list's held room slides shut to the list as it is,
@@ -5219,15 +5296,17 @@ function routingPage(part) {
   function letRoomGo(own) {
     clearTimeout(listHold.go);
     listHold.go = 0;
-    if (matchMedia("(prefers-reduced-motion: reduce)").matches) { list.style.minHeight = ""; return; }
-    list.style.transition = "min-height .24s cubic-bezier(.23, 1, .32, 1)";
-    list.style.minHeight = own + "px";
-    listHold.go = setTimeout(() => {
+    const done = () => {
       listHold.go = 0;
-      list.style.transition = "";
+      for (const e of [list, srcs, hub]) e.style.transition = "";
       list.style.minHeight = "";
-    }, 260);
+    };
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) { done(); return; }
+    list.style.transition = ROOM_GO;
+    list.style.minHeight = own + "px";
+    listHold.go = setTimeout(() => { done(); holdList(); }, 260);
   }
+  const ROOM_GO = "min-height .24s cubic-bezier(.23, 1, .32, 1)";
   // the room held for lines gone, given back together once no line has
   // moved for HOLD ms and no request is under way: one slide when the
   // requests stop, none while they come. A pause between an agent's
@@ -7553,23 +7632,25 @@ function routingPage(part) {
         rest: x.rest || null, restAt: x.restAt || 0, seen: 0, pos: 0, at: 0, models: new Set(x.models || []), mrests: new Map() });
     }
     for (const r of [...rs].reverse()) { // oldest first, so the latest wins
-      const candidates = new Map();
-      r.order.forEach((was, i) => {
-        const w = asNow(was);
-        if (!w) return;
+      // each update folds every kept request's hundreds of keys, so what
+      // is the same for all of one's keys is asked once
+      const candidates = new Map(), asked = new Set(r.tries.map((tr) => tr.id)), T = at(r.time);
+      for (let i = 0; i < r.order.length; i++) {
+        const was = r.order[i], w = asNow(was);
+        if (!w) continue;
         const key = keyOf(w);
         const a = by.get(key) || { w, tried: 0, ok: 0, fails: {}, last: 0, authAt: 0, rest: null, restAt: 0, seen: 0, pos: 0, models: new Set(), mrests: new Map() };
         a.w = w; a.seen++; a.pos = i; a.at = r.time;
         // a later request found it resting, or not: the account as a
         // whole, or one of its models alone (#1960), which leaves the
         // account and its other models as they are
-        const rm = w.rest ? restModel(w.rest, w.model) : "", T = at(r.time);
+        const rm = w.rest ? restModel(w.rest, w.model) : "";
         if (rm) modelRest(a, rm, w.rest, T);
         else if (T >= a.restAt) { a.rest = w.rest || null; a.restAt = T; }
-        if (!w.rest && w.model && (a.mrests.get(w.model)?.at || 0) <= T) a.mrests.delete(w.model);
+        if (!w.rest && w.model && a.mrests.size && (a.mrests.get(w.model)?.at || 0) <= T) a.mrests.delete(w.model);
         by.set(key, a);
-        candidates.set(was.id, a); // a try names it as it was
-      });
+        if (asked.has(was.id)) candidates.set(was.id, a); // a try names it as it was
+      }
       for (const tr of r.tries) {
         const a = candidates.get(tr.id);
         if (!a || !tr.done || tr.fail === "canceled") continue; // the agent's doing, not its
@@ -7603,7 +7684,12 @@ function routingPage(part) {
       const mrests = [...a.mrests.values()].some((x) => lifted(x.rest.key, x.at))
         ? new Map([...a.mrests].filter(([, x]) => !lifted(x.rest.key, x.at))) : a.mrests;
       return rest === a.rest && mrests === a.mrests ? a : { ...a, rest, mrests };
-    }).sort((x, y) => (x.w.name || "").localeCompare(y.w.name || "") || x.w.provider.localeCompare(y.w.provider) || rankOf(x.w) - rankOf(y.w) || x.pos - y.pos);
+    });
+    // one's place is asked for once, not at each comparison: hundreds of
+    // keys have one name and one provider
+    const ranks = new Map(), rank = (a) => { let n = ranks.get(a); if (n === undefined) ranks.set(a, n = rankOf(a.w)); return n; };
+    const text = (x, y) => x === y ? 0 : x.localeCompare(y);
+    list.sort((x, y) => text(x.w.name || "", y.w.name || "") || text(x.w.provider, y.w.provider) || rank(x) - rank(y) || x.pos - y.pos);
     setText(actLabel, t("Accounts and keys"));
     setText(actNote, t(!day && tallies && Object.keys(tallies).length ? "over today's requests" : "over those requests"));
     const balanceCards = new Map();
@@ -7726,11 +7812,11 @@ function routingPage(part) {
         const ks = kin.get(kinOf(w)), acct = w.kind === "account";
         if (ks.length >= Math.min(FOLD_AT, foldLong(acct))) {
           const pk = w.provider + (acct ? "/@" : "/*"), open = isOpen(pk, ks.length < foldLong(acct));
-          // folded, an account to sign in again is still drawn under it:
-          // what the reader has to fix is never folded away
-          const signIns = !open && ks.some(needsSignIn);
           opened = open && keysOpen.has(pk);
-          if (ks[0] === a) put(keysRow(ks, pk, open, n, w.kind), open || signIns, ks.some((k) => needsSignIn(k) || (k.rest && at(k.rest.until) > n)));
+          // folded, an account to sign in again is still drawn under it:
+          // what the reader has to fix is never folded away. Asked for the
+          // row alone: asked at each of 800 keys, it went through all 800
+          if (ks[0] === a) put(keysRow(ks, pk, open, n, w.kind), open || ks.some(needsSignIn), ks.some((k) => needsSignIn(k) || (k.rest && at(k.rest.until) > n)));
           if (!open && !needsSignIn(a)) continue;
         }
       }

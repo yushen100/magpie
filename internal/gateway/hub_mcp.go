@@ -715,15 +715,9 @@ const hubSep = "__"
 // and 64 of them at most, a name two would share told apart by a number.
 func hubNamed(ts []HubTool) []hubTool {
 	out := make([]hubTool, 0, len(ts))
-	seen := map[string]bool{}
+	names := givenNames{}
 	for _, t := range ts {
-		base := unsafeToolChars.ReplaceAllString(t.Server, "-") + hubSep + unsafeToolChars.ReplaceAllString(t.Tool, "-")
-		name := cutName(base, 64)
-		for i := 2; seen[name]; i++ {
-			suf := "_" + strconv.Itoa(i)
-			name = cutName(base, 64-len(suf)) + suf
-		}
-		seen[name] = true
+		name := names.free(unsafeToolChars.ReplaceAllString(t.Server, "-") + hubSep + unsafeToolChars.ReplaceAllString(t.Tool, "-"))
 		out = append(out, hubTool{HubTool: t, name: name})
 	}
 	return out
@@ -1588,6 +1582,7 @@ func boundedClient(v string) string {
 func hubClient(r *http.Request, agent string) string {
 	ua := strings.TrimSpace(r.Header.Get("User-Agent"))
 	c, _, _ := strings.Cut(ua, " ")
+	c = agentKept(c)
 	if id := HubAgentOf(agent); id != "" {
 		if a := usage.AgentOf(ua); a == "other" || usage.IsLibrary(a) {
 			return id

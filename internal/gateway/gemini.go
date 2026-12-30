@@ -366,7 +366,7 @@ func parseGemini(body []byte) (*Request, error) {
 		}
 	}
 	names := map[string]string{}
-	open := map[string][]string{} // calls of each name not yet answered
+	open := map[string]*openCalls{} // calls of each name not yet answered
 	for _, c := range g.Contents {
 		role := "user"
 		if c.Role == "model" || c.Role == "assistant" {
@@ -408,7 +408,10 @@ func parseGemini(body []byte) (*Request, error) {
 					id = nextSynthID()
 				}
 				names[fc.Name] = id
-				open[fc.Name] = append(open[fc.Name], id)
+				if open[fc.Name] == nil {
+					open[fc.Name] = &openCalls{}
+				}
+				open[fc.Name].call(id)
 				// its thought signature goes back to Gemini as it came (#1445)
 				msg.Parts = append(msg.Parts, Part{Kind: ToolCall, ID: id, Name: fc.Name, Args: parseArgs(string(fc.Args)), Signature: p.Signature})
 			case p.FunctionResponse != nil:
@@ -416,11 +419,13 @@ func parseGemini(body []byte) (*Request, error) {
 				id := fr.ID
 				if id == "" {
 					id = names[fr.Name]
-					if q := open[fr.Name]; len(q) > 0 {
-						id = q[0]
+					if q := open[fr.Name]; q != nil && q.first() != "" {
+						id = q.first()
 					}
 				}
-				open[fr.Name] = slices.DeleteFunc(open[fr.Name], func(c string) bool { return c == id })
+				if q := open[fr.Name]; q != nil {
+					q.answer(id)
+				}
 				text, isErr := functionResponseText(fr.Response)
 				images, files := functionResponseParts(fr.Parts, &text)
 				msg.Parts = append(msg.Parts, Part{Kind: ToolResult, CallID: id, Name: fr.Name, Text: text, Images: images, IsError: isErr})
@@ -1007,7 +1012,7 @@ func renderGemini(res Result, model string) []byte {
 func grounding(parts []Part) map[string]any {
 	var queries []string
 	chunks := []map[string]any{}
-	seen := map[string]bool{}
+	seen, asked := map[string]bool{}, map[string]bool{}
 	searched := false
 	for _, p := range parts {
 		if p.Kind != Search {
@@ -1015,7 +1020,8 @@ func grounding(parts []Part) map[string]any {
 		}
 		searched = true
 		for _, q := range strings.Split(p.Text, "; ") {
-			if q = strings.TrimSpace(q); q != "" && !slices.Contains(queries, q) {
+			if q = strings.TrimSpace(q); q != "" && !asked[q] {
+				asked[q] = true
 				queries = append(queries, q)
 			}
 		}

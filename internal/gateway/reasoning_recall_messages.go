@@ -57,6 +57,7 @@ func recallThinkingInto(rr *reasoningRecall, scope, from string, body []byte) []
 		return body
 	}
 	changed := false
+	var said copies
 	for i, raw := range msgs {
 		var m map[string]json.RawMessage
 		var role string
@@ -88,7 +89,7 @@ func recallThinkingInto(rr *reasoningRecall, scope, from string, body []byte) []
 				own = true
 			case "tool_use":
 				e, ok := rr.recall(scope, t.ID, t.Name)
-				if ok && e.input(t.ID) == callInput(t.Input) && !containsEntry(got, e) {
+				if ok && e.input(t.ID) == callInput(t.Input) && !containsEntry(got, e) && said.take(e, len(e.think)+len(e.sig)) {
 					got = append(got, e)
 				}
 			}
@@ -139,12 +140,16 @@ func (e *recallEntry) thinkingBlock(from string) json.RawMessage {
 // input is what callInput made of the input e's call id was made with,
 // "" for none (a Chat reply's).
 func (e *recallEntry) input(id string) string {
-	for i, c := range e.calls {
-		if (c.id == id || c.id == firstCallID(id)) && i < len(e.ins) {
-			return e.ins[i]
+	i := e.firstOf(id)
+	if of := firstCallID(id); of != id {
+		if j := e.firstOf(of); i < 0 || j >= 0 && j < i {
+			i = j
 		}
 	}
-	return ""
+	if i < 0 || i >= len(e.ins) {
+		return ""
+	}
+	return e.ins[i]
 }
 
 // callInput is a tool_use input as a key: a hash of it written with its
@@ -235,7 +240,7 @@ func (t *recallTap) block(at int, b recallBlock) {
 		t.think.WriteString(b.Thinking)
 		t.sig.WriteString(b.Signature)
 	case "tool_use":
-		if b.ID == "" {
+		if b.ID == "" || t.over {
 			return
 		}
 		if t.byIdx == nil {
@@ -243,6 +248,7 @@ func (t *recallTap) block(at int, b recallBlock) {
 		}
 		t.byIdx[at] = len(t.calls)
 		t.calls = append(t.calls, recallCall{b.ID, b.Name})
+		t.held(t.calls[len(t.calls)-1].bytes())
 		t.ins = append(t.ins, slices.Clone([]byte(b.Input)))
 		t.inDelta = append(t.inDelta, false)
 	}
