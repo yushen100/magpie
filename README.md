@@ -18,7 +18,7 @@ Thanks to [Kimi](https://usemagpie.ai/go/kimi/readme) for supporting magpie and 
 <sub>Sponsors</sub>
 
 <a href="https://usemagpie.ai/go/aigocode/readme"><picture><source media="(prefers-color-scheme: dark)" srcset="site/public/img/sponsor-aigocode-readme-dark.png"><img src="site/public/img/sponsor-aigocode-readme.png" width="200" height="50" alt="AIGoCode"></picture></a>&emsp;&emsp;<a href="https://usemagpie.ai/go/modelgo/readme"><picture><source media="(prefers-color-scheme: dark)" srcset="site/public/img/sponsor-modelgo-dark.svg"><img src="site/public/img/sponsor-modelgo.svg" width="200" height="50" alt="ModelGo"></picture></a><br>
-<a href="https://usemagpie.ai/go/packyapi/readme"><picture><source media="(prefers-color-scheme: dark)" srcset="site/public/img/sponsor-packyapi-dark.svg"><img src="site/public/img/sponsor-packyapi.svg" width="200" height="50" alt="PackyCode"></picture></a>
+<a href="https://usemagpie.ai/go/packyapi/readme"><picture><source media="(prefers-color-scheme: dark)" srcset="site/public/img/sponsor-packyapi-dark.svg"><img src="site/public/img/sponsor-packyapi.svg" width="200" height="50" alt="PackyCode"></picture></a>&emsp;&emsp;<a href="https://usemagpie.ai/go/modelflare/readme"><picture><source media="(prefers-color-scheme: dark)" srcset="site/public/img/sponsor-modelflare-dark.svg"><img src="site/public/img/sponsor-modelflare.svg" width="200" height="50" alt="Modelflare"></picture></a>
 
 **[Website](https://usemagpie.ai)** &nbsp;·&nbsp; **[Download](https://usemagpie.ai/#get)** &nbsp;·&nbsp; **[Docs](https://usemagpie.ai/docs/start)** &nbsp;·&nbsp; **[Reference](docs/reference.md)** &nbsp;·&nbsp; **[Plugins](https://github.com/magpie-community/plugins)** &nbsp;·&nbsp; **[Discord](https://discord.gg/vGSnD3ZKQF)** &nbsp;·&nbsp; **English** · [简体中文](README.zh-CN.md)
 
@@ -184,6 +184,12 @@ A **routing group** is several models an agent picks as one, such as `group/dail
 | **`rotate`** | Move to the next member on each turn; with Stays on Auto, a DeepSeek API conversation stays while DeepSeek still has it cached |
 | **`usage`** | Use the least-used member first |
 | **`pace`** | Use the account with the most of its week left per hour until it resets |
+| **`dynamic`** | Pool all chat models by default (with an optional blocklist); a classifier routes each turn to the right tier and reasoning level by difficulty, cache warmth, quota and health |
+
+```sh
+magpie group add "Autopilot" routing=dynamic goal=balanced floor=workhorse exclude='ollama/*'
+magpie claude group/autopilot                                # use it in Claude Code (or any agent)
+```
 
 A conversation **stays with the account that answered it** while the vendor's prompt cache is worth keeping. Groups can contain groups. **[Intent routing](https://usemagpie.ai/docs/intent)** has a small model of your choice read each new turn, so tests go to the strong model and quick questions to the cheap one. The Routing view shows every decision live.
 

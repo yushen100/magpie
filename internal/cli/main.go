@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"github.com/yetone/magpie/internal/coderun"
+	"github.com/yetone/magpie/internal/ownenv"
 	fmt "github.com/yetone/magpie/internal/termsafe/termfmt"
 	"log"
 	"os"
@@ -35,6 +36,7 @@ import (
 	"github.com/yetone/magpie/internal/library"
 	"github.com/yetone/magpie/internal/netproxy"
 	"github.com/yetone/magpie/internal/notices"
+	"github.com/yetone/magpie/internal/pii/guard"
 	"github.com/yetone/magpie/internal/plugin"
 	"github.com/yetone/magpie/internal/pluginrt"
 	"github.com/yetone/magpie/internal/proc"
@@ -87,6 +89,8 @@ const usage = `magpie — one place to pick every agent's model
                                   behind a reverse proxy, MAGPIE_WEB_URL=https://<the page there> prints the link through it
                                   --gateway: gateway mode, no Agents, Sessions or Library (on by itself with no agents here; Settings › General turns it off)
                                   --tls-cert/--tls-key: the page and the gateway over https:// to other computers
+  magpie web link [--addr host:port]
+                                  the page's link with its key: with MAGPIE_WEB_KEY set, a log (docker logs, a service's) doesn't have it
   magpie ls                       list detected agents and their settings
   magpie <agent>                  show its current settings
   magpie <agent> <model>          set an agent's model   e.g. magpie claude deepseek/deepseek-chat
@@ -161,7 +165,8 @@ const usage = `magpie — one place to pick every agent's model
   magpie accounts switch-only codex [on|off]   only switch Codex's own sign-in to an account with room; its requests go straight to OpenAI, never through magpie
   magpie accounts switch-only claude [on|off]  only switch Claude Code's own sign-in to an account with room; magpie serves no requests on the Claude accounts
   magpie accounts switch-only agy-cli [on|off] picking an Antigravity CLI account signs agy and the Antigravity app in to it; magpie serves no requests on them
-  magpie accounts auto-switch agy-cli [on|off] with switch-only on, sign agy in to the next account with room when the one it is on runs low (off by default)
+  magpie accounts switch-only agy-tui [on|off] the same for Antigravity (agy TUI)'s accounts, which magpie goes on serving requests on; one of the two is on at a time
+  magpie accounts auto-switch agy-cli|agy-tui [on|off] with switch-only on, sign agy in to the next account with room when the one it is on runs low (off by default)
   magpie accounts auto-switch <codex|claude> [on|off|soonest|in-order]  with switch-only on, sign the agent in to the next account with room when the one it is on runs low (on till turned off); soonest: to the one whose weekly allowance resets soonest
   magpie accounts apart claude [on|off]        keep every Claude account in magpie's own folders; Claude Code's sign-in here is never read or switched
   magpie accounts signin <workbuddy|workbuddy-ai> [switch|forget <name>]   the accounts the WorkBuddy app has been signed in to; switch signs the app in to one again, with no request through magpie
@@ -252,6 +257,8 @@ const usage = `magpie — one place to pick every agent's model
   magpie agents                   list every supported agent
   magpie agents uninstall <agent> [--sessions] [--yes]
                                   uninstall an agent's CLI with the package manager that installed it
+  magpie agent sync <agent> [--profile <name>]
+                                  bring magpie's models in one agent's config up to date now (a MiniMax Code profile's too)
   magpie agent config <agent> --gateway <url> (--key-env <NAME>|--key <key>|-) [--model <m>] [--models <a,b>] [--version <v>] [--json]
                                   an agent's config files for a computer magpie isn't on (codex, claude, opencode, dsh),
                                   printed with their paths under its HOME; nothing is written here
@@ -286,6 +293,8 @@ var (
 // Main runs magpie with os.Args, at the version the build was stamped with.
 func Main(v string) {
 	version, catalog.Build = v, v
+	// before anything is started: what it starts inherits its environment
+	ownenv.Take()
 	log.SetOutput(applog.Stderr())
 	// before anything looks a name up: on Android, Go's resolver finds no
 	// resolv.conf and asks this machine's port 53, where nothing answers
@@ -301,6 +310,13 @@ func Main(v string) {
 		// (skydive.Client). It needs none of magpie's files or settings
 		os.Exit(skydive.Main())
 	}
+	if len(os.Args) > 1 && os.Args[1] == guard.OpenCommand {
+		// internal: opens the masking model's CoreML program for the first
+		// time and ends, so what CoreML keeps of compiling it isn't kept by
+		// the magpie that started it. It reads the program alone
+		os.Exit(guard.OpenMain(os.Args[2:]))
+	}
+	guard.OpenWith, _ = os.Executable()
 	if len(os.Args) > 1 && os.Args[1] == tuihelper.Command {
 		// internal: a plugin's terminal for an agent's interactive mode. It
 		// runs before magpie reads its environment: the plugin starts it
@@ -463,11 +479,28 @@ var startUp = func() {
 	// the providers and settings read once for every agent's fields, which
 	// the moves below look at (a write among them reads them again)
 	release := provider.Hold()
-	agent.RenameLegacy()
-	agent.MoveCursorEfforts()
-	agent.MoveAntigravityEfforts()
-	agent.MoveOffAccountIDs()
+	agent.StartMoves(version, opening)
 	release()
+}
+
+// opening is whether this magpie opens the app (opensApp), whose window
+// the agents' moves needn't hold up (agent.StartMoves).
+var opening bool
+
+// opensApp is whether magpie run with args opens the app, with its window
+// or in the tray.
+func opensApp(args []string) bool {
+	if !hasGUI {
+		return false
+	}
+	if len(args) == 0 || strings.HasPrefix(strings.ToLower(args[0]), "magpie:") {
+		return true
+	}
+	switch args[0] {
+	case "tray", "app", "gui", "panel", "-Embedding":
+		return true
+	}
+	return false
 }
 
 // servesPages is whether magpie run with args serves plugins' pages,
@@ -701,6 +734,7 @@ func run(args []string) error {
 	if servesPages(args) {
 		movePending()
 	}
+	opening = opensApp(args)
 	startUp()
 	// a provider added, edited or removed, or a list fetched anew, reaches
 	// the model lists agents keep in files of their own, behind the save
@@ -862,6 +896,9 @@ func run(args []string) error {
 		if len(args) > 1 && args[1] == "uninstall" {
 			return agentUninstallCmd(args[2:])
 		}
+		if len(args) > 1 && args[1] == "sync" {
+			return agentSyncCmd(args[2:])
+		}
 		if len(args) > 1 {
 			return agentConfigCmd(args[1:])
 		}
@@ -869,6 +906,9 @@ func run(args []string) error {
 	case "agent":
 		if len(args) > 1 && args[1] == "uninstall" {
 			return agentUninstallCmd(args[2:])
+		}
+		if len(args) > 1 && args[1] == "sync" {
+			return agentSyncCmd(args[2:])
 		}
 		return agentConfigCmd(args[1:])
 	case "sync":
@@ -987,13 +1027,23 @@ func run(args []string) error {
 			// handed over only when something here opens it, or nothing
 			// opens and nothing says so (sungt, 10-29)
 			openApp := func(u string) error { return appLink(u, func(u string) error { openInBrowser(u); return nil }) }
-			handOver := openApp
+			handOver, added := openApp, false
 			if a.ID == "lody" {
-				// Lody on Linux is run with the link (agent.OpenLody)
-				handOver = func(u string) error { return agent.OpenLody(u, openApp) }
+				// Lody on Linux is run with the link; on a server its own
+				// command adds magpie (agent.OpenLody)
+				handOver = func(u string) (err error) { added, err = agent.OpenLody(u, openApp); return err }
 			}
 			if err := handOver(link); err != nil {
+				// it says what to do itself
+				var lodyImport *agent.LodyImportError
+				if errors.As(err, &lodyImport) {
+					return err
+				}
 				return fmt.Errorf("%w. Open %s once or install it again, then run this again", err, a.Name)
+			}
+			if added {
+				fmt.Println(green.Render("✓"), bold.Render(a.Name), muted.Render("has magpie now, added by its own command"))
+				return nil
 			}
 			fmt.Println(green.Render("✓"), bold.Render(a.Name), muted.Render("opened to add magpie — confirm it there"))
 			fmt.Println(muted.Render("  " + link))

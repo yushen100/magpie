@@ -21,13 +21,17 @@ import (
 const groupUsage = `usage:
   magpie groups                           list routing groups: yours, then those magpie found
   magpie group <id>                       show one group and its models (also: magpie group show <id>)
-  magpie group add <name> models=<m1>[,m2…] [routing=…] [stays=…]
+  magpie group add <name> [models=<m1>[,m2…]] [routing=…] [stays=…]
                                           make a group; agents pick it as group/<id>, the id made from the name;
-                                          a name in use replaces that group
+                                          a name in use replaces that group; routing=dynamic defaults to all chat
+                                          models (*) when models= is omitted
   magpie group set <id> k=v…              change one: name, note (your own word on it, shown under its name:
                                           note='for the work key'; empty clears it),
                                           models (the whole list, in order, patterns too),
-                                          models+=<m>[,m2…] (append), models-=<m>[,m2…] (drop), routing, stays,
+                                          models+=<m>[,m2…] (append), models-=<m>[,m2…] (drop),
+                                          exclude=<m|pat>[,…] (model blocklist: models or patterns kept out of
+                                          the pool; empty clears it), exclude+=<…> (append), exclude-=<…> (drop),
+                                          routing, stays,
                                           context (how long a request agents are told it takes: 272k; smallest
                                           is its smallest model's; empty is its largest model's),
                                           compact (where Codex and Claude Code compact a conversation on it: 200k;
@@ -57,6 +61,10 @@ const groupUsage = `usage:
                                           request waiting for it, within its queue size and wait, rather than
                                           the next member taking it; wait-full=no, the default, moves it on),
                                           pick=<model> (routing=manual, every request to that one of its models),
+                                          goal=balanced|quality|saver|speed (routing=dynamic: how turns balance capability, speed, quota and health),
+                                          floor=auto|fast|workhorse|frontier (routing=dynamic: minimum tier for main turns),
+                                          escalate=on|off (routing=dynamic: auto-upgrade on stuck loops or rethink cues; on by default),
+                                          offload=on|off (routing=dynamic: route compaction, titles and light subagents to Fast; on by default),
                                           review=<model> (the member that checks the others' final answers before
                                           the agent has them, and answers again one it finds wrong; those answers
                                           don't stream; none turns it off),
@@ -86,8 +94,9 @@ const groupUsage = `usage:
                                           to the strongest model, easy ones to a cheap one, a classifier telling
                                           them apart), thrifty (a cheap model first, the strongest for high
                                           reasoning or when the cheap ones fail), steady (the strongest model of
-                                          each of up to three providers, each behind the other). A name or id in
-                                          use is numbered, never replaced
+                                          each of up to three providers, each behind the other), dynamic (every
+                                          chat model in one pool, routed dynamically). A name or id in use is
+                                          numbered, never replaced
   magpie group share <id> [--title <t>] [--about <text>] [--by <name>] [--unlisted]
                                           share a group at a usemagpie.ai/g/… link: listed on usemagpie.ai/groups,
                                           or --unlisted, opened only by its link. Its models, routing and rules
@@ -169,6 +178,9 @@ const groupUsage = `usage:
                    model is the fallback, a group in it is one model, a model's keys go as its provider routes
            manual  only the model you pick (pick=, or click it on the group's card): the others and
                    the rules wait until you pick another or route it otherwise; no failover to them
+           dynamic pools its models into Frontier, Workhorse and Fast tiers; a classifier rates each
+                   turn and routes by difficulty, cache warmth, quota pace, speed and health
+                   (tune with goal=, floor=, escalate=, offload=, classifier=; rules wait while on)
   stays    auto    (default) with the account or key that answered, while its cache is worth keeping
            session for the whole session
            turn    within a turn only; routing decides afresh when you speak again
@@ -200,6 +212,9 @@ const groupUsage = `usage:
        magpie group set checkins routing=expiring        # free quota first, the soonest to expire first; paid only when none is left
        magpie group set checkins routing=free-cheap      # free quota first, the soonest to expire first; then the cheapest paid
        magpie group set mixed routing=fit                # the smallest context window that holds the request first; the big ones kept for long requests
+       magpie group template dynamic                     # pool every chat model under Dynamic routing (group/dynamic-pool)
+       magpie group add "Autopilot" routing=dynamic goal=saver floor=workhorse exclude='ollama/*'
+       magpie group set autopilot exclude+=openai/gpt-3.5-turbo goal=quality classifier=typesafe/jev-latest,deepseek/deepseek-v4-flash
        magpie group pick opus-anywhere copilot/claude-opus-5.5
        magpie claude group/opus-anywhere`
 
@@ -224,6 +239,7 @@ var routingNames = []struct {
 	{provider.FreeCheapest, "free-cheap", []string{"free-cheapest", "free-then-cheapest", "free-then-cheap"}},
 	{provider.SmallFirst, "fit", []string{"small-first", "smallest-first", "small-context-first", "context"}},
 	{provider.Manual, "manual", []string{"pick", "picked", "pinned"}},
+	{provider.Dynamic, "dynamic", []string{"autopilot", "adaptive"}},
 }
 
 var staysNames = []struct {
@@ -629,8 +645,114 @@ func applyGroupPairs(g *provider.Group, pairs []string, resolve func(string) (st
 				}
 				g.Members = slices.Delete(g.Members, i, i+1)
 			}
+		case "exclude", "excludes", "blocklist":
+			if strings.TrimSpace(v) == "" {
+				g.Exclude = nil
+			} else {
+				var list []string
+				for _, item := range splitIDs(v, nil) {
+					item = strings.TrimPrefix(strings.TrimSpace(item), "magpie/")
+					if item == "" {
+						continue
+					}
+					if !provider.IsPattern(item) {
+						if r, rerr := resolve(item); rerr == nil {
+							item = r
+						}
+					}
+					list = append(list, item)
+				}
+				g.Exclude, err = provider.CleanExcludes(list)
+			}
+		case "exclude+", "excludes+", "blocklist+":
+			list := slices.Clone(g.Exclude)
+			for _, item := range splitIDs(v, nil) {
+				item = strings.TrimPrefix(strings.TrimSpace(item), "magpie/")
+				if item == "" {
+					continue
+				}
+				if !provider.IsPattern(item) {
+					if r, rerr := resolve(item); rerr == nil {
+						item = r
+					}
+				}
+				list = append(list, item)
+			}
+			g.Exclude, err = provider.CleanExcludes(list)
+		case "exclude-", "excludes-", "blocklist-":
+			for _, item := range splitIDs(v, nil) {
+				item = strings.TrimPrefix(strings.TrimSpace(item), "magpie/")
+				if item == "" {
+					continue
+				}
+				if !provider.IsPattern(item) {
+					if r, rerr := resolve(item); rerr == nil {
+						item = r
+					}
+				}
+				i := slices.IndexFunc(g.Exclude, func(x string) bool {
+					if provider.IsPattern(item) || provider.IsPattern(x) {
+						return x == item
+					}
+					return strings.EqualFold(x, item)
+				})
+				if i < 0 {
+					return fmt.Errorf("%s is not in the group's exclude list (%s)", item, orNone(g.Exclude))
+				}
+				g.Exclude = slices.Delete(g.Exclude, i, i+1)
+			}
 		case "routing", "strategy":
 			g.Routing, err = parseRouting(v)
+		case "goal", "dynamic-goal":
+			goal := strings.ToLower(strings.TrimSpace(v))
+			if goal == "" || goal == "default" {
+				goal = provider.DynamicGoalBalanced
+			}
+			if !slices.Contains(provider.DynamicGoals, goal) {
+				err = fmt.Errorf("goal=%q is not one magpie has: %s", v, strings.Join(provider.DynamicGoals, ", "))
+				break
+			}
+			if g.Dynamic == nil {
+				g.Dynamic = &provider.DynamicConfig{}
+			}
+			g.Dynamic.Goal = goal
+		case "floor", "min-tier", "dynamic-floor":
+			floor := strings.ToLower(strings.TrimSpace(v))
+			if floor == "auto" || floor == "none" {
+				floor = ""
+			}
+			if floor != "" && !slices.Contains(provider.DynamicTiers, floor) {
+				err = fmt.Errorf("floor=%q is not one magpie has: auto, %s", v, strings.Join(provider.DynamicTiers, ", "))
+				break
+			}
+			if g.Dynamic == nil {
+				g.Dynamic = &provider.DynamicConfig{}
+			}
+			g.Dynamic.Floor = floor
+		case "escalate", "auto-escalate":
+			if g.Dynamic == nil {
+				g.Dynamic = &provider.DynamicConfig{}
+			}
+			switch strings.ToLower(strings.TrimSpace(v)) {
+			case "yes", "on", "true", "":
+				g.Dynamic.NoEscalate = false
+			case "no", "off", "false":
+				g.Dynamic.NoEscalate = true
+			default:
+				err = fmt.Errorf("escalate=on or escalate=off, not %q", v)
+			}
+		case "offload", "side-offload":
+			if g.Dynamic == nil {
+				g.Dynamic = &provider.DynamicConfig{}
+			}
+			switch strings.ToLower(strings.TrimSpace(v)) {
+			case "yes", "on", "true", "":
+				g.Dynamic.NoOffload = false
+			case "no", "off", "false":
+				g.Dynamic.NoOffload = true
+			default:
+				err = fmt.Errorf("offload=on or offload=off, not %q", v)
+			}
 		case "stays", "stay", "affinity":
 			g.Affinity, err = parseStays(v)
 		case "context":
@@ -855,7 +977,7 @@ func applyGroupPairs(g *provider.Group, pairs []string, resolve func(string) (st
 				g.Review, err = pickMember(g.Members, v)
 			}
 		default:
-			return fmt.Errorf("unknown field %q (fields: name, note, models, models+, models-, routing, pick, review, stays, context, levels, family, effort, classifier, intent-sure, classify-prompt, classify-image, wait-full, fast, ultra, speed, standard, rule-only, weight, cap, listed; magpie group help)", k)
+			return fmt.Errorf("unknown field %q (fields: name, note, models, models+, models-, exclude, exclude+, exclude-, routing, goal, floor, escalate, offload, pick, review, stays, context, levels, family, effort, classifier, intent-sure, classify-prompt, classify-image, wait-full, fast, ultra, speed, standard, rule-only, weight, cap, listed; magpie group help)", k)
 		}
 		if err != nil {
 			return err
@@ -1090,8 +1212,17 @@ func addGroup(name string, pairs []string) (provider.Group, error) {
 	if strings.TrimSpace(g.Name) == "" {
 		g.Name = g.ID
 	}
+	if g.Routing == provider.Dynamic && len(g.Members) == 0 && len(g.Match) == 0 {
+		g.Match = []string{"*"}
+	}
 	if len(g.Members) == 0 && len(g.Match) == 0 {
 		return g, fmt.Errorf("a group needs a model in it: models=<provider/model>[,…] (magpie models lists them), or a pattern: models='openrouter/*:free'")
+	}
+	if g.Routing == provider.Dynamic && g.Classifier == "" {
+		if pick := provider.SuggestedClassifier(g.ID, g.Members...); pick != "" {
+			g.Classifier = pick
+			fmt.Println(" ", muted.Render("classifier auto-picked: "+pick+" · classifier=<model> changes it"))
+		}
 	}
 	if err := provider.SaveGroup(g); err != nil {
 		return g, err
@@ -1120,6 +1251,12 @@ func setGroup(ref string, pairs []string) (provider.Group, error) {
 		return g, fmt.Errorf("a group's id must be lowercase letters, digits, dots and dashes, not %q", g.ID)
 	}
 	g.ID = from
+	if g.Routing == provider.Dynamic && g.Classifier == "" {
+		if pick := provider.SuggestedClassifier(g.ID, g.Members...); pick != "" {
+			g.Classifier = pick
+			fmt.Println(" ", muted.Render("classifier auto-picked: "+pick+" · classifier=<model> changes it"))
+		}
+	}
 	if err := provider.SaveGroup(g); err != nil { // one magpie found is the user's now
 		return g, err
 	}
@@ -1489,6 +1626,9 @@ func groups() error {
 			r.name += " " + faint.Render("found")
 		}
 		r.how = routingName(g.Routing)
+		if g.Routing == provider.Dynamic {
+			r.how += muted.Render(" (" + g.Dynamic.EffectiveGoal() + ")")
+		}
 		if g.Affinity != "" {
 			r.how += muted.Render(" · stays " + staysName(g.Affinity))
 		}
@@ -1577,6 +1717,36 @@ func showGroup(g provider.Group) error {
 	}
 	if g.Routing == provider.Manual {
 		kv("routing", "manual"+muted.Render("  every request to "+g.Picked()+"; magpie group pick "+g.ID+" <model> picks another"))
+	} else if g.Routing == provider.Dynamic {
+		bits := []string{"goal=" + g.Dynamic.EffectiveGoal()}
+		if f := g.Dynamic.EffectiveFloor(); f != "" {
+			bits = append(bits, "floor="+f)
+		}
+		if !g.Dynamic.Escalates() {
+			bits = append(bits, "escalate=off")
+		}
+		if !g.Dynamic.Offloads() {
+			bits = append(bits, "offload=off")
+		}
+		kv("routing", "dynamic"+muted.Render("  "+strings.Join(bits, " · ")))
+		if lanes := gateway.DynamicLanesOf(g); lanes != nil && lanes.Total > 0 {
+			var parts []string
+			for _, item := range []struct {
+				name string
+				l    *gateway.DynamicLaneLeader
+			}{
+				{"frontier", lanes.Frontier},
+				{"workhorse", lanes.Workhorse},
+				{"fast", lanes.Fast},
+			} {
+				if item.l != nil {
+					parts = append(parts, fmt.Sprintf("%s=%s (%d)", item.name, item.l.Model, item.l.Count))
+				}
+			}
+			if len(parts) > 0 {
+				kv("lanes", strings.Join(parts, muted.Render(" · ")))
+			}
+		}
 	} else {
 		kv("routing", routingName(g.Routing))
 	}
@@ -1647,6 +1817,13 @@ func showGroup(g provider.Group) error {
 			kv(k, h.Pattern+muted.Render(fmt.Sprintf("  %d models", h.Models)))
 		}
 	}
+	for i, ex := range g.Exclude {
+		k := ""
+		if i == 0 {
+			k = "exclude"
+		}
+		kv(k, ex)
+	}
 	for i, r := range g.Rules {
 		k := ""
 		if i == 0 {
@@ -1655,6 +1832,8 @@ func showGroup(g provider.Group) error {
 		line := fmt.Sprintf("%d %s", i+1, ruleLine(r))
 		if g.Routing == provider.Manual {
 			line = faint.Render(line + "  (waits: routing is manual)")
+		} else if g.Routing == provider.Dynamic {
+			line = faint.Render(line + "  (waits: routing is dynamic)")
 		}
 		kv(k, line)
 	}
@@ -1666,7 +1845,9 @@ func showGroup(g provider.Group) error {
 	}
 	if g.Classifier != "" {
 		what := "  tells which intent a message is"
-		if !slices.ContainsFunc(g.Rules, func(r provider.Rule) bool { return r.Intent != "" }) {
+		if g.Routing == provider.Dynamic {
+			what = "  rates each turn for dynamic routing"
+		} else if !slices.ContainsFunc(g.Rules, func(r provider.Rule) bool { return r.Intent != "" }) {
 			what = "  rates how hard each turn is"
 		}
 		kv("classifier", strings.Join(g.Classifiers(), ", ")+muted.Render(what))
@@ -1721,7 +1902,11 @@ func templateCmd(rest []string) error {
 				fmt.Println("  " + muted.Render("can't be made: "+tp.Why))
 				continue
 			}
-			fmt.Println("  " + strings.Join(tp.Group.Members, " → "))
+			if len(tp.Group.Members) == 0 {
+				fmt.Println("  " + muted.Render("every chat model"))
+			} else {
+				fmt.Println("  " + strings.Join(tp.Group.Members, " → "))
+			}
 			if tp.Group.Classifier != "" {
 				fmt.Println("  " + muted.Render("classifier "+strings.Join(tp.Group.Classifiers(), ", ")))
 			}

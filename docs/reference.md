@@ -152,7 +152,7 @@ line; agents connected to magpie lose it when it quits.
 | Mistral Vibe | `config.toml` in `$VIBE_HOME`, else `~/.vibe` | model (a `[[providers]]` entry named magpie with the gateway's `/v1` and the key as an `Authorization` header in `extra_headers`, since Vibe reads keys only from the environment; one `[[models]]` entry per model, aliased `magpie/<provider>/<model>`; `active_model` set to the alias, what was there put back on Disconnect; a `thinking` level the user set on a model kept; restart open vibe sessions after connecting). Vibe Desktop (bundle `ai.mistral.lechat.desktop`; `le-chat-desktop\Vibe.exe` on Windows) runs the same app server on the same file, lists the agent with no CLI installed, and reads the file when a chat starts |
 | Bub | `config.yml` in `$BUB_HOME`, else `~/.bub` | model (a `providers.magpie` entry, Republic's `magpie` type with the gateway's `/v1` and the key naming Bub, `openai` on a Bub 0.5 install; `model` set to `magpie:<provider>/<model>`, what was there, and an entry of your own named magpie, put back on Disconnect; Bub lists the provider's models itself; restart open bub sessions after connecting) |
 | oi | `config.json` in `$XDG_CONFIG_HOME/oi`, else `~/.config/oi` (on Windows too) | model (a `providers.magpie` entry, chat completions at the gateway's `/v1` with no key and the catalog as its models, each with its window and reply limit; `model` set to `magpie/<provider>/<model>`; what was there, and an entry of your own named magpie, put back on Disconnect; restart open oi sessions after connecting) |
-| MiniMax Code (mcode) | `~/.minimax/config.yaml` (`$MINIMAX_DATA_DIR`, or the folder the desktop app moved it to) | model (a `magpie` custom provider; magpie's models in its /model) |
+| MiniMax Code (mcode) | `~/.minimax/config.yaml` (`$MINIMAX_DATA_DIR`, or the folder the desktop app moved it to) | model (a `magpie` custom provider; magpie's models in its /model). A profile (`mcode --profile <name>`, `~/.minimax-<name>`) is a row of its own; connecting it adds magpie's models and keeps its default model |
 | Droid (Factory) | `~/.factory/settings.json` (`$FACTORY_HOME_OVERRIDE`) | model (magpie's models as BYOK `customModels`, in Droid's /model) |
 | Cline (CLI)  | `~/.cline/data/settings/providers.json` (`$CLINE_DIR`) | model, effort (magpie takes its openai-compatible provider) |
 | Qoder (CLI)  | `~/.qoder/settings.json` (`$QODER_CONFIG_DIR`) | model, effort (a `magpie` custom provider; needs a Qoder plan with BYOK) |
@@ -193,7 +193,7 @@ line; agents connected to magpie lose it when it quits.
 | Snow CLI     | `~/.snow/profiles/magpie.json` (`$SNOW_CONFIG_DIR`), made the active profile and copied to `config.json` | model (the user's other profiles' models too; Snow App takes the profile in with "Sync Snow CLI API config") |
 | Alma         | Alma's local API (`localhost:23001`, while Alma runs; alma-server's data in `$ALMA_DATA_DIR`, `$XDG_DATA_HOME/alma` or `~/.local/share/alma` on Linux) | model (Alma's default; magpie's models as a provider), and Image Generation's model when it is Auto: the one magpie draws with |
 | Shelley      | Shelley's local socket (`~/.config/shelley/shelley.sock`, `$XDG_CONFIG_HOME/shelley`, `$SHELLEY_SOCKET`; while `shelley serve` runs) | model (the default profile's; magpie's models as Shelley custom models of type `openai` at the gateway's `/v1` with Shelley's own key, one per model picked; the profile's model and thinking level are stashed and put back on Disconnect, and magpie's custom models go) |
-| Lody | Its own confirmation dialog (`lody://provider/import`) | adds selected Claude, Codex, Pi, DSH, Kimi Code, Grok and Bub Providers on the local machine; no settings edited by magpie |
+| Lody | Its own confirmation dialog (`lody://provider/import`); on a server with only the `lody` command, `lody agent-config import-magpie`, which asks nothing | adds selected Claude, Codex, Pi, DSH, Kimi Code, Grok and Bub Providers on the local machine; no settings edited by magpie |
 
 Provider-scoped agents (OpenCode, MiMo Code, DevEco Code, Pi, OmO, StepCode, MothX, PenguinHarness, Aside, Goose, Crush, omp, Hermes Agent) take `provider/model`.
 Only agents that are installed or configured are shown.
@@ -1007,7 +1007,9 @@ model alone; kautism on Discord); a group magpie found (`auto/<model>`,
 one model several providers serve) is the key's when it may use every
 provider's model in it. A key that names accounts and no model may use a
 group of yours made only of those accounts' providers' models, as it may
-every such model. A bare name that is both a group of yours and a model
+every such model. A key that names a group and accounts may use that group on
+those accounts, and none of their providers' other models (falconzyx,
+#12105): list `<provider>/*` too for those. A bare name that is both a group of yours and a model
 the key may use is that model for the key. A key with no models
 listed may use every model.
 
@@ -1537,7 +1539,7 @@ as their system prompt) and its skills from a script, with no Git sync
 | Route | What it does |
 | --- | --- |
 | `GET library/instructions` | the instructions, as the Library page shows them; a set kept in a file of yours by its name, with `managed` |
-| `POST library/instructions/save` | the page's own save (`shared`, `agents`, `extra`, `texts`, `create`, `rename`, `remove`, `activate`, `setsOn`, `setAgents`, `join`, and the sub-rules' `subTexts`, `subAdd`, …) |
+| `POST library/instructions/save` | the page's own save (`shared`, `agents`, `extra`, `texts`, `take` and `rewrite` (agents' ids: their files' edits into the library, or the library's text over them), `create`, `rename`, `remove`, `activate`, `setsOn`, `setAgents`, `join`, and the sub-rules' `subTexts`, `subAdd`, …) |
 | `GET library/skills` | `skills`, and `autoUpdateSkills` (Update by themselves) |
 | `POST library/skills/{action}` | `install` (`source`), `update` (`name`), `update-all`, `remove` (`name`), `auto-update` (`on`) |
 
@@ -1804,6 +1806,10 @@ magpie plugin logout google-plugin
 magpie plugin off opencode-gemini-auth  # on brings it back; rm removes it; update updates them all
 ```
 
+A plugin removed leaves its options behind, any keys in them too, for when
+it is added again. `magpie plugin rm --all` deletes them with it, as the
+tick box in the app's Remove does.
+
 `magpie plugin add` reads a new plugin's own files before it is installed,
 as the app does. When the plugin check warns of them, it prints what it
 found and asks before any code of the plugin runs; where there is no
@@ -1871,8 +1877,8 @@ OpenCode ignores:
   is its card's line under Discover → Unofficial, on GitHub, in the window's
   language (zh-TW reads `zh`), else in English, else GitHub's description.
   A sentence a language: one line of at most 300 bytes, a language code of
-  at most 12; anything else is ignored. A card that shows a name or a
-  summary of the package's own says "Its own words": nobody reviewed them.
+  at most 12; anything else is ignored. The tip of the card's "Unreviewed"
+  says when the name or the summary is the package's own.
 - **An API key's field**: a `type: "api"` method's `label` titles the key's
   field, as OpenCode's dialog does (one that only says "API key" reads
   "<provider> API key"), and its `placeholder` is the hint inside the field
@@ -1944,6 +1950,13 @@ magpie strips tags and cuts each page's text. A throw with a numeric
 treated as a built-in's 401/402/403/429 is; any other throw is a failure
 and the next search API is asked. It has the time a search API has
 (a quarter of a search's limit); `ctx.abort` fires then.
+
+A search API whose plugin has what it needs, such as keys typed on the
+plugin's own page, says `key: false`. It is added with nothing typed:
+Settings says *no key* in the field's place, and shows none for an address
+unless `url` is true.
+A key it was given before is still passed to `execute`, and listed in its row
+to be removed.
 
 A search API can use a sign-in instead of a key: `auth` names a provider
 this plugin's `auth` hook signs in to (one with models, or an auth hook
@@ -2579,6 +2592,7 @@ magpie group opus-anywhere              # one group, its models in order
 magpie group set opus-anywhere models+=openrouter/anthropic/claude-opus-5.5 routing=usage
 magpie group set opus-anywhere models-=copilot/claude-opus-5.5
 magpie group set opus-anywhere routing=weight weight=claude/claude-opus-5-5=3,copilot/claude-opus-5.5=1
+magpie group add "Autopilot" routing=dynamic goal=balanced floor=workhorse exclude='ollama/*'
 magpie group copy opus-anywhere "Opus test"  # the same models, routing and rules, to change on its own
 magpie group rm opus-anywhere           # refused while a setting names it; one magpie found is hidden, magpie group restore <id> brings it back
 magpie claude group/opus-anywhere       # use it
@@ -2752,7 +2766,8 @@ result for every request: who went first, and why.
 
 1. **Who can answer.** The account the agent is signed in to, unless it
    is paused, and the other accounts that are ticked. An account set not
-   to serve the model, or held at its usage cap, is never tried. An account whose plan doesn't list the model (a Free one behind a
+   to serve the model, or held at its usage cap, is never tried (a model
+   the plan serves free is not held by the cap). An account whose plan doesn't list the model (a Free one behind a
    Plus) is tried only when no other lists it. A Claude account that has to
    be signed in again stays in the list, but is passed over when its turn
    comes, without resting.
@@ -2930,8 +2945,8 @@ each of these groups ordered by the share used.
   Tool calls within a turn, and a conversation kept where it is by Stays:
   Session or Strict, aren't counted in the five. One
   resting after a failure goes behind the others, as in any routing.
-  Replies that aren't streamed tell no speed, and a restart starts the
-  measuring over. Images, videos, speech, transcriptions, embeddings and
+  Replies that aren't streamed tell no speed. What was measured outlasts a
+  restart. Images, videos, speech, transcriptions, embeddings and
   rerank tell none either: for them Speed first keeps the list order, and
   no request is spent on measuring. A decision (System One) goes by the
   speed the model's chats told, with none spent on measuring too. The
@@ -2994,6 +3009,113 @@ each of these groups ordered by the share used.
   model, else the model list's. The Routing page says why the first went
   first: "Composer 2.5's 200K context window is the smallest that holds
   this request".
+- **Dynamic** (routing groups only): as each new turn begins, the group's
+  classifier rates how hard it is (0 to 3) and what kind of task it is,
+  and the turn goes to the member that fits it best by speed, health,
+  quota pace and what the vendor has cached of the conversation, at a
+  reasoning effort picked for it. magpie sorts the members into three
+  tiers, Frontier, Workhorse and Fast, by how capable each one is: its
+  score on Arena's public leaderboards, fetched once a day, with code and
+  questions scored apart. A model with no score yet is placed by its
+  price, reasoning, size and age. What a model costs counts separately: a
+  turn a cheaper member is good enough for goes to the cheaper one.
+  magpie then corrects those scores with your own turns: a model whose
+  answers you call wrong, or that loops or is stopped, loses ground for
+  that kind of task, and one whose turns go well gains a little. It wears
+  off over some weeks, and removing `dynamic-learned.json` starts it over.
+  Speed is measured on your own answers too. A model as good as the one
+  picked whose speed isn't known gets one turn in five to be timed, and from
+  then on is weighed by how fast it was. Only the start of a turn that is
+  streamed, isn't a retry and has no cache to lose is used for it, and the
+  Routing page says so on that turn.
+  The group needs a classifier; picking Dynamic in the editor picks a
+  small one, which you can change. If the classifier fails or is slow,
+  magpie judges the turn itself and the turn goes on. The agent's tool
+  calls stay on the turn's model, which moves on when the conversation
+  outgrows its context window. Under **Dynamic policy** in the group's
+  editor, or with `magpie group set`:
+  - **Objective** (`goal=balanced|quality|saver|speed`): Balanced weighs
+    fit, speed, quota and health alike; Quality first prefers the
+    stronger models and moves up sooner for coding, debugging and design;
+    Quota saver keeps to free and cheap models and a warm cache unless the
+    turn needs Frontier; Speed first goes by the time to the first token
+    and how fast the model writes.
+  - **Minimum tier** (`floor=auto|fast|workhorse|frontier`): the lowest
+    tier a turn of yours goes to.
+  - **Auto-escalate** (`escalate=on|off`, on by default): the next turn
+    goes a tier up, with more reasoning, after a turn that looped, or
+    when the classifier reads in your message that the last answer didn't
+    work or should be thought again (more readily after a turn you
+    stopped).
+  - **Side-call offload** (`offload=on|off`, on by default): compaction,
+    titles and small subagents go to Fast without asking the classifier.
+
+  The group's rules wait while it is on Dynamic, and are kept for when it
+  isn't. A provider's own accounts and a gateway key's routing can't be
+  Dynamic. In the app, click **New group ▾ → Dynamic routing group** to create
+  one with **All models** pre-selected (no manual model picking required) and
+  an optional **Model blocklist** (`exclude`) to keep specific models or entire
+  providers (such as `ollama/*`) out of the pool — or switch to **Selected
+  models** to curate a fixed pool. From the CLI, omitting `models=` on
+  `routing=dynamic` defaults to `*` (every chat model), and
+  `magpie group template dynamic` creates a ready-made pool. The Routing page
+  says how the classifier rated the turn and which tier it went to, and lists
+  the top candidates. The button at the group's name there opens **Model
+  flow**: a task or a whole session as a timeline, a lane for each model,
+  with where it changed and why.
+
+  **Dynamic routing configuration examples:**
+
+  ```sh
+  # 1. Zero-config pool of all chat models (no models= needed; auto-picks classifier)
+  magpie group add "Autopilot" routing=dynamic
+  magpie group autopilot                             # inspect live frontier / workhorse / fast lanes
+  magpie claude group/autopilot                      # use in Claude Code (or pick in any agent)
+
+  # 2. All chat models with a model/provider blocklist, Quota saver goal and Workhorse floor
+  magpie group add "Autopilot" routing=dynamic goal=saver floor=workhorse \
+    exclude='ollama/*,openai/gpt-3.5-turbo'
+
+  # 3. Curated pool with a nested group and primary + fallback classifiers
+  magpie group add "Smart coder" \
+    models=group/opus-anywhere,codex/gpt-6-astra,deepseek/deepseek-v4-flash \
+    routing=dynamic goal=quality \
+    classifier=typesafe/jev-latest,deepseek/deepseek-v4-flash
+
+  # 4. Tune policy guardrails and blocklist at any time
+  magpie group set autopilot goal=speed floor=auto escalate=on offload=on
+  magpie group set autopilot exclude+='*:free'       # append to blocklist (exclude-= removes)
+  magpie group set autopilot stays=strict            # lock established sessions onto their chosen model
+  ```
+
+  In `~/.config/magpie/providers.json` (inside `"groups"`):
+
+  ```json
+  {
+    "id": "autopilot",
+    "name": "Autopilot",
+    "members": [],
+    "match": ["*"],
+    "exclude": ["ollama/*", "openai/gpt-3.5-turbo"],
+    "routing": "dynamic",
+    "classifier": "typesafe/jev-latest",
+    "classifierMore": ["deepseek/deepseek-v4-flash"],
+    "dynamic": {
+      "goal": "saver",
+      "floor": "workhorse"
+    }
+  }
+  ```
+
+  `"exclude"` accepts exact `provider/model` IDs as well as glob (`ollama/*`,
+  `*:free`), `re:`, or `free:` patterns. For a curated pool, list models or
+  nested groups in `"members"` (e.g.
+  `["group/opus-anywhere", "codex/gpt-6-astra", "deepseek/deepseek-v4-flash"]`)
+  instead of or alongside `"match"`. Inside `"dynamic"`, omitted fields use
+  their defaults (`"goal": "balanced"`, auto floor, `"noEscalate": false`,
+  `"noOffload": false`); set `"noEscalate": true` or `"noOffload": true` to
+  turn auto-escalation or side-call offload off. When all four are at their
+  defaults, magpie omits `"dynamic"` altogether.
 
 The routings besides Quota first are the built-in plugin `rotation` (Routing
 strategies in Plugins › Built-in). It stays on while a provider or group is
@@ -3088,6 +3210,20 @@ goes by the group's own *Slow to start*. *Queue size* and *Queue wait*, beside
 it, bound how many requests wait for each key or account and for how long. A
 request that finds the queue full, or has waited that long, goes to the next
 one too; with none left its agent gets a 429.
+
+**When an account has sent enough requests.** *Requests per minute* and
+*Requests in a window*, in the same fold, count what each key or account
+sends the vendor, retries included. Past the first a request waits for room,
+up to 2 minutes. The second is for minutes to days: with `100` in `5 hours`
+each account sends 100 requests in any 5 hours (up to 10000 in 7 days), and
+the next account, key or member of the routing group takes the one after at
+once, also in a group that waits for a full member. The account has its
+place in the order back once a quarter of its requests are more than 5 hours
+old. With none left the agent gets a 429 that says when to try again.
+Nothing rests for it, and the count lasts over a restart. From the terminal
+it is `magpie provider window <id> 100 5h` (`off` clears it), in the
+management API's `save` `windowRequests` and `windowMinutes`, both or
+neither.
 
 **How often, and at which errors.** Settings › Models › Advanced
 has *Retries*: how many times a failed request is asked again before its
@@ -3237,6 +3373,15 @@ switch` refuses as before, naming what is running, and changes nothing.
 agy started with a Gemini API key or Vertex AI in its environment isn't
 switched. The warm-up sends nothing on these accounts.
 
+Antigravity (agy TUI)'s accounts have the same tick (or `magpie accounts
+switch-only agy-tui on`), and everything here holds for them but one
+thing: each has a home of its own, so magpie goes on serving requests on
+them. A switch copies the account's sign-in to where agy keeps its own.
+It refuses when agy is signed in to an account that isn't in the plugin's
+list, since the switch would lose that sign-in: add the account there
+first. agy has one sign-in, so one of the two plugins switches it:
+ticking it for one unticks it for the other.
+
 These calls go straight to Google, not through magpie, so they are under
 Usage › Requests › Not through magpie, read from agy's and the app's own
 session files with their models and tokens. magpie notes each switch it
@@ -3248,7 +3393,7 @@ Code profile (each on a sign-in of its own) still says Local session.
 
 Switching is by hand unless you turn on *Switch agy's account
 automatically*, shown under the tick once it is on (or `magpie accounts
-auto-switch agy-cli on`). Then, when the account agy is on has used its
+auto-switch agy-cli on`, or `agy-tui`). Then, when the account agy is on has used its
 allowance, the whole account or one of its pools of models (Gemini,
 Claude & GPT), magpie signs agy in to the next account that is on and
 has room there, once agy and the app have quit; till then it waits and
@@ -4231,9 +4376,10 @@ by one, oldest first, `[]` when idle: `id`, `agent`, `model` and
 `provider` (once routed), `session` when the agent sends one, `started`
 and `ms` since, and `phase` only where the gateway knows it: `slot`
 waiting in a key's or account's queue, `rpm` waiting for room in the
-minute, `upstream` out at the vendor (sent, or its reply streaming). No
-prompt, reply or key is in it. The read asks no vendor and isn't counted
-itself, so it can be polled every second. It answers as
+minute or in its window of requests, `upstream` out at the vendor (sent, or
+its reply streaming). No prompt, reply or key is in it. The read asks no
+vendor and isn't counted itself, so it can be polled every second. It
+answers as
 `/v1/magpie/quotas` does: this machine, another only with a gateway key,
 and never a held key.
 
@@ -4354,12 +4500,13 @@ account's Usage card) turns it off for that account: once magpie's latest
 reading of its windows, refreshed about every minute, shows one used up,
 the gateway holds it as used up till the window renews, and requests go to
 the other accounts, groups and fallbacks; with none left, the request gets a
-429 saying why, unless the account spends its resets by itself and its week
-is used up, when a reset is spent first. `magpie quota credits <account>
-last` (or *Only after everything else* under *Use credits*) keeps the
-credits but spends them last: once a window is used up, the account is
-tried after every other account, key and fallback that isn't on its
-credits, so the order goes subscription, then API key, then the credits.
+429 saying why, and that the account still has credits when it does, unless
+the account spends its resets by itself and its week is used up, when a
+reset is spent first. `magpie quota credits <account> last` (or *Only after
+everything else* under *Use credits*) keeps the credits but spends them
+last: once a window is used up, the account is tried after every other
+account, key and fallback that isn't on its credits, so the order goes
+subscription, then API key, then the credits.
 `magpie quota credits <account> first` (or *Before moving to another
 account* under *Use credits*, on the Usage card or under the account's ⋯
 in its provider's editor) spends them before moving on: by default magpie
@@ -5006,7 +5153,8 @@ reverse-proxy location serves both; `--lan` puts it on
 is made once and kept in the service file (as `MAGPIE_WEB_KEY`, readable by
 you alone), so the link stays the same across restarts and reinstalls;
 `daemon web off` drops it, and the next `on` makes a new one.
-`magpie daemon status` prints the link. `--no-web` installs without it.
+`magpie daemon status` and `magpie web link` print the link; the service's
+log has it without the key. `--no-web` installs without it.
 
 `magpie web` beside a running service doesn't take the gateway's port:
 when the service serves the page it prints that page's link and exits, and
@@ -5102,13 +5250,17 @@ On Linux `host.docker.internal` is there only for a container given
 `extra_hosts: ["host.docker.internal:host-gateway"]`.
 
 For the browser UI run the image with `magpie web --addr 0.0.0.0:3430 --no-open`
-in place of the default `serve`, and open
-`http://localhost:3430/?k=<key from docker logs magpie>` (set `MAGPIE_WEB_KEY`
-to keep one key across restarts, and a browser stays signed in for 400 days;
-without it a browser stays signed in, closed and opened again too, until
-magpie starts again with a new key. Set `MAGPIE_NAME` to title its tab
-`<name> · magpie`, telling several deployments apart; a name set in Settings
-→ Network and sharing → Advanced → Name comes first). A browser keeps cookies per host, not per port, so another service on
+in place of the default `serve`, and open the link
+`docker exec magpie magpie web link` prints. Set `MAGPIE_WEB_KEY` to keep one
+key across restarts, and a browser stays signed in for 400 days (agents and
+tools magpie starts aren't handed it, nor `MAGPIE_UPDATE_HOOK`, its token and
+`MAGPIE_OTEL_HEADERS`);
+`docker logs magpie` then has the page's addresses without the key. Without it
+the link with this run's key is in that log alone, and a browser stays signed
+in, closed and opened again too, until magpie starts again with a new key. Set
+`MAGPIE_NAME` to title its tab `<name> · magpie`, telling several deployments
+apart; a name set in Settings → Network and sharing → Advanced → Name comes
+first. A browser keeps cookies per host, not per port, so another service on
 the same address can take the sign-in away: by clearing its site data, or by
 filling the host's cookie limit (the sign-in is the last Chrome drops). A page
 opened without it, such as a bookmark, says why it was turned away and takes
@@ -5232,6 +5384,26 @@ curl -s http://nas.lan:3425/v1/magpie/agent-config \
 
 An agent magpie can't make files for yet is answered 422 with
 `agent_config_unsupported` and the list it can; a bad value 400.
+
+`magpie agent sync <agent>` brings magpie's models in one agent's config on
+this computer up to date at once, for a script that starts the agent right
+after: the models magpie serves now, each with its context window and
+thinking levels. The agent's default model, permissions, sessions and own
+providers stay as they are, and nothing keeps running afterwards. It is what
+magpie's own catalog sync does for a connected agent, so an open magpie does it
+by itself too.
+
+```sh
+magpie agent sync minimax-code --profile acp-workers
+```
+
+`--profile` names one of the agent's own profiles: MiniMax Code's (`mcode
+--profile <name>`, kept in `~/.minimax-<name>`) or omp's. A MiniMax Code
+profile that isn't connected yet is connected on the first go, which adds
+magpie's models to it and nothing else. An agent that isn't connected, and
+whose connecting would give it one of magpie's models as its own, is refused
+with a line saying to connect it on the Agents page. A session that is open
+reads the new models when it is started again.
 
 Such a page is in **gateway mode**: it shows Sessions, Library, Providers,
 Routing, Gateway, Usage, Masking, Plugins and Settings, with no Agents tab.
@@ -5473,6 +5645,7 @@ magpie tray                     # menu bar icon only (use this in your login ite
 magpie tui                      # the same thing, in the terminal; serves the gateway while open when no other magpie does; --gateway
 magpie web                      # the app's window in a browser (WSL, a server over SSH); --lan, --addr, --no-open, --gateway, --tls-cert/--tls-key
                                 # (a new key each run; MAGPIE_WEB_KEY keeps one, for a page run as a service)
+magpie web link                 # the page's link with its key: with MAGPIE_WEB_KEY set, a log (docker logs, a service's) leaves the key out; --addr
                                 # (in a LazyCat app, MAGPIE_WEB_SIGN_IN=lazycat lets the box's administrators in without it)
                                 # (behind a reverse proxy, MAGPIE_WEB_URL=https://<the page there> prints the link through it)
 magpie serve                    # the gateway alone, no window; --web[=host:port] serves the page too, from the same process
@@ -5481,6 +5654,7 @@ magpie https                    # https://: on, off, trust, untrust (this comput
 magpie mtls                     # other computers need a client certificate magpie issued: on, off, issue <device>, revoke <device>, list
 magpie daemon install           # run magpie serve as a service (systemd, launchd); --web, --lan, --addr serve the page too; --tls-cert/--tls-key, --no-tls
 magpie ls                       # list every agent and its current settings
+magpie agent sync minimax-code --profile acp-workers   # magpie's models in one agent's config brought up to date now, before a script starts it; its default model, permissions and sessions stay (see below)
 magpie agent config codex --gateway http://nas.lan:3425 --key-env MAGPIE_KEY   # an agent's files for another computer, printed, nothing written here
 magpie agent config claude-code --gateway http://nas.lan:3425 --key - --model a/m --models a/m,b/n --json   # the key from stdin; --help lists the agents
 magpie claude opus              # set a model (agent names accept prefixes: cc, oc, gem …)
@@ -6197,6 +6371,11 @@ The gateway and usage:
 - `turn-rules.json` — what a smart group's rules decided for each
   conversation (its rule, reasoning and who answered it), so a turn after a
   restart keeps the member and reasoning its cache is under
+- `dynamic-learned.json` — how your turns went with each model on each kind
+  of task, for Dynamic routing: numbers and model names, nothing of what was
+  said, sent nowhere
+- `speeds.json` — how fast each model at each account answered lately, for
+  Dynamic and Speed first: account ids, model names and numbers, sent nowhere
 - `vision-cache.jsonl` — successful inline-image descriptions reused after a
   restart (0600); `vision-cache.jsonl.lock` serializes writers during handover
 - `served.json` — when each account and key last answered

@@ -193,16 +193,16 @@ async function click(page, locator) {
 // has asked for its read and every read asked for has been drawn. A page is
 // watched once however many times it is opened.
 const watched = new WeakSet();
-async function watchSettingsReads(page) {
+async function watchSettingsReads(page, also = []) {
   if (watched.has(page)) return;
   watched.add(page);
-  await page.addInitScript(() => {
+  await page.addInitScript((also) => {
     const reads = window.__settingsReads = { asked: 0, drawn: 0 };
     const fetch0 = window.fetch;
     window.fetch = function (input, init) {
       const p = fetch0.apply(this, arguments);
       const url = new URL(typeof input === "string" ? input : input.url, location.href);
-      if (url.pathname !== "/api/settings" || (init?.method || "GET") !== "GET") return p;
+      if ((url.pathname !== "/api/settings" && !also.includes(url.pathname)) || (init?.method || "GET") !== "GET") return p;
       reads.asked++;
       // drawn a task after its body is in: loadSettings draws in the
       // microtasks that follow
@@ -213,12 +213,18 @@ async function watchSettingsReads(page) {
         return res;
       }, (e) => { drawn(); throw e; });
     };
-  });
+  }, also);
 }
 
 // load.done is set in the same run of load() that then asks for the
 // settings, with no wait between, so once it is set the read is counted.
-const settingsDrawn = (page) => page.waitForFunction(() => load.done && __settingsReads.asked === __settingsReads.drawn);
+// Until the rows' own modules are in, the open page keeps its place unseen
+// (.set-wait): a row read then is there but not visible. The tabs out of
+// sight are drawn a moment after the one shown (setDue, which older assets
+// haven't).
+const settingsDrawn = (page) => page.waitForFunction(() => load.done && __settingsReads.asked === __settingsReads.drawn
+  && !(view === "settings" && document.querySelector("#view-settings.set-wait"))
+  && (typeof setDue === "undefined" || !setDue.length));
 
 // openPart opens a part of Settings (a tab, or its entry in the sidebar's
 // strip) the way the keyboard does. A click waits for the tab to hold still

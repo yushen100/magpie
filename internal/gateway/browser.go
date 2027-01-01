@@ -19,6 +19,7 @@ import (
 	"github.com/yetone/magpie/internal/access"
 	"github.com/yetone/magpie/internal/browserext"
 	"github.com/yetone/magpie/internal/budget"
+	"github.com/yetone/magpie/internal/mcprelay"
 	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/uncpath"
 )
@@ -54,7 +55,7 @@ import (
 // (local); a connection lives only while its key is on (watchKey).
 
 // BrowserMCPPath is where the browser MCP server is served.
-const BrowserMCPPath = "/mcp/magpie/browser"
+const BrowserMCPPath = mcprelay.BrowserPath
 
 // BrowserExtensionPath is where the extension connects.
 const BrowserExtensionPath = "/v1/magpie/browser/extension"
@@ -65,7 +66,7 @@ const BrowserStatusPath = "/v1/magpie/browser"
 // BrowserSessionHeader names the agent session a call is from, so each
 // one goes on in the tab it was working in; `magpie mcp browser` sends one
 // a process.
-const BrowserSessionHeader = "X-Magpie-Browser-Session"
+const BrowserSessionHeader = mcprelay.BrowserSessionHeader
 
 // browserCallWait is how long a call waits for the extension: a
 // browser_wait waits up to 60s, a load 30s, and each acts then waits for the
@@ -452,7 +453,7 @@ func (b *browserRelay) call(ctx context.Context, session, tool string, args json
 	if c.key != "" && !access.Current(c.who) {
 		// its key was turned off since watchKey last looked: handed nothing
 		b.remove(c)
-		go c.drop()
+		go c.drop(browserKeyOff)
 		return nil, browserAway(session)
 	}
 	b.mu.Lock()
@@ -535,16 +536,17 @@ func browserExtensionKey(r *http.Request) (access.Identity, bool) {
 var browserKeyCheck = 5 * time.Second
 
 // watchKey closes c's connection once the key it connected with is no
-// longer Current: turned off, removed, expired or rotated, looking every
-// each. A browser call looks too (call), so none is handed to it in
-// between. each is browserKeyCheck as the connection was taken, read
-// there and not on this goroutine: a test that sets browserKeyCheck once
-// a browser has connected is ordered after that read, never beside it
-// (#5569).
-func (c *browserConn) watchKey(ctx context.Context, each time.Duration) {
+// longer Current (turned off, removed, expired or rotated), or once r, the
+// request that connected it, comes from a machine magpie no longer answers
+// (stillTaken), looking every each. A browser call looks at the key too
+// (call), so none is handed to it in between. each is browserKeyCheck as
+// the connection was taken, read there and not on this goroutine: a test
+// that sets browserKeyCheck once a browser has connected is ordered after
+// that read, never beside it (#5569).
+func (c *browserConn) watchKey(ctx context.Context, r *http.Request, each time.Duration) {
 	defer func() {
 		if panicked("the look at a browser's key", recover()) {
-			c.drop() // nothing looks from here
+			c.drop(browserKeyOff) // nothing looks from here
 		}
 	}()
 	t := time.NewTicker(each)
@@ -555,17 +557,26 @@ func (c *browserConn) watchKey(ctx context.Context, each time.Duration) {
 			return
 		case <-t.C:
 			if !access.Current(c.who) {
-				c.drop()
+				c.drop(browserKeyOff)
+				return
+			}
+			if !stillTaken(r) {
+				c.drop("magpie no longer answers the machine this browser connected from")
 				return
 			}
 		}
 	}
 }
 
-// drop closes the connection of a browser whose key is no longer on.
-func (c *browserConn) drop() {
-	log.Printf("Magpie Browser connected with gateway key %s: the key is no longer on, so the connection is closed", c.key)
-	c.c.Close(websocket.StatusPolicyViolation, "the gateway key this browser connected with is no longer on")
+// browserKeyOff is why drop closes the connection of a browser whose key
+// is no longer on.
+const browserKeyOff = "the gateway key this browser connected with is no longer on"
+
+// drop closes the connection of a browser that is let in no more, saying
+// why.
+func (c *browserConn) drop(why string) {
+	log.Printf("Magpie Browser connected with gateway key %s is let go: %s", c.key, why)
+	c.c.Close(websocket.StatusPolicyViolation, why)
 }
 
 // browserExtension takes the extension's WebSocket.
@@ -588,7 +599,7 @@ func (s *Server) browserExtension(w http.ResponseWriter, r *http.Request) {
 	if key != "" {
 		watch, stop := context.WithCancel(ctx)
 		defer stop()
-		go c.watchKey(watch, browserKeyCheck)
+		go c.watchKey(watch, r, browserKeyCheck)
 	}
 	added := false
 	defer func() {

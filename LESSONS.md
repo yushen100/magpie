@@ -203,6 +203,22 @@ content before you rest an account.**
   first. 0b38eb21c ran `-run` gateway tests only, not the full suite.
 - Seen 2× (2026-10-05, 2026-11-13).
 
+**A bound measures the value the route goes on to use, not a cleaned
+copy of it.**
+- f476877781 (12-31, v0.1.8112, Urgent) held a model's name to 512 bytes
+  on every route, but measured it trimmed. Most routes look up and say
+  back the name as sent, so 60 KB of spaces before "zz" passed. Eight
+  routes (embeddings, rerank, speech, decisions, Skydive, Codex's search,
+  a model's own page) said the whole 61 KB back, and a limited key kept
+  515 bytes of it in a usage row (#12043, fixed in 6d955e1adb an hour
+  later). Its tests sent one long name, of letters, so trimming changed
+  nothing for them.
+- Test a bound with the input padded by what the check strips: spaces,
+  case, a Unicode spelling the lookup folds. b57e24aed8 (the same day)
+  did that for the quota refresh, where "ſ" for "s" had dodged a
+  ToLower key that EqualFold treats as the same account.
+- Seen 1× (2026-12-31).
+
 **What a key is let do runs as nobody, not with the user's own sign-ins.**
 - 95308eb6b1 (12-13) let a gateway key install Library skills through
   the management API. The install ran as the user's own does: the
@@ -480,6 +496,24 @@ every user.**
 is in the code standards since 10-18. See
 [Moved to the code standards](#moved-to-the-code-standards).
 
+**A save that merges field by field takes a choice's fields together.**
+- 2e5b69ef5a (01-01) made settings.Save keep what another window saved
+  since the copy's Load: it takes only the fields the copy changed, and
+  the fields listed in `together` whole. DesktopIsolatedClaude and
+  DesktopIsolatedClaudeChosen weren't listed. A copy loaded before
+  magpie turned the Claude Magpie folder on, saved with the user's
+  off, changed only Chosen (off was what it had loaded), so the save
+  kept the folder on and marked it as the user's choice. aff636116c
+  (v0.1.8180) lists the pair, and its test is red on the old list.
+- The same choice had a gap from before the merge: magpie's own on
+  read Chosen, then loaded and saved without reading it again.
+  c2cc8dff28 (v0.1.8181) checks it under settings.Edit's lock.
+- When saves become merges, grep the struct for a value and the mark
+  read with it (`*Chosen`, `*Settled`, `*Shown`) and test each with
+  the other side changing one of them. A group left out on purpose
+  says why beside the list; #12117 holds the cases still open.
+- Seen 1× (2027-01-01).
+
 **Nothing lands in an agent's config, or in its permissions, without
 the user asking for it.**
 - e4b7c9bfb (11-24) gave magpie-artifacts to every agent on the first
@@ -692,7 +726,12 @@ fail on before it lands.**
   the class in testenv.Program.
 - A fake that records its runs logs its args and parent when it goes
   red; that found the caller in one run.
-- Seen 1× (2026-12-02).
+- 7dd0c8d91b (01-01) added TestStartDoesNotWaitForTheSystemsRecord,
+  two starts racing for one marker, and ran internal/applog once on
+  mote and once natively on Windows. It was red 2810 of 3000 on mica,
+  red on macOS CI (run 53124495302) and red on Windows' next whole run
+  (#12148). A race test passing once says one order happened.
+- Seen 2× (2026-12-02, 2027-01-01).
 
 **An alloc budget's rounds each start from the state the bug needs.**
 - f80fd4585a measured one HasYAML call's TotalAlloc. The code standards
@@ -720,6 +759,25 @@ fail on before it lands.**
   write both numbers in the body.
 - Seen 1× (2026-12-14).
 
+**An allocation budget is measured on the biggest machine users have,
+and what it grew by is in each body that grows it.**
+- 4b1f9c7fb3 (12-21) held internal/gateway's init to 200,000 bytes at
+  157,696. Six days later it was 202–203K in WSL with 32 CPUs (#11653)
+  and 201,048 on linux/arm64 (#11752), while CI's small runners stayed
+  green. sync.Pool's per-P slots grow with the CPU count: on mote the
+  same tree was 189,784 at the default and up to 199,352 at
+  GOMAXPROCS=32. Nobody saw the 35 KB arrive, because no body said what
+  its patterns added.
+- The fix was a cost paid 1,319 times: every lazyre.New made a 64-byte
+  RE and grew one slice. 445d39fa0e made an RE 48 bytes until it is
+  used and dropped the slice. That took 18 KB off the gateway's init,
+  where szoxidy's two tables (3943e284a3) had taken 2.75 KB.
+- Run an init or alloc budget at GOMAXPROCS=32 as well as the default.
+  A change that adds package-level patterns or tables writes the bytes
+  it added. When a budget goes red, profile the init before trimming
+  tables one by one: the biggest line is usually a per-item cost.
+- Seen 1× (2026-12-31).
+
 **A suite's log is kept whole until its reds are named.**
 - 5b12407e8 (10-17) piped a full run through tail, lost which
   internal/gateway test failed at 2559s, and shipped with an unnamed red.
@@ -746,8 +804,14 @@ fail on before it lands.**
   the commit body says one red is unnamed. The rule was known and the
   pipe was typed anyway: a run that verifies a change writes its log
   with `>|` to a file first, every time, not only for the full suite.
-- Seen 5× (2026-10-17, 2026-10-28, 2026-11-18, 2026-12-02,
-  2026-12-07); moved to the code standards.
+- 12-31: the review once more. Its GUI run for #11995 on mica went
+  through `| tail -40`; the one red (old-webkit, #7235) was named only
+  because its stack fell in those 40 lines. 12-07's "the rule is already
+  in the code standards" (ede028ae3c) wasn't so: no row there said to
+  keep the log. It is now in "A record is written once its run has
+  ended".
+- Seen 6× (2026-10-17, 2026-10-28, 2026-11-18, 2026-12-02,
+  2026-12-07, 2026-12-31); moved to the code standards.
 
 **A red only CI's OS shows is probed on CI's runners, with the
 suspect switched on and off, not rerun.** Start from what changed in
@@ -867,6 +931,18 @@ it.
 in the code standards since 11-16. See
 [Moved to the code standards](#moved-to-the-code-standards).
 
+**A test writes only under a folder of its own, and a fallback to the
+working directory counts as writing into the checkout.**
+- cf93be448d (12-30, #11907) added TestGenerateImageSendsTheVendorsOwnFields
+  without the initialize its server needs for a root, so the server saved
+  into the working directory, internal/imagemcp itself: three PNGs left
+  untracked in the repo on every run (#12070, lyh0825). CI checks out
+  afresh for each job, so nothing there showed it. af7a52206c gives the
+  helpers' servers a folder of the test's own and fails a test that
+  leaves a file in the package's folder.
+- Run `git status --short` before and after a new test that saves a file.
+- Seen 1× (2026-12-31).
+
 **A script Settings loads runs in every mode the GUI has: the window,
 the panel and gateway mode.**
 - 22f2759d7 (11-11) added navpages.js, which read `$("#nav")` before
@@ -970,11 +1046,47 @@ too.**
   published. magpie-releases c856019a gives the step 45 minutes.
 - Seen 1× (2026-11-11).
 
+**A test's isolation cuts the read the build makes, not a command an
+older build ran.**
+- #2562's patch (ggbdpq, 10-16) put a stand-in scutil in testenv. Since
+  sysproxy_darwin.go, a macOS build with cgo (every test run on a Mac)
+  reads the proxy through SystemConfiguration, so no scutil ran and the
+  computer's proxy still reached five tests until f42ae8f8d2 (12-31)
+  cut it at readSystem, the one place every route reads it.
+- Check that the isolation holds by injecting the value at the read
+  itself, then watch the guarded test go red without the cut.
+- Seen 1× (2026-12-31).
+
 **Reproduce on CI's Go version.**
 - #1184 couldn't be reproduced on go1.27.1 locally. CI ran 1.26.x, and the
   cause was a Go 1.26.8 segfault. Docker `golang:1.26.8` with
   `GOTOOLCHAIN=local` matches CI.
 - Seen 1× (2026-10-08).
+
+**A test that skips is not a test that passed: a package run on a host
+whose tools on PATH are under the project's minimum says what it
+skipped.**
+- e6c3a625ea (12-23) raised testenv.MinBun to 1.5.0, and testenv.Bun
+  skips a test when the first bun on PATH is older. On mote and mica
+  that bun is 1.4.2 (~/.bun/bin) and on HQ 1.4.5, while 1.5.0 has sat in
+  ~/sdk/bun-1.5.0 on mote and mica since 12-22. A run that doesn't put
+  it first skips the 164 places a test runs plugins (60 in gateway, 65
+  in provider, 14 in gui, 13 in plugin, 11 in cli) and prints `ok`.
+  6eb338646c's "mote, whole packages … gateway green" ran none of them,
+  and this review's own 2120s mica gateway run for 0258995370 skipped
+  them too. With 1.5.0 first on PATH, #12113's red is there on mote at
+  once.
+- This review's first version of this lesson said mote and mica had no
+  Bun 1.5.0, from `bun --version` alone, and asked the owner to download
+  it. Look for what a host has before saying it lacks it.
+- Done right: 98648377f4 (01-01) ran internal/provider whole on mote
+  with Bun 1.5.0, 3,698 passed and 9 skipped, and said why each of the
+  9 skipped.
+- Run with `-v` (or `-json`) and count `--- SKIP` among the tests the
+  change reaches: a skip of one is a test not run, and said as one.
+  Before a host's run is evidence, check the tools it resolves against
+  the project's minimums (testenv.MinBun, go.mod's go line).
+- Seen 1× (2027-01-01).
 
 ## Concurrency and tests
 
@@ -1060,6 +1172,21 @@ only in a shuffled whole-package run is found by that run's seed.**
   nothing was rebuilt, which ruled out the first guess.
 - Seen 1× (2026-12-09).
 
+**An allocation count starts once the process's own background work is
+over.**
+- testing.AllocsPerRun reads runtime.MemStats, which counts every
+  goroutine. On macOS testenv.Main runs the ten stand-ins once each in
+  the background, so jsonread's TestStringAllocatesOnce, a fast
+  package's test, counted their allocations now and then: "2
+  allocations for a string, want 1", the only red of a full run on
+  mica and 1 of 3 runs alone (#12121). 46ae1696f4 added
+  testenv.AllocsPerRun, which waits for the warm-ups first. The other
+  224 calls in 24 packages under testenv still count them (#12122).
+- An allocation bound in a package whose TestMain or init starts work
+  waits for that work, and runs -count=40 on the system that starts
+  the most of it. Slow that work down on purpose to see the count hold.
+- Seen 1× (2027-01-01).
+
 **A wait for work a test leaves running reaches every package that
 starts that work.**
 - b684308c61 (#3174) counted the allowance and usage reads a call leaves
@@ -1106,6 +1233,21 @@ it lands.**
   Work that can start at any time is counted under a mutex with a
   channel closed at zero.
 - Seen 1× (2026-12-11).
+
+**A test made heavy to reach a limit is timed under -race, against the
+race step's 8 minutes, before it lands.**
+- 2ce773d823 (12-31) gave each of TestDeepVendorReply's 120 cases a
+  million levels of JSON. Its record ran them on macOS without -race.
+  CI's race step runs internal/gateway in chunks with
+  `-test.timeout=8m`, and the test had run 7m44s when its chunk timed
+  out (run 52946968037, #12055). On mica under -race, a quarter of the
+  depth still took 720 s for it and TestDeepRequestBody together.
+- 9ba8a53f91 skipped both under -race: 262,144 levels with an 8 MB
+  stack still timed out on a busy Ubuntu machine, and a stack that runs
+  out isn't a race. Size such a test to what proves the limit, or skip
+  it under -race when its guarantee isn't about races, and time it with
+  `go test -race -run` before pushing.
+- Seen 1× (2026-12-31).
 
 **A goroutine that outlives its request takes the swappable values it
 reads when it starts.**
@@ -1388,6 +1530,23 @@ holds the context, a stopped timer included.**
   against 1780.
 - Seen 1× (2026-11-11).
 
+**A bar on one measure's share of another has room only when their errors
+come from different places.**
+- TestUploadPaceIsTheWaysUp (4114c8b70a) held the sending time the
+  body's pace missed under 0.6 of the time the buffers still held when
+  the body was written. Both are how full the buffers were, so the share
+  has no room on either side: on a busy machine a stall early in the
+  write takes the pace from buffers not yet full. It went red (#11518),
+  a39dd68a0d raised the bar to 0.85, and it went red at 0.86 on ubuntu
+  race CI (#11523, run 52816132691).
+- A slow link with a queue four times the buffers' size made it worse
+  (0.96 at most in 48 Linux -race runs, against 0.40), since what a stall
+  leaves out grows with what can be filled.
+- 83991eae6b checks each half for what it guarantees, each red 12 of 12
+  with its half broken by hand: the pace is within 0.6 to 1.7 of the real
+  one, and the sending told follows the pace.
+- Seen 1× (2026-12-31).
+
 **A new route or setting field is run against the guard tests that list
 every route and field, not only its own tests.**
 - f5e1b1091 (11-11) added POST /api/settings/context-cap-mode and
@@ -1402,35 +1561,10 @@ every route and field, not only its own tests.**
   or field; `grep -n` the parity map for the route before pushing.
 - Seen 2× (2026-11-11, 2026-11-12).
 
-**When the whole suite can't run, the run picked instead covers every
-test of the path the change reaches, not the change's own words.**
-- 1dda50ce2a (12-06) asked the last try left again when slow to start
-  (`lastCut` in the gateway's walk). Every suite queue was full, so it
-  ran -race of "the FirstToken, slow-rest and group-budget tests" and
-  shipped. TestGroupSlowMemberAsksTheMemberLeftOut, in the same package,
-  walks the same group with a member resting a moment; the new cut
-  counted the slow member as the last one and asked it twice. Red on
-  all three CI jobs (#9166), and under v0.1.5768 to v0.1.5770.
-- A filter named after the new feature finds the new tests. Name the
-  tests that reach the function you changed instead (`grep -ln` its
-  callers' names in the package's tests), or run the one package
-  whole; a slow package is still cheaper than a red release.
-- Later on 12-06, twice more, both through guard tests outside the
-  packages run. c0d2299e13 ran `go test` of desktopiso, agent and cli,
-  and its new pgrep/pkill call failed internal/proc's
-  TestProcessToolsGoThroughAsk on every CI job until abfa11bda8.
-  313cb0281d made the Routing groups toolbar sticky in --card and said
-  "No Go files changed", so it ran only GUI files. internal/gui's
-  TestWallOverlaysStayOpaque reads every stylesheet, and it was red on
-  ubuntu and macOS until 75e3fe1132.
-- A CSS, JS or fixture change still runs `go test ./internal/gui`: its
-  Go tests read the assets. A new process call runs internal/proc.
-- 12-07: the same test the next day. 3c91ae8a74 made Bring in sticky at
-  a menu's foot in --card, ran its new GUI file in both engines and
-  five languages, and broke TestWallOverlaysStayOpaque on ubuntu and
-  macOS 2/3 at ede028ae3c (fixed in 4c8d27218a). A page of GUI runs is
-  not `go test ./internal/gui`, which took 206s on mote.
-- Seen 2× (2026-12-06, 2026-12-07).
+**When the whole suite can't run, the run picked covers every test of
+the path the change reaches** (a CSS or JS change runs `go test
+./internal/gui`) is in the code standards since 01-01. See
+[Moved to the code standards](#moved-to-the-code-standards).
 
 **A fix that adds an exception to a rule tests the rule still holds
 where the exception doesn't apply, and updates the doc that states it.**
@@ -1467,6 +1601,38 @@ the one it runs in, a gateway it serves included.
   starts the test binary again for the other shell; forcing the loop's
   look after the old Setenv reproduces CI's failure.
 - Seen 1× (2026-12-04).
+
+**A test that says it does what the user does calls what the user's
+action calls.**
+- #11663: TestQuietShowStaysBehind (3ff1b38e34, 12-01) ended "brought
+  up as the tray icon brings it" with a bare `h.main.Show()`. The tray
+  calls `ShowMain("")`, which makes magpie the active app. A Show from
+  an app that isn't active stays behind the active app's windows. So on
+  a shared Mac the test went red whenever another session's window
+  covered the spot: 13 of 13 times, and 4 of 4 green without one. It
+  was seen five times on 12-31 and 01-01. Its comments said "not on the
+  cause", "seen again" twice and "Not taking it", and nobody listed the
+  windows on screen. aad0e8ea49 brings the window up through openMain.
+- Whether a window is in view (occlusion, `IsVisible`) depends on every
+  app's windows on the screen. For a GUI red on a shared Mac, list
+  what is on screen before calling it load.
+  CGWindowListCopyWindowInfo needs no permission.
+- Seen 1× (2027-01-01).
+
+**Of two processes racing for one file, the winner is the one that made
+a file with O_EXCL, not one whose remove or rename succeeded.**
+- 7dd0c8d91b (01-01) had the start whose os.Remove of a gone run's
+  marker succeeded write its line in app.log. Two removes of one file
+  at once both succeed on APFS (14012 of 20000 pairs) and on NTFS (875
+  of 3000), so both starts wrote it (#12148). The first fix renamed
+  the marker to a name of each start's own: one winner every time on
+  APFS, but on NTFS both renames succeeded 2995 of 3000 times. An
+  O_EXCL create had one winner every time on both. 1491fa2735 makes
+  `app.<pid>.run.said` with O_EXCL, as plugin/move.go's takeOver makes
+  its `.take`, and clears one left a minute.
+- Before resting a claim on a call's result, race it in pairs on each
+  OS: a few thousand pairs of goroutines on one fresh file each.
+- Seen 1× (2027-01-01).
 
 **A new lookup of what this computer has installed is stubbed in every
 test that reaches it, not only the new feature's own.**
@@ -1607,6 +1773,29 @@ cause:
     and pushed it as 49f49c41c. Neither said it was on it. The review's
     copy was dropped. File the red (or comment on its issue) before the
     first edit, and `git fetch` before a long run as well as after.
+  - 12-30: again. TestCarries/tcp went red on ubuntu CI at c5a2a56337.
+    The review's loop found the cause (a packet counted after its
+    Write), but filed #11959 only after a pause put in by hand had
+    proved it. That was already an edit. Another session pushed the same
+    fix as dd5bc5a6e0 with no issue, minutes before. A fetch before the
+    commit caught it, and #11959 was closed on it. The issue goes in
+    first, with the CI output alone; the cause can be added to it later.
+  - 12-31: both filed. #11993 and #11994 (the review's) were opened 12
+    seconds apart for TestQuotaGroupsHoldOnlyTheirModels, each after a
+    search that found nothing. bd9b04d9b8 fixed it five minutes later
+    while the review's copy ran the whole provider package. A fourth
+    day, so the rule is in the code standards' red-issue row now.
+  - 01-01: the claim was there and wasn't read before the push.
+    #12138 was filed at 16:37. The review said "Taking it" on it at
+    17:00, and another session committed e376f519c2 at 17:03, with
+    no word on the issue, and its push closed it at 17:10. The
+    review's copy went on to run the whole plugin package on mica and
+    the test on Linux; its fetch before the push caught the overlap,
+    and the copy was dropped. Read the issue's last comment again
+    before the push, not only before the first edit. Where the two
+    fixes differ, try main's against your own reproduction before
+    dropping yours: here the review's injected pause was 5 of 5 ok on
+    main's test, so nothing more was needed.
 - 10-12/10-13: #1794 got four "seen again" comments before anyone took
   it (fixed in 6ae6b3402), and #1543 was seen three times with no owner
   (097479dab). A comment that a red came back is not work on it: take it
@@ -1676,6 +1865,24 @@ cause:
     since 10-28; it is broken by a scan that never looks. On 12-04, 108
     open issues had a patch or a fix branch in a comment. The tick that
     checks main's reds searches their issues for one first.
+  - 01-01: a sixth time, and the longest. joei4cm found #8152's cause
+    on 11-29 (codex-auto-reset in German: the switch sits at the
+    view's foot, and the scroll that brings it there is put back by
+    the page or made by the click itself) and left a patch on a fork.
+    It sat 33 days with no reply while L0NE-6 reproduced the red and
+    codex-credits went red the same way. 0d0d281a7f fixed both
+    files' flips with reader.cjs's reach. CI never runs the GUI
+    suite, so no CI red pressed on it. The patch scan covers reds
+    that CI doesn't run too.
+  - 01-01: a seventh time, the same day. #11581 and #11622 (both
+    12-26) named one cause: a look at what a stopped git started
+    answered nothing at all past its 10 s on a busy Mac, so git lived
+    on with its half clone. szoxidy left a fix branch on 12-27
+    (fc7a0481d); the issues had no other comment for five days, and a
+    third test, TestStoppedInstallTakesItsGitWithIt, went red the same
+    way in a whole internal/plugin run. f364d639f6 fixed all three,
+    with a test red on the old answer. A red that only a whole-package
+    run on a busy machine shows is still the patch scan's to find.
   - One test's subtests were filed three times: #2169, #2711 and #2737
     are all TestTranslatedStreamKeepsClientAlive. Search the test's name
     before filing, and file per test.
@@ -1880,6 +2087,21 @@ names every file and owns none.
   tick it off there.
 - Seen 1× (2026-12-01).
 
+**A red called "known" cites where it is known.**
+- 6eb338646c (01-01, v0.1.8172) left five reds under "Reds met and
+  left". Three had no issue: TestAgyTUIWindowCapHoldsItsPool, "main's
+  own, red only on a second run in one process (-count 2)", and
+  TestArtifactAgentAwayGetsNoPrivateFile and
+  TestArtifactsAnswerAnAgentAway, "known without cgo (the VM)". Nothing
+  on record knew them; the review filed #12112 and #12113. Without cgo
+  on a Mac both Artifact tests pass, and nothing in farPrivate reads
+  cgo, so "without cgo" was a guess. It still matters: the Docker image
+  and the CLI releases are built with cgo off, and CI never runs the
+  gateway's tests without it.
+- "Known" cites the issue that knows it. A red with no issue gets one,
+  with its output and the host's environment, in the same commit.
+- Seen 1× (2027-01-01).
+
 **An issue number or a URL a command prints is read back before
 anything cites it.**
 - 12-06, this loop's own: `gh issue create … -q .url` failed (`issue
@@ -2002,6 +2224,23 @@ update feed and the tap, unless the publish step checks.**
   back, fix the step that does it.
 - Seen 2× (2026-10-15, 2026-10-28).
 
+**A bundle a pull request changes is rebuilt from its source before it
+is merged.**
+- The plugins repo publishes each package's committed files as they are.
+  Until plugins 1e19dd2 nothing rebuilt a committed bundle (fingerprint's
+  dist/, agent-console's 1MB app/app.js, vendored three, katex, echarts)
+  from its source, and a review reads only the source. On 12-30 #3039 and
+  #3006 were open with new minified dist/cli.js and dist/plugin.js. All
+  ten such files on main were rebuilt then and matched, byte for byte.
+- pr.yml's `built` job now rebuilds what a pull request touches and fails
+  on a minified file with no recipe in `scripts/built.mjs`. It runs the
+  base's copy, so a new bundle gets its recipe on main first.
+- A pull request opened before the job gets it only after a new push,
+  and the job passes a base without the script ("the base has no
+  scripts/built.mjs"). Before merging one that changes a bundle, read
+  that its `built` job rebuilt it.
+- Seen 1× (2026-12-30).
+
 **A publish run that stays red for one known package hides every new
 failure behind it.**
 - think-tags 0.1.1 can't publish (E404, publish.yml isn't its trusted
@@ -2022,7 +2261,17 @@ failure behind it.**
   NPM_TOKEN, publish.sh skips them without a red, and magpie installs
   them from `dist`. That's by design (publish.yml's header), but it means
   the run's colour says nothing about them at all.
-- Seen 2× (2026-10-17, 2026-12-03).
+- 12-31: a GUI guard, the same way. old-webkit's "the styles hold up in
+  Safari 15.0" has been red on main since 10-23 (#3403, one `:has(`). By
+  12-31 it listed 48 entries in app.css: 40 `:has(`, one `100dvh` and
+  seven `:focus-visible` lists. It had four issues for the one subtest
+  (#3403, #7235, #9045, #9554; three closed as twins on 12-31) and three
+  "still red" comments, and every CSS change shipped past it. The
+  subtest also reads only the top-level CSS files, so the plugin pages'
+  styles (library.css has 37 such rules) were never checked at all.
+- Seen 3× (2026-10-17, 2026-12-03, 2026-12-31); moved to the code
+  standards as "A check that stays red for a known reason is fixed, or
+  narrowed to what it knows".
 
 **A release is out when the package managers have it too, not when its
 assets and the Latest mark are.**
@@ -2186,6 +2435,13 @@ standards since 10-18, widened to a worktree and its logs. See
 
 ## Moved to the code standards
 
+- **When the whole suite can't run, the run picked covers every test of
+  the path the change reaches** (12-06, 12-07, 01-01). On 01-01
+  6bde2175f6 cut two Routing lines with `overflow: hidden`, said "Not
+  run: the whole Go suite", and TestLabelsClipAtTheirSidesOnly in
+  internal/gui was red under nine tags until 9f2777f6f9. The 12-06 and
+  12-07 evidence (1dda50ce2a, 313cb0281d, 3c91ae8a74) is in the code
+  standards' "Run `./...`" criterion.
 - **A byte or allocation count runs once under -race before it lands**
   (12-09, 12-10, 12-13). On 12-13 36f6f507ae added
   TestWriterStreamAllocates, a TotalAlloc budget of 10 times a 1 MB
@@ -2235,6 +2491,11 @@ standards since 10-18, widened to a worktree and its logs. See
   6b8f7e6c6b. The rule was in the code standards and still missed, so
   the guard got a twin in the package that change did run:
   internal/gui's TestGUITestPagesLoadWithAMinute.
+  On 12-31, a fifth day, and from an asset this time: c5d18c5fb4 ran
+  ux-safety alone, and a comment after a line of app.js quoted the Usage
+  plugin's "Unidentified". i18n-keys was red on the cli job until
+  a6ff07d15d (1h42m). The twin covers nav-timeout only, and the row now
+  names a change under internal/gui/assets too.
 - **A test never swaps time.Local** (11-12, 12-07, 12-08). On 12-07
   5216611303 made TestHistoryDaysInTheZoneSet wait for a leftover
   narrowWhenRead, and said the history code still reads time.Local, so
@@ -2384,6 +2645,36 @@ each one.
   TestCodexSocketThinkingIsNotDead at 200ms. That one went red on macOS
   CI at f6b8c4b240 until bffa0e1308. When a timing bound is widened,
   grep the other tests that use the same fake for that bound.
+  On 12-30 885ede2bd4 stopped a sync from writing over the settings a
+  user had set on a model in Alma, and named neither #11168 nor
+  CodeArts: the same loss in codearts.json, open since 12-22 with two
+  contributors' patches on it. Before fixing what a sync writes over in
+  one agent's file, search the issues for the other agents it writes.
+  The empty logins.json.lock, left by the look at the sign-ins every 30
+  seconds, was excused in one test at a time: internal/cli's homeFiles
+  (5571d8bc6f, 12-23), then TestSecondSyncWritesNothing (d01dda16af,
+  12-27, whose body names the first as a sibling), then
+  TestGenerateIsTheAdapters after it went red on CI on 12-30 (#11970,
+  c67a343c95). When a test excuses a file that something in the
+  background writes, grep every test that walks the same folder and fix
+  them in the same commit. c67a343c95, whose lesson this is, didn't:
+  internal/cli's `tree` (TestKnownFlagNeverSavedAsValue) needed the
+  same skip four hours later (63d85fd091). The grep that finds them is
+  every `_test.go` that walks a folder and fails on a file written, in
+  a package that imports internal/provider. On 12-31 it found four more
+  without the skip (library's instr_pack, mcp_check and tool_skills,
+  gui's providers_detect_draft); none of them calls the look's callers
+  (provider.Accounts, renewLogins) directly.
+  On 01-01 c36aa8f11c made the end-of-test pictures in two GUI files
+  (claude-subagent-tag, tray-logos) skip a page a subtest had closed:
+  a closed page throws, browser.close() is skipped and node runs on
+  until its bar whenever ARTIFACT_DIR is set. #11532 (12-26) had named
+  those two among thirteen files with the loop, and #11658 (12-27) two
+  more; a grep found 49 such loops in 48 files. It cited neither
+  issue, and the other 47 loops waited for 30a1bcc24c. CI never sets
+  ARTIFACT_DIR, so nothing showed the 46 files left. When a fix is a
+  line repeated across files, grep for the line and search the issues
+  for it before committing, then fix every copy or name what is left.
 - **A change re-derives everything built on what it changes** (10-05,
   10-06, 10-07). On 10-07: click-scroll red since 5d871723, four GUI tests
   left red by page-only test runs, and ee2588c2's test race (3e38bd76).
@@ -2480,6 +2771,25 @@ each one.
 - **A large commit has a body with what was run** (10-08, 10-12, 10-13).
   ea3d480ed and 1cd814004 (community, no record); 3ccbe6bc1's "push notes"
   hid two red GUI tests (2dcc51417, ba0712888).
+  - 12-30: 608cb77dcc added Dynamic routing (36 files, +4324) with a
+    body of feature bullets and no record of a run. The next push
+    cancelled its own CI run, and it went out in v0.1.8066. It added
+    `dynamic` to GROUP_ROUTE_OPTS, a list two tests hold copies of.
+    The first run to cover it (bb9b333216) was red in
+    site/groups.test.mjs, so a shared Dynamic group's page said
+    "Another way" (#11961, d8dc40ff92). routing-group-strategy, a GUI
+    file CI never runs, was red in 14 of 18 cases (#11962). A value
+    added to a list the app shows: grep the tests and site/ for the
+    list's last entry, and run each file that has it.
+  - 12-31, the same work a day later: 95ace455ce (31 files, +1007,
+    v0.1.8079) had no body at all, and four goals in one commit: an
+    all-models default for Dynamic groups, a model blocklist
+    (Group.Exclude), New group as a menu, and docs examples. New
+    group's click opened a menu instead of the editor. The commit
+    fixed the four GUI files it ran and left five red that click New
+    group and wait for the editor (#11983, d1fd78e080). `grep -l
+    rt-gnew internal/gui/tests` lists them all. When a control's click
+    starts doing something else, run every test that clicks it.
 - **What the daily logs taught, kept short.** From 10-08 to 11-15 this
   section kept a log of each day's misses and wins. The rules above
   hold most of it; what they don't say is below, one line each, with

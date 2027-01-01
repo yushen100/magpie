@@ -18,7 +18,7 @@ Thanks to [Kimi](https://usemagpie.ai/go/kimi-cn/readme) for supporting magpie a
 <sub>赞助商</sub>
 
 <a href="https://usemagpie.ai/go/aigocode/readme"><picture><source media="(prefers-color-scheme: dark)" srcset="site/public/img/sponsor-aigocode-readme-dark.png"><img src="site/public/img/sponsor-aigocode-readme.png" width="200" height="50" alt="AIGoCode"></picture></a>&emsp;&emsp;<a href="https://usemagpie.ai/go/modelgo/readme"><picture><source media="(prefers-color-scheme: dark)" srcset="site/public/img/sponsor-modelgo-dark.svg"><img src="site/public/img/sponsor-modelgo.svg" width="200" height="50" alt="ModelGo"></picture></a><br>
-<a href="https://usemagpie.ai/go/packyapi/readme"><picture><source media="(prefers-color-scheme: dark)" srcset="site/public/img/sponsor-packyapi-dark.svg"><img src="site/public/img/sponsor-packyapi.svg" width="200" height="50" alt="PackyCode"></picture></a>
+<a href="https://usemagpie.ai/go/packyapi/readme"><picture><source media="(prefers-color-scheme: dark)" srcset="site/public/img/sponsor-packyapi-dark.svg"><img src="site/public/img/sponsor-packyapi.svg" width="200" height="50" alt="PackyCode"></picture></a>&emsp;&emsp;<a href="https://usemagpie.ai/go/modelflare/readme"><picture><source media="(prefers-color-scheme: dark)" srcset="site/public/img/sponsor-modelflare-dark.svg"><img src="site/public/img/sponsor-modelflare.svg" width="200" height="50" alt="Modelflare"></picture></a>
 
 **[官网](https://usemagpie.ai/zh/)** &nbsp;·&nbsp; **[下载](https://usemagpie.ai/zh/#get)** &nbsp;·&nbsp; **[文档](https://usemagpie.ai/docs/zh/start)** &nbsp;·&nbsp; **[完整参考（英文）](docs/reference.md)** &nbsp;·&nbsp; **[插件](https://github.com/magpie-community/plugins)** &nbsp;·&nbsp; **[Discord](https://discord.gg/vGSnD3ZKQF)** &nbsp;·&nbsp; [English](README.md) · **简体中文**
 
@@ -184,6 +184,12 @@ Agent 会把读到的东西放进提示词：一个 `.env`、一份配置、一�
 | **`rotate`** | 每一轮换下一个成员；会话保持为自动时，DeepSeek API 上的会话在缓存还在时不换 |
 | **`usage`** | 优先用用得最少的成员 |
 | **`pace`** | 优先用距离重置前每小时剩余周额度最多的账号 |
+| **`dynamic`** | 默认纳入全部对话模型（支持模型黑名单排除），由分类器按每轮难度、缓存、额度和健康度实时选择最合适的档位与推理强度 |
+
+```sh
+magpie group add "Autopilot" routing=dynamic goal=balanced floor=workhorse exclude='ollama/*'
+magpie claude group/autopilot                                # 在 Claude Code 或任意 Agent 中使用
+```
 
 只要厂商的提示词缓存还值得保留，**对话就留在回答它的那个账号上**。路由组可以嵌套。[**意图路由**](https://usemagpie.ai/docs/zh/intent)由你选的一个小模型读每一轮新消息，写测试交给强模型，简单问题交给便宜的模型。路由页实时展示每一次决策。
 

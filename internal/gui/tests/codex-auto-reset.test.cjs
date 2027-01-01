@@ -20,6 +20,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { test } = require("node:test");
 const { chromium, webkit } = require("playwright");
+const { reach } = require("./reader.cjs");
 
 const assets = path.resolve(__dirname, "../assets");
 const later = new Date(Date.now() + 3 * 864e5).toISOString();
@@ -137,7 +138,7 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       t.after(async () => {
         if (process.env.ARTIFACT_DIR) {
           await fs.mkdir(process.env.ARTIFACT_DIR, { recursive: true });
-          for (const [i, p] of pages.entries()) await p.screenshot({ path: path.join(process.env.ARTIFACT_DIR, `${engine}-${lang}-${width}-codex-auto-reset-${i}.png`) });
+          for (const [i, p] of pages.entries()) if (!p.isClosed()) await p.screenshot({ path: path.join(process.env.ARTIFACT_DIR, `${engine}-${lang}-${width}-codex-auto-reset-${i}.png`) });
         }
         await browser.close();
       });
@@ -159,7 +160,11 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       // and moves nothing on the page
       const flip = async (page, sel, posts, body, want, said) => {
         const b = page.locator(sel);
-        await b.scrollIntoViewIfNeeded();
+        // into sight as a reader brings it, by the wheel: the page puts back
+        // a scroll that isn't the reader's, as scrollIntoViewIfNeeded's, and
+        // where the switch sits at the view's foot (German) what was put
+        // back read as the click's (#8152, joei4cm)
+        await reach(page, b);
         const at = await b.evaluate((e) => [e.getBoundingClientRect().top, document.scrollingElement.scrollTop, ...[...document.querySelectorAll(".view")].map((v) => v.scrollTop)]);
         const n = posts.length;
         await b.click();

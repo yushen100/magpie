@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"log"
 	"os"
 	"os/exec"
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -143,6 +145,7 @@ func TestUnendedRunSaidByNextStart(t *testing.T) {
 			if _, err := Start("0.1.test", "app"); err != nil {
 				t.Fatal(err)
 			}
+			saying.Wait()
 			got := read(t, Path())
 			line := ""
 			for l := range strings.Lines(got) {
@@ -169,10 +172,154 @@ func TestUnendedRunSaidByNextStart(t *testing.T) {
 			if _, err := Start("0.1.test", "app"); err != nil {
 				t.Fatal(err)
 			}
+			saying.Wait()
 			if n := strings.Count(read(t, Path()), "pid "+itoa(pid)+", started"); c.want != "" && n != 1 {
 				t.Errorf("said %d times, want once", n)
 			}
 		})
+	}
+}
+
+// What the system recorded of a run's end takes a child process to ask
+// (wevtutil on Windows, 0.1 s and up to 5), and the app's window waited
+// for it at every start after a crash or a kill. The start goes on without
+// the answer and knows of the crash itself at once; the line comes with
+// the answer, once, though another magpie started meanwhile asks too.
+func TestStartDoesNotWaitForTheSystemsRecord(t *testing.T) {
+	dir := t.TempDir()
+	logPath := dir + "/magpie.log"
+	if err := os.WriteFile(logPath, []byte("2026/12/31 10:00:00 magpie 0.1.1 started (app, pid 8, windows/amd64); this log: x\npanic: in pii/guard/levelzero\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	marker := markPath(dir, 8)
+	if err := os.WriteFile(marker, []byte(`{"pid":8,"version":"0.1.1"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	answer := make(chan struct{})
+	give := sync.OnceFunc(func() { close(answer) })
+	wasOut, wasState, wasRecord, wasCrashed := log.Writer(), procState, endRecord, crashed
+	t.Cleanup(func() {
+		give()
+		saying.Wait()
+		log.SetOutput(wasOut)
+		procState, endRecord, crashed = wasState, wasRecord, wasCrashed
+	})
+	log.SetOutput(&out)
+	procState = func(int) int { return procGone }
+	endRecord = func(runMark) string { <-answer; return "Windows recorded a crash: x" }
+	crashed = nil
+
+	started := make(chan struct{})
+	go func() {
+		unendedRuns(dir, logPath, 9)
+		unendedRuns(dir, logPath, 10)
+		close(started)
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		give()
+		<-started
+		t.Fatal("the start waited for what the system recorded")
+	}
+	if !CrashedIn("pii/guard/levelzero") {
+		t.Error("the crash isn't known before the answer")
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Errorf("the marker went before its line was written: %v", err)
+	}
+	give()
+	saying.Wait()
+	want := "ended without quitting: it crashed: panic: in pii/guard/levelzero (its trace is above); Windows recorded a crash: x"
+	if n := strings.Count(out.String(), want); n != 1 {
+		t.Errorf("said %d times, want once with the answer:\n%s", n, out.String())
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Errorf("the marker is still there: %v", err)
+	}
+	if _, err := os.Stat(marker + saidSuffix); !os.IsNotExist(err) {
+		t.Errorf("its .said is still there: %v", err)
+	}
+}
+
+// A .said is there only while a start says its marker's line (#12148).
+// One a start ended holding is left alone for a minute, as another start
+// may be saying it now, then goes, and the start after says the line;
+// so does one whose marker went too.
+func TestSaidLeftByAnEndedStart(t *testing.T) {
+	dir := t.TempDir()
+	logPath := dir + "/magpie.log"
+	if err := os.WriteFile(logPath, []byte("2026/12/31 10:00:00 magpie 0.1.1 started (app, pid 8, windows/amd64); this log: x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	marker := markPath(dir, 8)
+	if err := os.WriteFile(marker, []byte(`{"pid":8,"version":"0.1.1"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	said := marker + saidSuffix
+	if err := os.WriteFile(said, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	wasOut, wasState, wasRecord, wasCrashed := log.Writer(), procState, endRecord, crashed
+	t.Cleanup(func() {
+		saying.Wait()
+		log.SetOutput(wasOut)
+		procState, endRecord, crashed = wasState, wasRecord, wasCrashed
+	})
+	log.SetOutput(&out)
+	procState = func(int) int { return procGone }
+	endRecord = func(runMark) string { return "" }
+	crashed = nil
+	lines := func() int { return strings.Count(out.String(), "(pid 8) ended without quitting") }
+
+	unendedRuns(dir, logPath, 9)
+	saying.Wait()
+	if n := lines(); n != 0 {
+		t.Fatalf("said %d times while another start may be saying it:\n%s", n, out.String())
+	}
+	if _, err := os.Stat(said); err != nil {
+		t.Fatalf("a fresh .said went: %v", err)
+	}
+	old := time.Now().Add(-2 * time.Minute)
+	if err := os.Chtimes(said, old, old); err != nil {
+		t.Fatal(err)
+	}
+	unendedRuns(dir, logPath, 10)
+	saying.Wait()
+	if _, err := os.Stat(said); !os.IsNotExist(err) {
+		t.Fatalf("a .said two minutes old is still there: %v", err)
+	}
+	unendedRuns(dir, logPath, 11)
+	saying.Wait()
+	if n := lines(); n != 1 {
+		t.Errorf("said %d times, want once by the start after:\n%s", n, out.String())
+	}
+	for _, p := range []string{marker, said} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("%s is still there: %v", p, err)
+		}
+	}
+
+	// one whose start ended after removing the marker: no marker brings
+	// a start to it, so it goes a minute after it was made
+	orphan, fresh := markPath(dir, 7)+saidSuffix, markPath(dir, 6)+saidSuffix
+	for _, p := range []string{orphan, fresh} {
+		if err := os.WriteFile(p, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chtimes(orphan, old, old); err != nil {
+		t.Fatal(err)
+	}
+	unendedRuns(dir, logPath, 12)
+	saying.Wait()
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Errorf("a .said two minutes old with no marker is still there: %v", err)
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Errorf("a fresh .said with no marker went (its start may be ending): %v", err)
 	}
 }
 
@@ -302,6 +449,7 @@ func TestCrashedIn(t *testing.T) {
 	}
 	crashed = nil
 	unendedRuns(dir, logPath, 9)
+	saying.Wait()
 	if !CrashedIn("pii/guard/levelzero") {
 		t.Errorf("the levelzero crash isn't found: %q", crashed)
 	}
@@ -322,6 +470,7 @@ func TestCrashedIn(t *testing.T) {
 		t.Fatal(err)
 	}
 	unendedRuns(dir, logPath, 9)
+	saying.Wait()
 	if CrashedIn("pii/guard/levelzero") {
 		t.Errorf("a run with no crash counted: %q", crashed)
 	}

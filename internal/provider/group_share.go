@@ -347,7 +347,7 @@ func PlanImport(s SharedGroup, use map[string]string, over bool) ImportPlan {
 	g, res, err := planShared(s, use, over)
 	plan := ImportPlan{Name: g.Name, Note: g.Note, Routing: g.Routing, Match: g.Match, Members: []PlanMember{}, Patterns: planPatterns(providerEntries(), s.Group, use, replacedPatterns(s.Group, over)), Rules: len(s.Group.Rules), Dropped: res.Rules, Classifier: g.Classifier,
 		ClassifierPicked: res.Classifier != "",
-		Asks:             s.Group.Effort == EffortAuto || slices.ContainsFunc(s.Group.Rules, func(r Rule) bool { return r.Intent != "" })}
+		Asks:             s.Group.Effort == EffortAuto || s.Group.Routing == Dynamic || slices.ContainsFunc(s.Group.Rules, func(r Rule) bool { return r.Intent != "" })}
 	if cs := s.Group.Classifiers(); len(cs) > 0 {
 		plan.ClassifierShared = strings.TrimPrefix(strings.TrimSpace(cs[0]), "magpie/")
 	}
@@ -646,8 +646,18 @@ func planShared(s SharedGroup, use map[string]string, over bool) (Group, Importe
 		}
 	}
 	g.Match, g.Matched = match, nil
+	if g.Exclude, err = CleanExcludes(g.Exclude); err != nil {
+		// never imported without it: what it keeps out would be asked
+		return g, res, &ShareError{Why: "unreadable", Err: err}
+	}
 	plans := planPatterns(entries, s.Group, use, replacedPatterns(s.Group, over))
 	instead := g.standIns(entries, plans)
+	mine := replacedAt(all, g.ID, over)
+	var had []string // what the group it replaces keeps out
+	if mine >= 0 {
+		had = all[mine].Exclude
+	}
+	g.Exclude = excludesHere(g.Exclude, plans, here, instead, had)
 	for _, p := range plans {
 		if p.Here != p.Shared {
 			res.Instead = append(res.Instead, p.Shared+" → "+p.Here)
@@ -718,9 +728,8 @@ func planShared(s SharedGroup, use map[string]string, over bool) (Group, Importe
 		g.Off = slices.DeleteFunc(g.Off, func(m string) bool { return slices.Contains(in, m) })
 	}
 	g.Pick, g.Review = said(g.Pick), said(g.Review)
-	mine := replacedAt(all, g.ID, over)
-	// rules by intent, or an effort picked per turn, ask a classifier
-	asks := g.Effort == EffortAuto || slices.ContainsFunc(g.Rules, func(r Rule) bool { return r.Intent != "" })
+	// rules by intent, dynamic routing, or an effort picked per turn, ask a classifier
+	asks := g.Effort == EffortAuto || g.Routing == Dynamic || slices.ContainsFunc(g.Rules, func(r Rule) bool { return r.Intent != "" })
 	if pick, ok := use[UseClassifier]; ok {
 		// the user's own pick, in place of the shared ones: "" none
 		pick = strings.TrimPrefix(strings.TrimSpace(pick), "magpie/")
@@ -755,6 +764,9 @@ func planShared(s SharedGroup, use map[string]string, over bool) (Group, Importe
 			}
 			if g.Classifier == "" {
 				g.Classifier = pickClassifier(entries, append(slices.Clone(g.Members), matchesIn(entries, g)...))
+				if g.Classifier == "" && g.Routing == Dynamic {
+					g.Classifier = SuggestedClassifier(g.ID, in...)
+				}
 				res.Classifier = g.Classifier
 			}
 		}

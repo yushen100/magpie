@@ -22,6 +22,13 @@ import (
 func heldFolder(t *testing.T, body string) (dir string, free func()) {
 	t.Helper()
 	dir = t.TempDir()
+	return dir, holdPackage(t, dir, body)
+}
+
+// holdPackage puts heldFolder's FIFO at dir's package.json, which isn't
+// there yet, and gives its free.
+func holdPackage(t *testing.T, dir, body string) (free func()) {
+	t.Helper()
 	pj := filepath.Join(dir, "package.json")
 	if err := syscall.Mkfifo(pj, 0o644); err != nil {
 		t.Skipf("no FIFO here: %v", err)
@@ -52,7 +59,7 @@ func heldFolder(t *testing.T, body string) (dir string, free func()) {
 		}
 	}
 	t.Cleanup(free)
-	return dir, free
+	return free
 }
 
 // returns runs f and fails the test when it hasn't returned in a minute:
@@ -70,6 +77,14 @@ func returns(t *testing.T, what string, f func()) {
 
 func setPathWait(t *testing.T, d time.Duration) {
 	t.Cleanup(PathWaitForTest(d))
+}
+
+// letGo is free, and the plugin's next read waited for as long as it takes:
+// the short wait a test holds a read with is for the held read only. A busy
+// machine took longer than it over one that wasn't held (#12138).
+func letGo(t *testing.T, free func()) {
+	setPathWait(t, time.Minute)
+	free()
 }
 
 // A read slower than a second is waited for in a test binary, whose machine
@@ -91,12 +106,30 @@ func TestSlowPathPluginReadIsWaitedForInATest(t *testing.T) {
 // however often it is asked; once the read comes back, its answer is
 // what the plugin has.
 func TestPathPluginReadThatHangs(t *testing.T) {
-	setPathWait(t, 50*time.Millisecond)
 	body := `{"magpie":{"middleware":"./x.middleware.js"}}`
 	dir, free := heldFolder(t, body)
 	if err := os.WriteFile(filepath.Join(dir, "x.middleware.js"), []byte("export default {}"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// the read that sticks is under way before the short wait is set, which
+	// a busy machine can outlast over one that isn't held
+	first := make(chan error, 1)
+	go func() {
+		_, err := readAt(dir, filepath.Join(dir, "package.json"))
+		first <- err
+	}()
+	returns(t, "the first read's start", func() {
+		for {
+			pathGates.Lock()
+			g := pathGates.m[dir]
+			pathGates.Unlock()
+			if g != nil {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	})
+	setPathWait(t, 50*time.Millisecond)
 	for range 3 {
 		returns(t, "Middleware", func() {
 			if f, _ := Middleware(dir); f != "" {
@@ -122,9 +155,8 @@ func TestPathPluginReadThatHangs(t *testing.T) {
 	g := pathGates.m[dir]
 	reads, busy := g.reads, g.busy
 	pathGates.Unlock()
-	// the folder's stat, and the one package.json read that stuck
-	if reads != 2 {
-		t.Fatalf("%d reads started, want 2: a stuck read is one goroutine a plugin", reads)
+	if reads != 1 {
+		t.Fatalf("%d reads started, want 1: a stuck read is one goroutine a plugin", reads)
 	}
 	// the host leaves a held plugin out, and starts again with it once
 	// it can be read: its stamp says held until then
@@ -144,11 +176,14 @@ func TestPathPluginReadThatHangs(t *testing.T) {
 	if s := stamp(); !strings.Contains(s, dir+"\x00held") {
 		t.Fatalf("a held plugin's stamp: %q", s)
 	}
-	free()
+	letGo(t, free)
 	select {
 	case <-busy:
 	case <-time.After(time.Minute):
 		t.Fatal("the read didn't come back once the FIFO was written")
+	}
+	if err := <-first; err != nil && !errors.Is(err, ErrPathHeld) {
+		t.Fatalf("the read that stuck: %v", err)
 	}
 	if why := Held(dir); why != "" {
 		t.Fatalf("Held after the read came back: %q", why)
@@ -200,4 +235,28 @@ func TestHeldWhy(t *testing.T) {
 	if other := heldWhy("/srv/p"); strings.Contains(other, "Files & Folders") {
 		t.Fatalf("outside the folders macOS asks about: %q", other)
 	}
+}
+
+// A plugin of the user's own whose folder can't be read as the host starts
+// is left out of it, and its provider's requests are sent nowhere (#11746).
+func TestHeldPluginIsSentNothing(t *testing.T) {
+	dir, asked, send := placedPlugin(t, true)
+	setPathWait(t, 50*time.Millisecond)
+	if err := os.Remove(filepath.Join(dir, "package.json")); err != nil {
+		t.Fatal(err)
+	}
+	free := holdPackage(t, dir, placedPackage)
+	Restart()
+	b, err := send()
+	sentNothing(t, asked)
+	var gone *NotLoadedError
+	if !errors.As(err, &gone) || gone.Why == "" {
+		t.Fatalf("a plugin that can't be read: %q, %v, want a *NotLoadedError with why", b, err)
+	}
+	letGo(t, free)
+	Restart()
+	if b, err := send(); err != nil || b != "from the plugin" {
+		t.Fatalf("the plugin read again: %q, %v", b, err)
+	}
+	sentNothing(t, asked)
 }

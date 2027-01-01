@@ -683,6 +683,11 @@ type providerJSON struct {
 	// how many requests each key or account sends the vendor in any
 	// minute, 0 for no limit (coeo91 on Discord)
 	MaxRPM int `json:"maxRPM,omitempty"`
+	// how many requests each key or account sends the vendor in any
+	// stretch of so many minutes, both 0 for no limit
+	// (provider.Provider.WindowRequests)
+	WindowRequests int `json:"windowRequests,omitempty"`
+	WindowMinutes  int `json:"windowMinutes,omitempty"`
 	// how many conversations each key or account serves at once, 0 for
 	// no limit (provider.Provider.MaxSessions)
 	MaxSessions int `json:"maxSessions,omitempty"`
@@ -933,7 +938,7 @@ type accountJSON struct {
 	// (provider.UsageWithheld), so each row says why, not "No allowance
 	// reported" (KorwinTeo on X)
 	NoUsage bool `json:"noUsage,omitempty"`
-	// agy-cli's: the account agy and the Antigravity app are really
+	// agy-cli's or agy-tui's: the account agy and the Antigravity app are really
 	// signed in to, which its row is marked by (provider.MarkAgyOn, #1762)
 	provider.AgySignIn
 }
@@ -1591,7 +1596,7 @@ func providerInfoIn(p provider.Provider, ls provider.Listing, agents []agentUse,
 		Fallback: p.Fallback, Routing: p.Routing, Sink: p.Sink, UseFirst: p.UseFirst, NoStandIn: p.NoStandIn, Affinity: p.Affinity, KeepLogin: p.KeepLogin, KeepLoginAs: p.KeepLoginAs, SwitchOnly: p.SwitchOnly, Isolated: p.Isolated, RestartApp: p.RestartApp, AutoSwitch: p.AutoSwitchOn(), SwitchNext: p.SwitchNext, PiAutoSwitch: p.PiAutoSwitch, PiPool: p.PiPool, CodexContinue: p.CodexContinue, Self: p.SelfAnswered(), KeepSelf: p.KeepSelf, ThisDevice: p.OnThisDevice(), CapStop: p.CapStop, CapCareful: p.CapCareful, Unlisted: p.Unlisted, HideGrouped: p.HideGrouped, NoModels: p.ServesNone(), PicksAway: p.PicksAway(), BestInFamily: p.BestInFamily && !p.Picking() && !p.NoModels, FreeOnly: p.FreeOnly && !p.Picking() && !p.NoModels, Off: p.Off, OffUntil: p.OffUntilAt(), Contexts: p.Contexts,
 		MaxConcurrency: p.MaxConcurrency, PluginConcurrency: p.PluginConcurrency(), MaxAccounts: p.MaxAccounts, PluginAccounts: p.PluginAtOnce(), PriceRate: p.PriceRate, KeyPriceRates: p.KeyPriceRates, TopUpRate: p.TopUpRate, RateReadHours: p.RateReadHours, KeyGroupRates: keyGroupRatesOf(p), KeyRateFactors: p.KeyRateFactors, EndpointPriceRates: p.EndpointPriceRates, RateEndpoints: rateEndpointsOf(p), AgentAccounts: p.AgentAccounts,
 		RateWindows: p.RateWindows, RateNow: rateNowOf(p, time.Now()),
-		AccountConcurrency: p.AccountConcurrency, AccountWeights: p.AccountWeightsShown(), QueueLimit: p.QueueLimit, QueueWait: p.QueueWait, NoQueue: p.NoQueue, FirstToken: p.FirstToken, MaxRPM: p.MaxRPM, MaxSessions: p.MaxSessions, MaxImages: p.MaxImages, ImageSide: p.ImageSide,
+		AccountConcurrency: p.AccountConcurrency, AccountWeights: p.AccountWeightsShown(), QueueLimit: p.QueueLimit, QueueWait: p.QueueWait, NoQueue: p.NoQueue, FirstToken: p.FirstToken, MaxRPM: p.MaxRPM, WindowRequests: p.WindowRequests, WindowMinutes: p.WindowMinutes, MaxSessions: p.MaxSessions, MaxImages: p.MaxImages, ImageSide: p.ImageSide,
 		Outputs: provider.OutputsOf(p.ID), Compacts: provider.CompactsOf(p.ID),
 	}
 	if p.ShownAs != "" {
@@ -1608,7 +1613,7 @@ func providerInfoIn(p provider.Provider, ls provider.Listing, agents []agentUse,
 	if p.KeptToAgent() {
 		out.KeptTo = p.KeptAgentName()
 	}
-	if p.AutoSwitch && p.ID == "agy-cli" {
+	if p.AutoSwitch && (p.ID == provider.AgyCLIID || p.ID == provider.AgyTUIID) {
 		out.AgyWait = provider.AgyWaiting()
 	}
 	out.AgentChoices, out.OnlyAgents = agentChoicesOf(p), p.OnlyAgents
@@ -1841,7 +1846,10 @@ func providerInfoIn(p provider.Provider, ls provider.Listing, agents []agentUse,
 			asked := provider.UsageReadWhenAsked(p.ID) && (pp.ID == provider.AgyCLIID || pp.Usage)
 			out.Account.NoUsage = provider.UsageWithheld(pp.ID) && !asked
 			out.Account.Logins = provider.Logins(p.ID)
-			if pp.ID == provider.AgyCLIID {
+			// agy's sign-in is marked on the rows of the plugin that
+			// switches it: agy-tui's while its Only switch agy's sign-in is
+			// on, or else agy-cli's
+			if s := provider.AgySwitcher(); pp.ID == s || s == "" && pp.ID == provider.AgyCLIID {
 				out.Account.AgySignIn = markAgyOn(out.Account.Logins)
 			}
 			if out.Icon == "" || out.Icon == "generic" {
@@ -2607,10 +2615,7 @@ func providersStateIn(rows *modelRows) providersJSON {
 		s.Gateway.Running, s.Gateway.Mine, s.Gateway.Window = true, true, true
 		// the calls without their bodies, which only an opened row reads
 		// (GET /api/gateway/call)
-		s.Gateway.Calls = gw.Recent()
-		for i := range s.Gateway.Calls {
-			s.Gateway.Calls[i].RequestBody, s.Gateway.Calls[i].ResponseBody = "", ""
-		}
+		s.Gateway.Calls = gw.RecentRows()
 		s.Gateway.Lanes = gw.Lanes()
 	} else {
 		o := gateway.ServedBy()
@@ -2663,11 +2668,6 @@ var (
 func moveContext(r *http.Request) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Minute)
 }
-
-// sponsorMail is where the Add sheet's "Become a sponsor" writes to, the
-// same address and subject as usemagpie.ai's; /api/open opens this one
-// mailto: link and no other
-const sponsorMail = "mailto:yetoneful@gmail.com?subject=Sponsoring%20magpie"
 
 // appLink hands an app's import link over once something here opens it
 // (agent.OpenAppLink); tests stand in for the system's answer.
@@ -3054,6 +3054,11 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 			// vendor in any minute: a number, 0 or null for no limit; a
 			// save that leaves it out keeps it
 			MaxRPM json.RawMessage `json:"maxRPM"`
+			// WindowRequests and WindowMinutes are how many it sends in
+			// any stretch of so many minutes: two numbers, both 0 or null
+			// for no limit; a save that leaves one out keeps it
+			WindowRequests json.RawMessage `json:"windowRequests"`
+			WindowMinutes  json.RawMessage `json:"windowMinutes"`
 			// MaxSessions is how many conversations each key or account
 			// serves at once: a number, 0 or null for no limit; a save
 			// that leaves it out keeps it
@@ -3280,7 +3285,7 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 			// FreeOnly, for save: the editor's Free only, kept with no
 			// model picked; a save that leaves it out keeps it
 			FreeOnly *bool `json:"freeOnly"`
-			// ListOff, for save: Fetch the model list unticked; a save
+			// ListOff, for save and model preview: Fetch the model list unticked; a save
 			// that leaves it out keeps it
 			ListOff *bool `json:"listOff"`
 			// Hours, for off: switched off for that many hours, then on
@@ -3544,6 +3549,23 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 				return
 			}
 			in.MaxRPM = rpm
+			window, keepWindow, err := queueOf(req.WindowRequests, "requests in a window")
+			if err != nil {
+				fail(rw, err)
+				return
+			}
+			minutes, keepMinutes, err := queueOf(req.WindowMinutes, "window's minutes")
+			if err != nil {
+				fail(rw, err)
+				return
+			}
+			in.WindowRequests, in.WindowMinutes = window, minutes
+			if req.New { // one saved before is checked with what it keeps
+				if err := provider.CheckWindow(window, minutes); err != nil {
+					fail(rw, err)
+					return
+				}
+			}
 			sessions, keepSessions, err := queueOf(req.MaxSessions, "conversations at once")
 			if err != nil {
 				fail(rw, err)
@@ -3888,6 +3910,18 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 				}
 				if keepRPM && old != nil {
 					in.MaxRPM = old.MaxRPM
+				}
+				if keepWindow && old != nil {
+					in.WindowRequests = old.WindowRequests
+				}
+				if keepMinutes && old != nil {
+					in.WindowMinutes = old.WindowMinutes
+				}
+				// checked once the one left out is the provider's: neither
+				// says a limit without the other
+				if err := provider.CheckWindow(in.WindowRequests, in.WindowMinutes); err != nil {
+					fail(rw, err)
+					return
 				}
 				if keepSessions && old != nil {
 					in.MaxSessions = old.MaxSessions
@@ -5031,6 +5065,26 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 			if req.Typed {
 				ask = withCerts(typed(*p, in, req.Decisions, req.Proxy, req.InsecureTLS, req.HTTP1), p, req.ClientCert, req.ClientKey, req.ServerCA, req.ServerPin, req.Resolve, req.Addresses)
 			}
+			// Re-enabled before Save (#11022). Preview the list with the
+			// saved key and typed endpoints. Refetch would update the live
+			// catalog and could drop saved picks even if the user cancels.
+			if req.Typed && p.ListsOff() && req.ListOff != nil && !*req.ListOff {
+				ask.ListOff = false
+				ms, err := ask.List(ctx)
+				if err != nil {
+					fail(rw, provider.WithRemoteReachHint(ask, err))
+					return
+				}
+				preview := make([]modelJSON, 0, len(ms))
+				for _, m := range ms {
+					preview = append(preview, modelJSON{ID: m.ID, Name: m.Name})
+				}
+				writeJSON(rw, struct {
+					Count   int         `json:"count"`
+					Preview []modelJSON `json:"preview"`
+				}{len(preview), preview})
+				return
+			}
 			// the list before, for how the fetched one differs from it
 			before, had := p.ListedIDs()
 			ctx, keys := provider.CountKeysRead(ctx)
@@ -5840,10 +5894,9 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 		var in struct{ URL string }
 		_ = json.NewDecoder(r.Body).Decode(&in)
 		// and System Settings' Login Items, where Open at login is allowed
-		// again: that one pane, not System Settings' scheme at large; and
-		// the Add sheet's "Become a sponsor", that one address, not mailto:
-		if in.URL == sponsorMail || strings.HasPrefix(in.URL, "https://") || strings.HasPrefix(in.URL, "http://") || strings.HasPrefix(in.URL, agent.CindyScheme) || strings.HasPrefix(in.URL, agent.LodyScheme) || strings.HasPrefix(in.URL, agent.AionUiScheme) || strings.HasPrefix(in.URL, agent.CherryStudioScheme) || in.URL == autostart.LoginItemsURL {
-			open := w.OpenURL
+		// again: that one pane, not System Settings' scheme at large
+		if strings.HasPrefix(in.URL, "https://") || strings.HasPrefix(in.URL, "http://") || strings.HasPrefix(in.URL, agent.CindyScheme) || strings.HasPrefix(in.URL, agent.LodyScheme) || strings.HasPrefix(in.URL, agent.AionUiScheme) || strings.HasPrefix(in.URL, agent.CherryStudioScheme) || in.URL == autostart.LoginItemsURL {
+			open, said := w.OpenURL, ""
 			// an app's import link is handed over only when something
 			// here opens it: the system says nothing when nothing does,
 			// and Add magpie did nothing at all (sungt, 10-29)
@@ -5851,14 +5904,25 @@ func providerRoutes(mux *http.ServeMux, w Windows) {
 			switch {
 			case strings.HasPrefix(in.URL, agent.LodyScheme):
 				// Lody on Linux is run with the link, which xdg-open
-				// turned away (agent.OpenLody)
-				open = func(u string) error { return agent.OpenLody(u, app) }
+				// turned away; on a server its own command adds magpie,
+				// with nothing left to confirm (agent.OpenLody)
+				open = func(u string) error {
+					added, err := agent.OpenLody(u, app)
+					if added {
+						said = lodyAddedSaid
+					}
+					return err
+				}
 			case strings.HasPrefix(in.URL, agent.CindyScheme), strings.HasPrefix(in.URL, agent.AionUiScheme), strings.HasPrefix(in.URL, agent.CherryStudioScheme):
 				open = app
 			}
 			// Open again on a sign-in says why it didn't open (#2043)
 			if err := open(in.URL); err != nil {
 				fail(rw, err)
+				return
+			}
+			if said != "" {
+				writeJSON(rw, map[string]string{"said": said})
 				return
 			}
 		}

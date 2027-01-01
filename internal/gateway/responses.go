@@ -77,15 +77,27 @@ type rText struct {
 	Text string `json:"text"`
 }
 
+// nestedName is the function a tool_choice names in Chat's shape, which a
+// client declaring its tools so uses there too (#12015).
+type nestedName struct {
+	Name string `json:"name"`
+}
+
 type rTool struct {
 	Type        string          `json:"type"`
 	Name        string          `json:"name"`
 	Description string          `json:"description,omitempty"`
 	Parameters  json.RawMessage `json:"parameters,omitempty"`
 	Strict      *bool           `json:"strict,omitempty"`
-	Tools       []rTool         `json:"tools,omitempty"` // a namespace's
-	Execution   string          `json:"execution,omitempty"`
-	Format      *rFormat        `json:"format,omitempty"` // a custom tool's
+	Function    *struct {
+		Name        string          `json:"name"`
+		Description string          `json:"description"`
+		Parameters  json.RawMessage `json:"parameters"`
+		Strict      *bool           `json:"strict"`
+	} `json:"function,omitempty"`
+	Tools     []rTool  `json:"tools,omitempty"` // a namespace's
+	Execution string   `json:"execution,omitempty"`
+	Format    *rFormat `json:"format,omitempty"` // a custom tool's
 	// ExternalWebAccess is a web_search tool's mode: false is Codex's
 	// "cached", true its "live"
 	ExternalWebAccess json.RawMessage `json:"external_web_access,omitempty"`
@@ -561,7 +573,7 @@ func readResponsesFor(body []byte, facts, keepInstructions bool) (*Request, erro
 					// sealed: the item goes back to a Responses API as it
 					// came, id, summary and all (#1445)
 					if rawItems == nil {
-						_ = decodeJSON(q.Input, &rawItems)
+						_ = decode(q.Input, &rawItems)
 					}
 					if i < len(rawItems) {
 						part.Sealed, part.SealedBy = rawItems[i], sealResponses
@@ -629,6 +641,11 @@ func readResponsesFor(body []byte, facts, keepInstructions bool) (*Request, erro
 		searched := i >= sent
 		switch t.Type {
 		case "function":
+			// Some Responses clients reuse Chat's nested declaration (#12015).
+			// A named Responses declaration still wins when both are present.
+			if f := t.Function; !searched && t.Name == "" && f != nil && f.Name != "" {
+				t.Name, t.Description, t.Parameters, t.Strict = f.Name, f.Description, f.Parameters, f.Strict
+			}
 			offer(i, Tool{Name: t.Name, Description: t.Description, Schema: unsealed(t.Parameters), Strict: t.Strict != nil && *t.Strict, Deferred: searched}, nsTool{})
 		case "custom":
 			offer(i, Tool{Name: t.Name, Description: customDescription(t), Schema: customSchema, Deferred: searched}, nsTool{Name: t.Name, Custom: true})
@@ -654,54 +671,23 @@ func readResponsesFor(body []byte, facts, keepInstructions bool) (*Request, erro
 	if decodeJSON(q.ToolChoice, &tc) == nil {
 		r.ToolChoice = tc
 	} else {
-		var o struct {
-			Type  string `json:"type"`
-			Name  string `json:"name"`
-			Mode  string `json:"mode"`
-			Tools []struct {
-				Type      string `json:"type"`
-				Name      string `json:"name"`
-				Namespace string `json:"namespace"`
-			} `json:"tools"`
+		a, listed, err := allowedToolsOf(q.ToolChoice)
+		if err != nil {
+			return nil, err
 		}
-		if decodeJSON(q.ToolChoice, &o) == nil {
-			switch o.Type {
-			case "allowed_tools":
-				if o.Mode != "auto" && o.Mode != "required" {
-					return nil, fmt.Errorf("invalid allowed_tools mode %q", o.Mode)
-				}
-				r.ToolChoice = o.Mode
-				allowed := make(map[string]bool, len(o.Tools))
-				webSearch := false
-				for _, tool := range o.Tools {
-					switch {
-					case (tool.Type == "function" || tool.Type == "custom") && tool.Name != "":
-						if tool.Namespace != "" {
-							allowed[flatName(tool.Namespace, tool.Name)] = true
-						} else {
-							allowed[tool.Name] = true
-						}
-					case strings.HasPrefix(tool.Type, "web_search"):
-						webSearch = true
-					}
-				}
-				r.WebSearch = r.WebSearch && webSearch
-				var tools []Tool
-				for _, tool := range r.Tools {
-					if allowed[tool.Name] {
-						tools = append(tools, tool)
-					}
-				}
-				r.Tools = tools
-				for name := range r.Namespaced {
-					if !allowed[name] {
-						delete(r.Namespaced, name)
-					}
-				}
-			case "function":
-				if o.Name != "" {
-					r.ToolChoice = "name:" + o.Name
-				}
+		var o struct {
+			Type     string     `json:"type"`
+			Name     string     `json:"name"`
+			Function nestedName `json:"function"`
+			Custom   nestedName `json:"custom"`
+		}
+		if listed {
+			a.narrow(r)
+		} else if decodeJSON(q.ToolChoice, &o) == nil && (o.Type == "function" || o.Type == "custom") {
+			// a custom tool is offered as a function of its name, so the
+			// choice of one is a function's (#12146)
+			if name := cmp.Or(o.Name, o.Function.Name, o.Custom.Name); name != "" {
+				r.ToolChoice = "name:" + name
 			}
 		}
 	}
@@ -2999,6 +2985,22 @@ func saidError(failed map[string]any, said json.RawMessage) {
 	}
 }
 
+// codexKnows puts a refusal of a safety filter under the code Codex ends a
+// turn on. Of a stream's response.failed it asks the whole turn again for
+// every code it doesn't know, content_filter among them, so a picture
+// Google had refused on every account was sent round again (#12080).
+// invalid_prompt is what a refusal told before the stream began says too
+// (responsesCodeFor), and Codex shows its message. The filter's own name
+// stays as the type, for the hold and for a magpie asking this one to read
+// the refusal in (policyRefusal). content_policy_violation Codex knows.
+func codexKnows(failed map[string]any) {
+	code, _ := failed["code"].(string)
+	if filterReasons[code] == "" || code == "content_policy_violation" {
+		return
+	}
+	failed["type"], failed["code"] = code, "invalid_prompt"
+}
+
 // resetsSaid puts on failed, an error event magpie writes, when the limit
 // that refused the request renews, as the upstream said it (Event.Resets,
 // in unix seconds, ChatGPT's resets_at): held before the reply began, the
@@ -3432,6 +3434,7 @@ func (e *responsesEncoder) event(ev Event) {
 		e.release("")
 		failed := map[string]any{"code": cmp.Or(ev.Code, ev.VendorCode, responsesCodeFor(ev.Status, ev.Text)), "message": ev.Text}
 		saidError(failed, ev.Said)
+		codexKnows(failed)
 		resetsSaid(failed, ev.Resets)
 		e.send("response.failed", map[string]any{"response": e.response("failed", map[string]any{"error": failed})})
 	}

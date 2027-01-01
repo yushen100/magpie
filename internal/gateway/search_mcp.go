@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/yetone/magpie/internal/access"
+	"github.com/yetone/magpie/internal/mcprelay"
 	"github.com/yetone/magpie/internal/settings"
 )
 
@@ -31,7 +32,7 @@ import (
 
 // SearchMCPPath is where the web search MCP server is served. It has two
 // segments under /mcp/, so it can't hide a signed-in server's /mcp/{name}.
-const SearchMCPPath = "/mcp/magpie/web-search"
+const SearchMCPPath = mcprelay.SearchPath
 
 // OwnMCPServers are the MCP servers the gateway serves itself, by the
 // names `magpie tools` lists their tools under, in the order a tool name
@@ -396,7 +397,7 @@ func (s *Server) searchAsked(ctx context.Context, r *http.Request, query string,
 	said, hits, err := s.webSearch(ctx, query)
 	if err != nil {
 		if r.Context().Err() == nil {
-			log.Printf("web search asked at %s: %v", r.URL.Path, err)
+			log.Printf("web search asked at %s: %s", r.URL.Path, logWords(err.Error()))
 		}
 		return "", nil, searchAskedError(err)
 	}

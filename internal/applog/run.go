@@ -3,8 +3,10 @@ package applog
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -43,6 +45,7 @@ type runMark struct {
 const (
 	markPrefix = "app."
 	markSuffix = ".run"
+	saidSuffix = ".said" // beside a marker while its line is said (sayOnce)
 )
 
 // markPath is where pid's marker is, in dir.
@@ -121,14 +124,26 @@ func Ended(why string) {
 	_ = os.Remove(markPath(c.dir, c.PID))
 }
 
+// saying is the lines unendedRuns has yet to write.
+var saying sync.WaitGroup
+
 // unendedRuns logs each run whose marker is in dir but whose process is
 // gone, and removes its marker. The log at logPath is read for what the
-// runtime wrote of its crash.
+// runtime wrote of its crash, before it returns (CrashedIn). The lines
+// come later: Windows is asked what it recorded by a child process, 0.1 s
+// and up to 5 for each, and the app's window waited for it. A marker goes
+// with its line, so a run that ends before the answer leaves it to the
+// next start.
 func unendedRuns(dir, logPath string, self int) {
 	names, err := filepath.Glob(filepath.Join(dir, markPrefix+"*"+markSuffix))
 	if err != nil {
 		return
 	}
+	type goneRun struct {
+		runMark
+		marker, crash string
+	}
+	var gone []goneRun
 	var tail []byte
 	for _, name := range names {
 		pid, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(filepath.Base(name), markPrefix), markSuffix))
@@ -155,8 +170,60 @@ func unendedRuns(dir, logPath string, self int) {
 			crashed = append(crashed, crashTrace(tail, pid))
 			crashedMu.Unlock()
 		}
-		log.Print(unendedLine(m, crash, systemRecord(m)))
-		_ = os.Remove(name)
+		gone = append(gone, goneRun{m, name, crash})
+	}
+	leftSaid(dir)
+	if len(gone) == 0 {
+		return
+	}
+	saying.Go(func() {
+		for _, r := range gone {
+			system := endRecord(r.runMark)
+			if sayOnce(r.marker) {
+				log.Print(unendedLine(r.runMark, r.crash, system))
+			}
+		}
+	})
+}
+
+// sayOnce removes marker for the start that says its line, false when
+// another magpie, started beside this one, says it (#12148). Which one
+// says it can't be told by who removed the marker: two removes of one
+// file at once both succeed on APFS and on NTFS, and so do two renames
+// on NTFS. Only making a file that isn't there yet (O_EXCL) has one
+// winner, so the marker is removed by whoever makes its .said beside
+// it. One left by a start that ended holding it goes after a minute,
+// for the start after that (leftSaid, when the marker went too).
+func sayOnce(marker string) bool {
+	hold := marker + saidSuffix
+	f, err := os.OpenFile(hold, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if errors.Is(err, fs.ErrExist) {
+		if fi, err := os.Stat(hold); err == nil && time.Since(fi.ModTime()).Abs() > time.Minute {
+			_ = os.Remove(hold)
+		}
+		return false
+	}
+	if err == nil {
+		f.Close()
+		defer os.Remove(hold)
+	}
+	// with no .said (a folder it can't be made in), the marker is said
+	// as before, at each start until it can be removed
+	return !errors.Is(os.Remove(marker), fs.ErrNotExist)
+}
+
+// leftSaid removes each .said in dir whose marker is gone, a minute
+// after it was made: its start ended after removing the marker, and no
+// marker brings another start to it.
+func leftSaid(dir string) {
+	names, _ := filepath.Glob(filepath.Join(dir, markPrefix+"*"+markSuffix+saidSuffix))
+	for _, name := range names {
+		if _, err := os.Stat(strings.TrimSuffix(name, saidSuffix)); !errors.Is(err, fs.ErrNotExist) {
+			continue // sayOnce's, or its start's still saying it
+		}
+		if fi, err := os.Stat(name); err == nil && time.Since(fi.ModTime()).Abs() > time.Minute {
+			_ = os.Remove(name)
+		}
 	}
 }
 
@@ -186,11 +253,12 @@ const (
 	procUnknown
 )
 
-// procState and procStarted are pidState and proc.Started; vars for the
-// tests.
+// procState, procStarted and endRecord are pidState, proc.Started and
+// systemRecord; vars for the tests.
 var (
 	procState   = pidState
 	procStarted = proc.Started
+	endRecord   = systemRecord
 )
 
 // tailRead is how much of the log's end is read for a crash.

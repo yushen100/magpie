@@ -509,6 +509,9 @@ func readFilming(r *http.Request) (filming, error) {
 			return ""
 		}
 		f.Model, f.Prompt, f.Seconds, f.Size, f.Form = get("model"), get("prompt"), get("seconds"), get("size"), true
+		if err := nameFits(f.Model); err != nil {
+			return filming{}, err
+		}
 		for k := range m.Value {
 			if !slices.Contains(filmingRead, k) {
 				if f.Extra == nil {
@@ -1405,6 +1408,7 @@ func (s *Server) videosCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	code, err = agentLeft(r, code, err)
+	code, err = windowTold(w.Header(), p, code, err)
 	b, remote, custom, field, onKey := v.answer, v.remote, v.custom, v.field, v.onKey
 	call.Millis, call.Status = time.Since(start).Milliseconds(), code
 	var started map[string]any

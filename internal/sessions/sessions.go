@@ -582,9 +582,13 @@ func dateOf(t time.Time) string {
 	return day
 }
 
+// Tests set the sessions calendar without replacing the process's
+// time.Local while other packages call time.Now (#4360).
+var systemZone = func() *time.Location { return time.Local }
+
 // local is Settings' time zone as zone last read it: own is nil when none
-// is set, and the days are then the system's, time.Local as it is when
-// asked (a test moves it); local is nil before the first read.
+// is set, and the days are then the system's, as systemZone reads it
+// when asked. Before the first read local is nil.
 var local atomic.Pointer[struct{ own *time.Location }]
 
 // Local is the zone this magpie's days are dates in: Settings' timeZone
@@ -598,7 +602,7 @@ func Local() *time.Location {
 	if z.own != nil {
 		return z.own
 	}
-	return time.Local
+	return systemZone()
 }
 
 // zoneNow reads Settings' zone again, kept for Local, and is Local.
@@ -608,7 +612,7 @@ func zoneNow() *time.Location {
 	if own != nil {
 		return own
 	}
-	return time.Local
+	return systemZone()
 }
 
 func (s *state) day(date string) *day {
@@ -1706,6 +1710,16 @@ const cacheVersion = 30
 // update reads again only the sessions of DeepSeek's models, not every
 // file of every agent.
 const cacheBeforePeaks = 29
+
+// IndexFormat names how sessions.json's files were parsed: cacheVersion and
+// parseVersions. The calls' shards have their own (CallCacheVersion).
+func IndexFormat() string {
+	v := "sessions-v" + strconv.Itoa(cacheVersion)
+	for _, agent := range slices.Sorted(maps.Keys(parseVersions)) {
+		v += "," + agent + "=" + strconv.Itoa(parseVersions[agent])
+	}
+	return v
+}
 
 // readsVersion is whether a kept file of cacheVersion v is read.
 func readsVersion(v int) bool { return v == cacheVersion || v == cacheBeforePeaks }

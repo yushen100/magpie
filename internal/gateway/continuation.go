@@ -793,8 +793,10 @@ func (s *Server) streamTranslated(w http.ResponseWriter, r *http.Request, p prov
 				heard, stopKeep := keepThroughSilence(keepaliveEvery, &wmu, func() {
 					if failed == "" && !cut && !relooped && sw.quiet() >= keepaliveEvery/2 {
 						enc.keepalive()
+						sw.settle() // the reader is waiting already
 					}
 				})
+				apart := sw.settled(rd, &wmu)
 				serr = readSSEAlive(rd, func(_, data string) error {
 					wmu.Lock()
 					defer wmu.Unlock()
@@ -827,6 +829,7 @@ func (s *Server) streamTranslated(w http.ResponseWriter, r *http.Request, p prov
 					alive()
 				})
 				stopKeep()
+				apart()
 				res.Body.Close()
 				if errors.Is(serr, errStreamCut) || errors.Is(serr, errDoneSaid) {
 					// a cut's error event is in hand; a [DONE] said
@@ -885,6 +888,18 @@ func (s *Server) streamTranslated(w http.ResponseWriter, r *http.Request, p prov
 		if serr == nil && failed == "" {
 			if held != nil {
 				held()
+			}
+			if zen != nil && zen.retry && r.Context().Err() == nil {
+				zen.answer(r.Context(), req, s.askTranslated(p, actual, model, r.Header, http.Header{}), func(ev Event) {
+					if ev.Kind == KAlive {
+						alive()
+					} else {
+						emit(ev)
+					}
+				})
+				if failed != "" {
+					break
+				}
 			}
 			if (empty || counts && uncounted(this) || voids && stop == "" || chatThoughtEmpty(actual, tail.thought, tail.hasUsage, stop)) && !said && answersNothing(stop) {
 				if empties < emptyRetries(w, r.Context()) && r.Context().Err() == nil && !p.PassesErrors() {
@@ -970,6 +985,9 @@ func (s *Server) streamTranslated(w http.ResponseWriter, r *http.Request, p prov
 		// goes on after it (a group member's mid-reply error fails the
 		// try at once, for the group's next member, #733)
 		if errSent || p.PassesErrors() || pastHolding(serr) || !cont.again(failedStatus, failedCode, again, r.Context()) {
+			if errSent || cut {
+				noteRemoteStreamError(w, p, res.Header, failedCode+" "+failed)
+			}
 			if held != nil {
 				// what was held goes as the text it is, as it used to;
 				// a reply that goes on reads it again instead

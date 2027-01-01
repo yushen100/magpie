@@ -98,6 +98,7 @@ const PRIVATE = ["keys", "accounts", "redact", "note", "matched", "auto", "hidde
 const SCHEMA = [
   "CREATE TABLE IF NOT EXISTS groups (id TEXT PRIMARY KEY, token TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL, author TEXT NOT NULL, public INTEGER NOT NULL, body TEXT NOT NULL, models TEXT NOT NULL, version INTEGER NOT NULL, created INTEGER NOT NULL, updated INTEGER NOT NULL)",
   "CREATE INDEX IF NOT EXISTS groups_listed ON groups (public, created)",
+  "CREATE INDEX IF NOT EXISTS groups_canonical ON groups (title, author, updated, id) WHERE public = 1",
   "CREATE TABLE IF NOT EXISTS group_uses (device TEXT NOT NULL, gid TEXT NOT NULL, day TEXT NOT NULL, PRIMARY KEY (device, gid))",
   "CREATE INDEX IF NOT EXISTS group_uses_day ON group_uses (day)",
   "CREATE INDEX IF NOT EXISTS group_uses_gid ON group_uses (gid, day)",
@@ -443,9 +444,18 @@ export async function listed(db, { sort = "top", q = "", page = 0 } = {}, now = 
   };
 }
 
+// The oldest matching public version wins, even as likes and uses change.
+// Look it up with the page in one snapshot so an edit or removal takes
+// effect on the next render. Only the HTML needs this, never the API.
+const CANONICAL = `, CASE WHEN g.public = 1 THEN (
+  SELECT d.id FROM groups d WHERE d.public = 1 AND d.title = g.title AND d.author = g.author
+    AND d.description = g.description AND d.body = g.body
+  ORDER BY d.updated, d.id LIMIT 1
+) END AS canonical`;
+
 // one is a group with its users and likes, or null
-async function one(db, id, now) {
-  const r = await db.prepare(`SELECT g.*, ${COUNTED} FROM groups g WHERE g.id = ?2`).bind(day(now - WEEK), id).first();
+async function one(db, id, now, forPage = false) {
+  const r = await db.prepare(`SELECT g.*, ${COUNTED}${forPage ? CANONICAL : ""} FROM groups g WHERE g.id = ?2`).bind(day(now - WEEK), id).first();
   return r || null;
 }
 
@@ -649,9 +659,9 @@ export async function prune(env, now = Date.now()) {
 // ROUTING is each routing by the name the app has for it (its routing
 // plugin's GROUP_ROUTE_OPTS; groups.test.mjs holds both to it)
 export const ROUTING = {
-  en: { "": "Quota first", order: "In order", drain: "Until used up", "pace-drain": "Before expiry, one by one", rotate: "In turn", usage: "Least used first", pace: "Use before expiry", free: "Free first", fast: "Speed first", cheap: "Cheapest first", expiring: "Free quota by expiry", "free-cheap": "Free, then cheapest", fit: "Small context first", weight: "By weight", manual: "Manual" },
-  zh: { "": "额度优先", order: "按顺序", drain: "用完再换", "pace-drain": "到期前逐个用完", rotate: "轮流", usage: "用量少的优先", pace: "到期前用完", free: "免费优先", fast: "速度优先", cheap: "最便宜优先", expiring: "免费额度先到期先用", "free-cheap": "先免费，再最便宜", fit: "小上下文优先", weight: "按权重", manual: "手动" },
-  ja: { "": "枠優先", order: "順番", drain: "使い切ってから次へ", "pace-drain": "期限前に一つずつ使い切る", rotate: "交互", usage: "使用量が最少のものを優先", pace: "期限前に使い切る", free: "無料優先", fast: "速度優先", cheap: "最安優先", expiring: "無料枠を期限順に", "free-cheap": "無料枠、次に最安", fit: "小さいコンテキスト優先", weight: "重み付け", manual: "手動" },
+  en: { "": "Quota first", order: "In order", drain: "Until used up", "pace-drain": "Before expiry, one by one", rotate: "In turn", usage: "Least used first", pace: "Use before expiry", free: "Free first", fast: "Speed first", cheap: "Cheapest first", expiring: "Free quota by expiry", "free-cheap": "Free, then cheapest", fit: "Small context first", weight: "By weight", manual: "Manual", dynamic: "Dynamic" },
+  zh: { "": "额度优先", order: "按顺序", drain: "用完再换", "pace-drain": "到期前逐个用完", rotate: "轮流", usage: "用量少的优先", pace: "到期前用完", free: "免费优先", fast: "速度优先", cheap: "最便宜优先", expiring: "免费额度先到期先用", "free-cheap": "先免费，再最便宜", fit: "小上下文优先", weight: "按权重", manual: "手动", dynamic: "动态路由" },
+  ja: { "": "枠優先", order: "順番", drain: "使い切ってから次へ", "pace-drain": "期限前に一つずつ使い切る", rotate: "交互", usage: "使用量が最少のものを優先", pace: "期限前に使い切る", free: "無料優先", fast: "速度優先", cheap: "最安優先", expiring: "無料枠を期限順に", "free-cheap": "無料枠、次に最安", fit: "小さいコンテキスト優先", weight: "重み付け", manual: "手動", dynamic: "動的ルーティング" },
 };
 // wayOf is a group's routing in words. One this page doesn't know is never
 // shown by its id: a gateway plugin's ("<plugin>/<name>") is said to be a
@@ -735,9 +745,9 @@ const SAY = {
 
 // MODES is how each routing spreads requests, as the docs' start page says
 const MODES = {
-  en: { "": "The model with room to spare whose limit resets soonest goes first.", order: "The first model takes every request until it can’t answer.", rotate: "Each request goes to the next model; tool rounds stay.", usage: "The model with the most left goes first.", pace: "The model with the most left per hour until its reset goes first.", weight: "Requests are spread by each model’s weight.", drain: "One model until it’s used up, then the next.", "pace-drain": "Pick by what’s left per hour, use it up, then pick again.", free: "What costs nothing goes first.", fast: "The one that answered fastest lately goes first.", cheap: "The model that costs least right now goes first.", expiring: "Free quota that expires soonest goes first; paid only once it runs out.", "free-cheap": "Free quota first, then the cheapest paid model.", fit: "Each request goes to the smallest context window that holds it.", manual: "The model picked takes every request." },
-  zh: { "": "额度有余的模型中，最先重置的先用。", order: "第一个模型接下每个请求，直到它答不了。", rotate: "每个请求交给下一个模型，工具调用不换。", usage: "剩余最多的先用。", pace: "到重置前每小时剩余最多的先用。", weight: "按每个模型的权重分配请求。", drain: "一个模型用完，再换下一个。", "pace-drain": "按每小时剩余挑一个，用完再挑。", free: "不花钱的先用。", fast: "最近回得最快的先用。", cheap: "现在最便宜的模型先用。", expiring: "快到期的免费额度先用，用完才用付费的。", "free-cheap": "先用免费额度，再用最便宜的付费模型。", fit: "每个请求交给上下文刚好装得下它的模型。", manual: "选定的模型接下每个请求。" },
-  ja: { "": "余裕のあるモデルのうち、リセットが最も近いものを先に使います。", order: "応答できなくなるまで最初のモデルが全リクエストを受けます。", rotate: "リクエストごとに次のモデルへ。ツール呼び出しは同じまま。", usage: "残りが最も多いモデルを先に使います。", pace: "リセットまでの 1 時間あたりの残りが最も多いモデルを先に使います。", weight: "各モデルの重みでリクエストを配分します。", drain: "使い切るまで 1 つのモデル、その後に次へ。", "pace-drain": "1 時間あたりの残りで選び、使い切ってから選び直します。", free: "無料で使えるものから使います。", fast: "最近いちばん速く応答したものから使います。", cheap: "今いちばん安いモデルから使います。", expiring: "期限が近い無料枠から使い、なくなってから有料を使います。", "free-cheap": "無料枠を先に、次にいちばん安い有料モデルを使います。", fit: "各リクエストを、収まる中でコンテキストがいちばん小さいモデルに送ります。", manual: "選んだモデルが全リクエストを受けます。" },
+  en: { "": "The model with room to spare whose limit resets soonest goes first.", order: "The first model takes every request until it can’t answer.", rotate: "Each request goes to the next model; tool rounds stay.", usage: "The model with the most left goes first.", pace: "The model with the most left per hour until its reset goes first.", weight: "Requests are spread by each model’s weight.", drain: "One model until it’s used up, then the next.", "pace-drain": "Pick by what’s left per hour, use it up, then pick again.", free: "What costs nothing goes first.", fast: "The one that answered fastest lately goes first.", cheap: "The model that costs least right now goes first.", expiring: "Free quota that expires soonest goes first; paid only once it runs out.", "free-cheap": "Free quota first, then the cheapest paid model.", fit: "Each request goes to the smallest context window that holds it.", manual: "The model picked takes every request.", dynamic: "Each turn is judged for how hard it is, then goes to the model that fits it best by speed, health and quota left." },
+  zh: { "": "额度有余的模型中，最先重置的先用。", order: "第一个模型接下每个请求，直到它答不了。", rotate: "每个请求交给下一个模型，工具调用不换。", usage: "剩余最多的先用。", pace: "到重置前每小时剩余最多的先用。", weight: "按每个模型的权重分配请求。", drain: "一个模型用完，再换下一个。", "pace-drain": "按每小时剩余挑一个，用完再挑。", free: "不花钱的先用。", fast: "最近回得最快的先用。", cheap: "现在最便宜的模型先用。", expiring: "快到期的免费额度先用，用完才用付费的。", "free-cheap": "先用免费额度，再用最便宜的付费模型。", fit: "每个请求交给上下文刚好装得下它的模型。", manual: "选定的模型接下每个请求。", dynamic: "每一轮先判断难度，再按速度、状态和剩余额度交给最合适的模型。" },
+  ja: { "": "余裕のあるモデルのうち、リセットが最も近いものを先に使います。", order: "応答できなくなるまで最初のモデルが全リクエストを受けます。", rotate: "リクエストごとに次のモデルへ。ツール呼び出しは同じまま。", usage: "残りが最も多いモデルを先に使います。", pace: "リセットまでの 1 時間あたりの残りが最も多いモデルを先に使います。", weight: "各モデルの重みでリクエストを配分します。", drain: "使い切るまで 1 つのモデル、その後に次へ。", "pace-drain": "1 時間あたりの残りで選び、使い切ってから選び直します。", free: "無料で使えるものから使います。", fast: "最近いちばん速く応答したものから使います。", cheap: "今いちばん安いモデルから使います。", expiring: "期限が近い無料枠から使い、なくなってから有料を使います。", "free-cheap": "無料枠を先に、次にいちばん安い有料モデルを使います。", fit: "各リクエストを、収まる中でコンテキストがいちばん小さいモデルに送ります。", manual: "選んだモデルが全リクエストを受けます。", dynamic: "ターンごとに難しさを判断し、速度・状態・残りの枠からいちばん合うモデルに送ります。" },
 };
 
 // langOf is the page's language: ?lang=, then the browser's first that
@@ -1164,7 +1174,13 @@ export function headers(nonce, cache) {
   };
 }
 
-function shell({ lang, title, description, nonce, robots, og, body, script = "" }) {
+// A share keeps its own Open Graph and import links even if another
+// public share is the canonical result for search.
+export function indexTag(canonical) {
+  return canonical ? `<link rel="canonical" href="${esc(canonical)}">` : '<meta name="robots" content="noindex">';
+}
+
+function shell({ lang, title, description, nonce, canonical, og, body, script = "" }) {
   return `<!doctype html>
 <html lang="${LANG_NAMES[lang]}">
 <head>
@@ -1174,7 +1190,8 @@ function shell({ lang, title, description, nonce, robots, og, body, script = "" 
 <meta name="description" content="${description}">
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#fafafa">
-${robots ? '<meta name="robots" content="noindex">\n' : ""}<script nonce="${nonce}">${THEME}</script>
+${indexTag(canonical)}
+<script nonce="${nonce}">${THEME}</script>
 <link rel="icon" href="/favicon.png" type="image/png">
 <link rel="stylesheet" href="/docs.css">
 <meta property="og:title" content="${og.title}">
@@ -1255,11 +1272,12 @@ export async function page(req, env, now = Date.now()) {
 ${got.more ? `<a class="next" href="${esc(link({ page: qy.page + 1 }))}">${esc(t.next)}</a>` : ""}
 </div></div>
 <div class="foot"><a href="/">usemagpie.ai</a></div>`;
-    const html = shell({ lang, title: esc(t.gallery) + " · magpie", description: esc(t.gallerySub), nonce, robots: !!(qy.q || qy.page), og: { title: esc(t.gallery), url: `${SITE}/groups` }, body });
+    const og = { title: esc(t.gallery), url: `${SITE}/groups` };
+    const html = shell({ lang, title: og.title + " · magpie", description: esc(t.gallerySub), nonce, canonical: !qy.q && !qy.page && og.url, og, body });
     return new Response(req.method === "HEAD" ? null : html, { headers: headers(nonce, "public, max-age=60, no-transform") });
   }
   const id = m[1];
-  const r = await one(db, id, now);
+  const r = await one(db, id, now, true);
   if (!r) return gone(lang);
   const shared = parsed(r.body);
   const g = shared.group || {};
@@ -1325,6 +1343,6 @@ ${r.author ? `<p class="sub">${esc(fill(t.by, r.author))}</p>\n` : ""}${r.descri
 <p class="fine">${esc(t.fine)} <a href="${esc(report)}">${esc(t.report)}</a></p>
 </div></div>
 <div class="foot"><a href="/groups${keep ? "?" + keep : ""}">${esc(t.more)}</a> · <a href="/">usemagpie.ai</a></div>`;
-  const html = shell({ lang, title: esc(r.title) + " · magpie", description, nonce, robots: !r.public, og: { title: esc(r.title), url: groupURL(id) }, body, script: COPY + LIKE + STAGE + MORE });
+  const html = shell({ lang, title: esc(r.title) + " · magpie", description, nonce, canonical: r.canonical && groupURL(r.canonical), og: { title: esc(r.title), url: groupURL(id) }, body, script: COPY + LIKE + STAGE + MORE });
   return new Response(req.method === "HEAD" ? null : html, { headers: headers(nonce, "public, max-age=60, no-transform") });
 }

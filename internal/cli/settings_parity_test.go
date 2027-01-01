@@ -723,6 +723,7 @@ var notYet = map[string]string{
 	"GET /api/gateway/remote-plan":               U,  // trace.go: a Remote magpie's routing group, hung under its leaf on Routing's stage
 	"GET /api/gateway/remote-route":              U,  // trace.go: a Remote magpie's routing behind one step, read when Routing's fold opens
 	"GET /api/gateway/route":                     U,  // trace.go
+	"GET /api/gateway/session-trace":             U,  // trace.go: one session's requests, drawn as Routing's model trace
 	"GET /api/gateway/trace":                     U,  // trace.go
 	"POST /api/gateway/session-titles":           U,  // trace.go
 	"POST /api/gateway/unrest":                   U,  // trace.go
@@ -737,6 +738,7 @@ var notYet = map[string]string{
 	"GET /api/usage/heatmap":                     U,  // usage.go
 	"GET /api/usage/mcp":                         U,  // usage.go: the Library MCP page's calls by server
 	"GET /api/usage/quotas/history/holds":        U,  // usage.go
+	"POST /api/usage/recap/video":                W,  // usage_video.go: the desktop player's own export
 	"GET /api/usage/recap":                       U,  // usage.go: the Overview's year in review
 	"GET /api/usage/requests":                    U,  // usage.go
 	"GET /api/usage/requests/content":            U,  // usage.go

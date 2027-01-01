@@ -110,6 +110,9 @@ async function open(st, browser, S) {
     requestAnimationFrame(f);
   }));
   await (S.tab === "installed" ? view.locator(".pm-row, .pm-none") : view.locator(".pm-card")).first().waitFor();
+  // the cards don't wait for what keeps the focus (pluginfocus.js): a press
+  // before it is there loses it at the next draw, in a slow browser
+  await page.waitForFunction(() => window.pmKeepFocus);
   return { page, view, S, sent, hold, is, stays, box, button, press, top, still, tab: () => page.keyboard.press(st.webkit ? "Alt+Tab" : "Tab") };
 }
 
@@ -168,6 +171,20 @@ for (const engine of (process.env.BROWSER ? [process.env.BROWSER] : ["chromium",
       await p.button("sea", "Sign in").waitFor();
       await p.page.waitForTimeout(250);
       assert.equal(await p.page.evaluate(() => document.activeElement === was), true, "the sidebar's button");
+      // Shift+Tab out of the page, as Linux's own window names it: key
+      // "Unidentified", code Tab. blur() plays the focus leaving the page
+      go = p.hold("/api/plugins/add");
+      await p.press(p.button("lake", "Install"));
+      await p.is("lake: itself");
+      await p.page.evaluate(() => {
+        const card = document.activeElement;
+        card.dispatchEvent(new KeyboardEvent("keydown", { key: "Unidentified", code: "Tab", shiftKey: true, bubbles: true, cancelable: true }));
+        card.blur();
+      });
+      go();
+      await p.button("lake", "Sign in").waitFor();
+      await p.page.waitForTimeout(250);
+      assert.equal(await p.page.evaluate(() => document.activeElement === document.body), true, "Shift+Tab out of the page isn't undone by the draw");
     });
 
     await it("a mouse's press leaves no ring", {}, async (p) => {

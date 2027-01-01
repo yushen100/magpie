@@ -23,6 +23,7 @@ import (
 
 	"github.com/yetone/magpie/internal/artifact"
 	"github.com/yetone/magpie/internal/lazyre"
+	"github.com/yetone/magpie/internal/mcprelay"
 	"github.com/yetone/magpie/internal/proc"
 	"github.com/yetone/magpie/internal/settings"
 	"github.com/yetone/magpie/internal/uncpath"
@@ -47,7 +48,7 @@ import (
 
 const (
 	// ArtifactsMCPPath is where the artifacts' MCP server is served.
-	ArtifactsMCPPath = "/mcp/magpie/artifacts"
+	ArtifactsMCPPath = mcprelay.ArtifactsPath
 	// ArtifactPagePath is where an artifact's page is: <id>/, or
 	// <id>@<version>/ for one version, and its files beside it.
 	ArtifactPagePath = "/a/"
@@ -176,13 +177,13 @@ func artifactsMCPTools() []any {
 			"title": "Publish artifact",
 			"description": "Publishes an HTML page as a private local artifact (versioned, browser-opened). " +
 				"Use for reports, charts, dashboards, diagrams, explainers, prototypes, tools or games (even if asked for an HTML file; not a project's source). " +
-				"Pass file_path or html (<title>); files takes local path, {text}, {base64}, {artifact, path}, or null. " +
+				"Pass file_path (write a large page to a file first) or html for a small one (<title>); files takes local path, {text}, {base64}, {artifact, path}, or null. " +
 				"Update via id or edits (version locks); asset:true uploads/copies /_blob/. Private until " + artifactShareTool + ".",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"file_path":   map[string]any{"type": "string", "description": "Local .html file path (or asset path when asset:true)"},
-					"html":        map[string]any{"type": "string", "description": "Inline HTML page"},
+					"html":        map[string]any{"type": "string", "description": "Inline HTML, for a small page"},
 					"title":       map[string]any{"type": "string", "description": "Title when page has no <title>"},
 					"description": map[string]any{"type": "string", "description": "One-sentence summary"},
 					"id":          map[string]any{"type": "string", "description": "Artifact id/URL to update; omit for new"},

@@ -68,6 +68,8 @@ func PlanGroup(g provider.Group) GroupPlan {
 		out.Depends = "fit"
 	case g.Routing == provider.Manual:
 		out.Depends = "manual"
+	case g.Routing == provider.Dynamic:
+		out.Depends = "dynamic"
 	case g.Routing != "" && routes.Served(g.Routing) && !builtinRouting(g.Routing):
 		out.Depends = "plugin"
 	}
@@ -141,7 +143,7 @@ func PlanGroup(g provider.Group) GroupPlan {
 func shareOut(g provider.Group, rows []PlanRow) {
 	seen, total := map[string]bool{}, 0.0
 	for _, r := range rows {
-		if r.Rest == nil && !r.SignedOut && !seen[r.Member] {
+		if r.fresh() && !r.SignedOut && !seen[r.Member] {
 			seen[r.Member] = true
 			total += g.MemberWeight(r.Member)
 		}

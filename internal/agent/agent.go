@@ -172,7 +172,8 @@ type Field struct {
 	CLI bool
 	// Wire fields only put magpie in the agent's list or take it out, and
 	// the agent starts a new session on a model of its own choosing (Pi
-	// Roam): its opened row doesn't show one under New sessions.
+	// Roam): its opened row doesn't show one under New sessions. An agent
+	// with one is connected when it says so, and only then (Wired).
 	Wire bool
 	// Own fields are the user's own settings of the agent's, never
 	// magpie's wiring (Claude Code's permission mode): magpie writes one
@@ -286,9 +287,10 @@ type Agent struct {
 	// so for each one connected, rather than seeming to do nothing.
 	NoNames bool
 	// Nested: the agent is a part of another one (a Hermes profile,
-	// hermes#<name>) that the Library gives its own skills and servers. No
-	// list of agents or model picker shows it (DetectedIn leaves it out); its
-	// model is a line of the parent's row, and All and Find still reach it.
+	// hermes#<name>; a bot of Orca's, orca#<folder>) that the Library gives
+	// its own skills and servers. No list of agents or model picker shows it
+	// (DetectedIn leaves it out); its model is a line of the parent's row,
+	// and All and Find still reach it.
 	Nested bool
 	// Sync, for an agent that reads magpie's models from a file of its own
 	// rather than asking the gateway, rewrites that list as the catalog is

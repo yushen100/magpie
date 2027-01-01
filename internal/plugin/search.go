@@ -19,7 +19,7 @@ import (
 )
 
 // SearchDef is a web search API a plugin gives: its search hook
-// ({search: {<id>: {name, keysURL, keyOptional, url, execute, read?}}}). magpie
+// ({search: {<id>: {name, keysURL, keyOptional, key, url, execute, read?}}}). magpie
 // lists it beside Tavily, Brave and the rest, keeps its keys and order, and
 // asks it through the gateway's search path (internal/gateway/search_api.go).
 type SearchDef struct {
@@ -27,6 +27,10 @@ type SearchDef struct {
 	Name        string `json:"name"`
 	KeysURL     string `json:"keysURL,omitempty"`
 	KeyOptional bool   `json:"keyOptional,omitempty"`
+	// NoKey: it takes no key at all (key: false), as one whose keys are
+	// typed on the plugin's own page: it is added with none and asked for
+	// none
+	NoKey bool `json:"noKey,omitempty"`
 	// NeedURL: the user gives an address (a SearXNG's), passed to the
 	// plugin as url
 	NeedURL bool `json:"needURL,omitempty"`
@@ -182,8 +186,26 @@ func SearchesPath() string { return searchesPath() }
 
 var searchesMu sync.Mutex
 
+// keepNoted puts back in m, what a load found by plugin, what old, the
+// note of the load before, says of each plugin that didn't load this time:
+// what it gives is then unknown, not gone. One that loaded and gives
+// nothing, or isn't loaded at all any more, is not put back.
+func keepNoted[T any](m map[string]T, old []byte, loaded []Loaded) {
+	var was map[string]T
+	if json.Unmarshal(old, &was) != nil {
+		return
+	}
+	for _, l := range loaded {
+		if v, ok := was[l.Spec]; ok && l.Error != "" {
+			m[l.Spec] = v
+		}
+	}
+}
+
 // noteSearches notes which plugins the host loaded give search APIs,
-// written whole and only when it changed.
+// written whole and only when it changed. One that didn't load keeps what
+// was noted of it (keepNoted): its APIs left Settings, and a search or a
+// page read stopped asking it, after a single failed load (#11878).
 func noteSearches(loaded []Loaded) {
 	m := map[string][]SearchDef{}
 	for _, l := range loaded {
@@ -191,10 +213,11 @@ func noteSearches(loaded []Loaded) {
 			m[l.Spec] = l.Searches
 		}
 	}
-	b, _ := json.MarshalIndent(m, "", "  ")
 	searchesMu.Lock()
 	defer searchesMu.Unlock()
 	old, err := steady.ReadFile(searchesPath())
+	keepNoted(m, old, loaded)
+	b, _ := json.MarshalIndent(m, "", "  ")
 	if err == nil && strings.TrimSpace(string(old)) == strings.TrimSpace(string(b)) {
 		return
 	}

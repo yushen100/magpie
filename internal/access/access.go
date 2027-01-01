@@ -333,7 +333,7 @@ func CleanRouting(v string) (string, error) {
 		return "", nil
 	case RoutingSmart:
 		return RoutingSmart, nil
-	case provider.Manual: // a group's own pick: a key has none to send to
+	case provider.Manual, provider.Dynamic: // group-only modes: a key has none to send to
 	default:
 		if l := strings.ToLower(r); provider.GroupRouting(l) {
 			return l, nil
@@ -547,6 +547,30 @@ func load() ([]Key, error) {
 	var keys []Key
 	err = json.Unmarshal(b, &keys)
 	return keys, err
+}
+
+// Look is a key's name and the picture given it, for a page that shows a
+// client by the key it sends (gateway.KeyClient).
+type Look struct{ Name, Icon string }
+
+// Looks are the keys' names and pictures, parsed again only once the file
+// changed: a page's state asks for them on every poll, and waits for no
+// other magpie's lock. A file that can't be read is none.
+func Looks() []Look {
+	l, _ := filememo.Read("access.looks", Path(), func(b []byte) ([]Look, error) {
+		var keys []Key
+		if err := json.Unmarshal(b, &keys); err != nil {
+			return nil, err
+		}
+		var l []Look
+		for _, k := range keys {
+			if k.Name != "" && !k.LAN && !k.Browser {
+				l = append(l, Look{k.Name, k.Icon})
+			}
+		}
+		return l, nil
+	})
+	return l
 }
 
 // List never returns credentials; only the administrator's copy action does.

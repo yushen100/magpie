@@ -5,6 +5,8 @@ import (
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/yetone/magpie/internal/testenv"
 )
 
 func TestScanClaudeOuter(t *testing.T) {
@@ -43,9 +45,9 @@ func TestDateOfCacheMatchesFormat(t *testing.T) {
 	if err != nil {
 		ny = time.FixedZone("EST", -5*3600)
 	}
-	orig := time.Local
+	orig := testZone.Load()
 	defer func() {
-		time.Local = orig
+		testZone.Store(orig)
 		local.Store(nil)
 		lastDate.Store(nil)
 	}()
@@ -53,7 +55,7 @@ func TestDateOfCacheMatchesFormat(t *testing.T) {
 		t.Fatalf("dateOf(zero) = %q, want empty", got)
 	}
 	for _, loc := range []*time.Location{time.UTC, ny, time.FixedZone("UTC+8", 8*3600)} {
-		time.Local = loc
+		testZone.Store(loc)
 		local.Store(nil)
 		samples := []time.Time{
 			time.Date(2026, 3, 8, 1, 30, 0, 0, loc), // US DST spring-forward
@@ -74,10 +76,10 @@ func TestDateOfCacheMatchesFormat(t *testing.T) {
 	}
 	// Warm hit allocates nothing.
 	ts := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
-	time.Local = time.UTC
+	testZone.Store(time.UTC)
 	local.Store(nil)
 	_ = dateOf(ts)
-	if allocs := testing.AllocsPerRun(50, func() {
+	if allocs := testenv.AllocsPerRun(50, func() {
 		if dateOf(ts) != "2026-12-07" {
 			t.Fatal("mismatch")
 		}

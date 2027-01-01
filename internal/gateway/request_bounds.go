@@ -132,10 +132,17 @@ func (s *Server) readRequestBody(w http.ResponseWriter, r *http.Request, from pr
 		writeError(w, from, http.StatusServiceUnavailable, err.Error())
 		return nil, false
 	}
+	s.longRead(len(body))
 	holdBody(r.Context(), body)
 	// one model, and one of every other field, whoever reads it
 	// (body_names.go)
-	if once := onceNamed(body); !sameSlice(once, body) {
+	once, named := onceNamedModel(body)
+	if err := jsonNameFits(named); err != nil {
+		endHold(body)
+		writeError(w, from, http.StatusBadRequest, err.Error())
+		return nil, false
+	}
+	if !sameSlice(once, body) {
 		endHold(body)
 		holdBody(r.Context(), once)
 		return once, true
@@ -311,10 +318,13 @@ func readBoundedRequestBody(w http.ResponseWriter, r *http.Request, limits reque
 	return body, 0, nil
 }
 
-// sizedReadFirst is the most readSized sets aside before a byte has come:
-// a client that says more than it sends makes magpie hold no more than
-// this, or twice what it sent.
-const sizedReadFirst = 1 << 20
+// sizedReadFirst is the most readSized sets aside before a byte has come,
+// and sizedReadShare how many times what has come it sets aside after that:
+// a client that says more than it sends makes magpie hold no more.
+const (
+	sizedReadFirst = 1 << 20
+	sizedReadShare = 4
+)
 
 // bodyChunkSize is the piece a body without a length it can be held to is
 // read in; bodyChunksKept of them a read goes back to bodyChunks, so a
@@ -336,8 +346,10 @@ var bodyChunks = shelf.Of[[]byte]{New: func() *[]byte {
 var bodyChunksMade atomic.Uint64
 
 // readChunked reads r to its end into pooled chunks, then copies them once
-// into a slice of what came.
-func readChunked(r io.Reader) ([]byte, error) {
+// into a slice of what came. Once a sizedReadShare-th of a declared length
+// has come, the rest is read where it stays: a 4 MB body held in chunks to
+// its end was held twice, and the chunks stay in the pool after it.
+func readChunked(r io.Reader, declared int64) ([]byte, error) {
 	var room [32]*[]byte
 	chunks := room[:0]
 	n := 0 // bytes in the last chunk
@@ -350,8 +362,20 @@ func readChunked(r io.Reader) ([]byte, error) {
 			k, err = r.Read((*c)[n:])
 			n += k
 		}
+		if came := len(chunks) * bodyChunkSize; err == nil && int64(came) < declared && int64(came)*sizedReadShare >= declared {
+			return readRest(r, joinChunks(make([]byte, declared), chunks)[:came])
+		}
 	}
-	out := make([]byte, (len(chunks)-1)*bodyChunkSize+n)
+	out := joinChunks(make([]byte, (len(chunks)-1)*bodyChunkSize+n), chunks)
+	if err == io.EOF {
+		err = nil
+	}
+	return out, err
+}
+
+// joinChunks copies chunks into out, as much of them as it holds, and gives
+// them back to the pool.
+func joinChunks(out []byte, chunks []*[]byte) []byte {
 	at := 0
 	for i, c := range chunks {
 		at += copy(out[at:], *c)
@@ -359,10 +383,7 @@ func readChunked(r io.Reader) ([]byte, error) {
 			bodyChunks.Put(c)
 		}
 	}
-	if err == io.EOF {
-		err = nil
-	}
-	return out, err
+	return out
 }
 
 // readSized reads r to its end into a slice of the body's own size: an
@@ -371,17 +392,22 @@ func readChunked(r io.Reader) ([]byte, error) {
 // into a slice the size it declared. Any other (larger, or with no length
 // it can be held to: Codex sends its turns zstd-encoded) is read into
 // pooled chunks, which go back to the pool, and copied once into a slice
-// of what came: io.ReadAll grew one slice and copied it at each step,
-// ~3 times a 2 MB body allocated, and a doubling up to a large declared
-// length 1.5 to 2.6 times. Content-Length is not trusted for the
-// allocation: a body shorter than it said is held at what it sent, and
-// one longer reads on, as io.ReadAll would. The error is io.ReadAll's:
+// of what came, or of the declared length once a quarter of it has come:
+// io.ReadAll grew one slice and copied it at each step, ~3 times a 2 MB
+// body allocated, and a doubling up to a large declared length 1.5 to 2.6
+// times. Content-Length is not trusted for the allocation: a body shorter
+// than it said is held at no more than sizedReadShare times what it sent,
+// and one longer reads on, as io.ReadAll would. The error is io.ReadAll's:
 // nil at io.EOF.
 func readSized(r io.Reader, declared int64) ([]byte, error) {
 	if declared <= 0 || declared > sizedReadFirst {
-		return readChunked(r)
+		return readChunked(r, declared)
 	}
-	b := make([]byte, 0, declared)
+	return readRest(r, make([]byte, 0, declared))
+}
+
+// readRest reads r to its end onto b, in the room b has when it is enough.
+func readRest(r io.Reader, b []byte) ([]byte, error) {
 	for {
 		if len(b) == cap(b) {
 			// all it said has come: look for its end before growing

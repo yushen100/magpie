@@ -96,7 +96,7 @@ func (s *Server) native(w http.ResponseWriter, r *http.Request) {
 	id, path := r.PathValue("provider"), r.PathValue("path")
 	who := callerOf(r)
 	call := &Call{Time: start, From: provider.Chat, Agent: who.agent, Via: who.via, Provider: id, headers: headerLogOf(r.Context())}
-	sawAgent(agentOf(r))
+	sawRequest(r, agentOf(r))
 	fail := func(code int, msg string) {
 		call.Status, call.Error, call.Millis = code, msg, time.Since(start).Milliseconds()
 		writeError(w, provider.Chat, code, msg)
@@ -201,7 +201,10 @@ func (s *Server) nativeArk(w http.ResponseWriter, r *http.Request, p provider.Pr
 	}
 	res, err := p.Do(s.client, req)
 	if err != nil {
-		code, err := agentLeft(r, http.StatusBadGateway, fmt.Errorf("%s didn't answer: %v", p.Name, err))
+		code, err := windowTold(w.Header(), p, http.StatusBadGateway, err)
+		if code == http.StatusBadGateway {
+			code, err = agentLeft(r, code, fmt.Errorf("%s didn't answer: %v", p.Name, err))
+		}
 		fail(code, err.Error())
 		return
 	}
@@ -530,7 +533,10 @@ func (s *Server) nativeAny(w http.ResponseWriter, r *http.Request, p provider.Pr
 		res, err = provider.RetryGeminiBearer(p, req, res, func(q *http.Request) (*http.Response, error) { return p.Do(s.client, q) })
 	}
 	if err != nil {
-		code, err := agentLeft(r, http.StatusBadGateway, fmt.Errorf("%s didn't answer: %v", p.Name, err))
+		code, err := windowTold(w.Header(), p, http.StatusBadGateway, err)
+		if code == http.StatusBadGateway {
+			code, err = agentLeft(r, code, fmt.Errorf("%s didn't answer: %v", p.Name, err))
+		}
 		fail(code, err.Error())
 		return
 	}
